@@ -32,10 +32,11 @@ pub fn collect(nif: &Nif) -> Vec<SourceShape> {
     let mut all = Vec::new();
     if let Some(Block::Node(root)) = nif.blocks.first() {
         for c in root.children.iter().flatten() {
-            walk(nif, *c as usize, Xf::IDENTITY, &mut all);
+            walk(nif, *c as usize, Xf::IDENTITY, &mut all, &mut vec![0]);
         }
     }
-    all.retain(|s| s.triangles > 0);
+    // A transform that is not finite places nothing.
+    all.retain(|s| s.triangles > 0 && s.xf.is_finite());
     let tris = |skinned: bool| all.iter().filter(|s| s.skinned == skinned).map(|s| s.triangles).sum::<usize>();
     let (fixed, skinned) = (tris(false), tris(true));
     if fixed == 0 || skinned == 0 {
@@ -46,7 +47,12 @@ pub fn collect(nif: &Nif) -> Vec<SourceShape> {
     all
 }
 
-fn walk(nif: &Nif, idx: usize, parent: Xf, out: &mut Vec<SourceShape>) {
+/// `path`: the nodes from the root down to this block. A node already on it is a cycle of child
+/// references (a damaged file), which would recurse without end.
+fn walk(nif: &Nif, idx: usize, parent: Xf, out: &mut Vec<SourceShape>, path: &mut Vec<usize>) {
+    if path.len() > lodforge_nif::MAX_NODE_DEPTH || path.contains(&idx) {
+        return;
+    }
     match nif.blocks.get(idx) {
         Some(Block::Node(node)) => {
             let xf = Xf::of(&node.av.transform).then(&parent);
@@ -55,20 +61,23 @@ fn walk(nif: &Nif, idx: usize, parent: Xf, out: &mut Vec<SourceShape>) {
             // the crown twice as dense.
             // The first child with geometry: vanilla trees put the skinned copy first, whose
             // triangles live in the skin partitions and do not count here.
+            path.push(idx);
             if nif.block_type(idx) == "NiSwitchNode" {
                 for c in node.children.iter().flatten() {
                     let mut sub = Vec::new();
-                    walk(nif, *c as usize, xf, &mut sub);
+                    walk(nif, *c as usize, xf, &mut sub, path);
                     if sub.iter().any(|s| s.triangles > 0) {
                         out.extend(sub);
                         break;
                     }
                 }
+                path.pop();
                 return;
             }
             for c in node.children.iter().flatten() {
-                walk(nif, *c as usize, xf, out);
+                walk(nif, *c as usize, xf, out, path);
             }
+            path.pop();
         }
         Some(Block::TriShape(s)) => out.push(SourceShape {
             block: idx,
@@ -78,5 +87,27 @@ fn walk(nif: &Nif, idx: usize, parent: Xf, out: &mut Vec<SourceShape>) {
             triangles: s.triangles.len(),
         }),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lodforge_nif::{Node, TriShape};
+
+    /// Child references that form a cycle (a damaged file) end the walk; the shapes on the way
+    /// are still found, and one under a transform that is not finite is left out.
+    #[test]
+    fn cyclic_children_and_broken_transforms() {
+        let tri = || TriShape { positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], triangles: vec![[0, 1, 2]], ..Default::default() };
+        let mut nif = Nif::new();
+        nif.add_block(Block::Node(Node { children: vec![Some(1)], ..Default::default() }));
+        nif.add_block(Block::Node(Node { children: vec![Some(2), Some(1), Some(0), Some(3), Some(50)], ..Default::default() }));
+        nif.add_block(Block::TriShape(tri()));
+        let mut broken = tri();
+        broken.av.transform.scale = f32::NAN;
+        nif.add_block(Block::TriShape(broken));
+        let shapes = collect(&nif);
+        assert!(!shapes.is_empty() && shapes.iter().all(|s| s.block == 2), "{shapes:?}");
     }
 }

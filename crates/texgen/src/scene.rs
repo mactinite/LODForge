@@ -1,7 +1,7 @@
 //! A NIF flattened into renderable meshes: node transforms applied, textures and alpha test
 //! resolved (TexGen's `LoadScene`).
 
-use lodforge_nif::{Block, Nif, TriShape};
+use lodforge_nif::{Block, Nif, flags};
 
 #[derive(Debug, Clone, Default)]
 pub struct Mesh {
@@ -32,19 +32,9 @@ pub struct Mesh {
     pub complex: bool,
 }
 
-/// Which parts of a NIF are drawn.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LoadOptions {
-    /// Draw skinned shapes (vertex data from the NiSkinPartition, bind pose).
-    pub skinned: bool,
-    /// Draw only the active child of NiSwitchNode / NiLODNode (else every child).
-    pub active_switch_child: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
     pub meshes: Vec<Mesh>,
-    pub opts: LoadOptions,
 }
 
 type M3 = [[f32; 3]; 3];
@@ -90,13 +80,7 @@ impl Xf {
 }
 
 fn tex_path(t: &str) -> String {
-    let t = t.replace('/', "\\").to_ascii_lowercase();
-    let t = t.trim_start_matches('\\');
-    let t = match lodforge_nif::data_folder_start(t, "textures") {
-        Some(p) => &t[p..],
-        None => t,
-    };
-    if t.is_empty() || t.starts_with("textures\\") { t.to_string() } else { format!("textures\\{t}") }
+    lodforge_nif::texture_path(t)
 }
 
 /// A texture-set entry as TexGen names it in the `.txt`: original case, from the `textures\`
@@ -115,50 +99,38 @@ fn tex_name(t: &str) -> Option<String> {
 }
 
 impl Scene {
+    /// The drawn shapes of a NIF: every child of switch nodes; skinned shapes (whose vertices
+    /// live in the skin partition) are left out.
     pub fn from_nif(nif: &Nif) -> Scene {
-        Scene::load(nif, LoadOptions::default())
-    }
-
-    pub fn load(nif: &Nif, opts: LoadOptions) -> Scene {
-        let mut s = Scene { opts, ..Default::default() };
+        let mut s = Scene::default();
         if matches!(nif.blocks.first(), Some(Block::Node(_))) {
-            s.walk(nif, 0, Xf::ID);
+            s.walk(nif, 0, Xf::ID, &mut Vec::new());
         }
         s
     }
 
-    fn walk(&mut self, nif: &Nif, idx: usize, parent: Xf) {
+    /// `path`: the nodes from the root down to this block. A node already on it is a cycle of
+    /// child references (a damaged file), which would recurse without end.
+    fn walk(&mut self, nif: &Nif, idx: usize, parent: Xf, path: &mut Vec<usize>) {
+        if path.len() > lodforge_nif::MAX_NODE_DEPTH || path.contains(&idx) {
+            return;
+        }
         match nif.blocks.get(idx) {
             Some(Block::Node(n)) => {
-                if n.av.flags & 1 != 0 {
+                if n.av.flags & flags::AV_HIDDEN != 0 {
                     return;
                 }
                 let x = if idx == 0 { parent } else { parent.then(&n.av.transform) };
-                // NiSwitchNode / NiLODNode: only the active child.
-                let active = if self.opts.active_switch_child { nif.switch_index(idx) } else { None };
-                for (k, c) in n.children.iter().enumerate() {
-                    let Some(c) = c else { continue };
-                    if active.is_none_or(|a| a as usize == k) {
-                        self.walk(nif, *c as usize, x);
-                    }
+                path.push(idx);
+                for c in n.children.iter().flatten() {
+                    self.walk(nif, *c as usize, x, path);
                 }
+                path.pop();
             }
             Some(Block::TriShape(t)) => {
-                if t.av.flags & 1 != 0 {
+                if t.av.flags & flags::AV_HIDDEN != 0 {
                     return;
                 }
-                // Skinned SSE shapes keep their vertices in the NiSkinPartition.
-                let skinned;
-                let t = if t.positions.is_empty() && t.skin.is_some() {
-                    if !self.opts.skinned {
-                        return;
-                    }
-                    let Some(g) = nif.skin_geometry(t) else { return };
-                    skinned = TriShape { positions: g.positions, uvs: g.uvs, normals: g.normals, colors: g.colors, triangles: g.triangles, ..t.clone() };
-                    &skinned
-                } else {
-                    t
-                };
                 if t.positions.is_empty() || t.uvs.is_empty() {
                     return;
                 }
@@ -179,9 +151,9 @@ impl Scene {
                 let mut use_vc = false;
                 match nif.get(t.shader_property) {
                     Some(Block::LightingShader(l)) => {
-                        use_vc = l.flags2 & 0x20 != 0;
+                        use_vc = l.flags2 & flags::SLSF2_VERTEX_COLORS != 0;
                         m.shader = Some(l.clone());
-                        m.double_sided = l.flags2 & 0x10 != 0;
+                        m.double_sided = l.flags2 & flags::SLSF2_DOUBLE_SIDED != 0;
                         if let Some(Block::TextureSet(ts)) = nif.get(l.texture_set) {
                             m.diffuse = ts.first().map(|v| tex_path(v)).unwrap_or_default();
                             m.normal = ts.get(1).map(|v| tex_path(v)).unwrap_or_default();
@@ -204,8 +176,8 @@ impl Scene {
                     Some(Block::EffectShader(_)) => return,
                     _ => {}
                 }
-                if let Some(Block::Alpha { flags, threshold, .. }) = nif.get(t.alpha_property)
-                    && flags & 0x200 != 0
+                if let Some(Block::Alpha { flags: alpha_flags, threshold, .. }) = nif.get(t.alpha_property)
+                    && alpha_flags & flags::ALPHA_TEST != 0
                 {
                     m.alpha_test = Some(*threshold);
                 }
@@ -254,5 +226,20 @@ mod path_tests {
         assert_eq!(tex_path(r"XJKCoWTextures\Arch.dds"), r"textures\xjkcowtextures\arch.dds");
         assert_eq!(tex_name(r"SkyrimHD\build\PC\data\Textures\Arch.dds").as_deref(), Some(r"Textures\Arch.dds"));
         assert_eq!(tex_name(r"XJKCoWTextures\Arch.dds").as_deref(), Some(r"textures\XJKCoWTextures\Arch.dds"));
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::Scene;
+    use lodforge_nif::{Block, Nif, Node};
+
+    /// Child references that form a cycle (a damaged file) end the walk instead of the stack.
+    #[test]
+    fn cyclic_children_do_not_recurse_forever() {
+        let mut nif = Nif::new();
+        nif.add_block(Block::Node(Node { children: vec![Some(1)], ..Default::default() }));
+        nif.add_block(Block::Node(Node { children: vec![Some(0), Some(1), Some(99)], ..Default::default() }));
+        assert!(Scene::from_nif(&nif).meshes.is_empty());
     }
 }

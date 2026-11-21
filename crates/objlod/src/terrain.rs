@@ -44,9 +44,9 @@ impl TerrainHeights {
         let (ix, iy) = (gx.floor().clamp(0.0, (GRID - 2) as f32), gy.floor().clamp(0.0, (GRID - 2) as f32));
         let (fx, fy) = ((gx - ix).clamp(0.0, 1.0), (gy - iy).clamp(0.0, 1.0));
         let (col, row) = (ix as usize, iy as usize);
-        let top = c.height(col, row) * (1.0 - fx) + c.height(col + 1, row) * fx;
-        let bottom = c.height(col, row + 1) * (1.0 - fx) + c.height(col + 1, row + 1) * fx;
-        Some(top * (1.0 - fy) + bottom * fy)
+        let south = c.height(col, row) * (1.0 - fx) + c.height(col + 1, row) * fx;
+        let north = c.height(col, row + 1) * (1.0 - fx) + c.height(col + 1, row + 1) * fx;
+        Some(south * (1.0 - fy) + north * fy)
     }
 
     /// Water height of the cell under (x, y), `None` where the cell has no water or no data.

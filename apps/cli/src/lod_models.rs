@@ -262,6 +262,9 @@ pub fn plan(p: &Profile, c: &Config, worlds: &[&Worldspace], policy: &Policy) ->
         let name = if stems[&stem].len() > 1 { format!("{stem}_{crc:08x}") } else { stem.clone() };
         let mut levels: Vec<u8> = levels.into_iter().collect();
         levels.sort_unstable();
+        // (Collected in hash order.)
+        let mut bases = bases;
+        bases.sort();
         out.push(Item { model, stem, crc, name, levels, size, extent, refs, bases, open_refs });
     }
     out
@@ -303,6 +306,63 @@ pub struct Report {
     pub failed: Vec<(String, String)>,
 }
 
+/// Writes a generated model below `out`.
+fn write_model(out: &Path, rel: &str, data: &[u8]) -> Result<(), String> {
+    let dest = out.join(rel);
+    std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&dest, data).map_err(|e| e.to_string())
+}
+
+/// Writes a cache file through a temporary file and a rename, so a build stopped half way
+/// through never leaves a cut-short entry under the final name.
+fn cache_put(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let tmp = PathBuf::from(tmp);
+    let r = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// A cached model, if its file is a NIF that parses: anything else is a miss.
+fn cache_get(path: &Path) -> Option<Vec<u8>> {
+    let data = std::fs::read(path).ok()?;
+    lodforge_nif::parse(&data).ok()?;
+    Some(data)
+}
+
+/// The `<source triangles> <triangles>` file beside a cached model.
+fn cache_stats_path(key: &Path) -> PathBuf {
+    key.with_extension("stats")
+}
+
+/// One level through the cache: the cached model when its entry is whole (the model and its
+/// triangle counts), else what `make` generates, which is then cached. Returns the bytes, the
+/// source and result triangle counts and whether the cache had it.
+fn cached_level(key: Option<&Path>, make: impl FnOnce() -> Result<(Vec<u8>, lodforge_lodmodel::Stats), String>) -> Result<(Vec<u8>, usize, usize, bool), String> {
+    let hit = key.and_then(|k| {
+        let stats = std::fs::read_to_string(cache_stats_path(k)).ok()?;
+        let mut n = stats.split_whitespace().map(str::parse::<usize>);
+        let (Some(Ok(source)), Some(Ok(triangles))) = (n.next(), n.next()) else { return None };
+        Some((cache_get(k)?, source, triangles, true))
+    });
+    if let Some(hit) = hit {
+        return Ok(hit);
+    }
+    let (data, st) = make()?;
+    if let Some(k) = key {
+        // The counts first: an entry counts once its model is there.
+        let _ = cache_put(&cache_stats_path(k), format!("{} {}", st.source_triangles, st.triangles).as_bytes()).and_then(|_| cache_put(k, &data));
+    }
+    Ok((data, st.source_triangles, st.triangles, false))
+}
+
 /// Generates the planned levels into `out` (a Data folder), through `cache` when given.
 pub fn generate(p: &Profile, items: &[Item], out: &Path, cache: Option<&Path>, params: &[lodforge_lodmodel::LevelParams; 3]) -> Report {
     let results: Vec<(usize, Result<Vec<Made>, String>)> = items
@@ -313,27 +373,16 @@ pub fn generate(p: &Profile, items: &[Item], out: &Path, cache: Option<&Path>, p
                 let bytes = p.vfs.read(&it.model).ok().flatten().ok_or("full model missing")?;
                 let mut made = Vec::new();
                 let dir = out_dir(&it.model);
+                // The key holds what the model is made from: the bytes read here (a PGPatcher-patched
+                // mesh has another CRC than `it.crc`, which names the output), the level's
+                // parameters and the name the shapes get.
+                let bytes_crc = crc32(&bytes);
+                let key = |k: u8, name: &str, suffix: &str| cache.map(|c| c.join(format!("v{}", lodforge_lodmodel::GENERATOR_VERSION)).join(format!("{bytes_crc:08x}_{k}_{:08x}{suffix}.nif", crc32(format!("{:?}|{name}", params[usize::from(k)]).as_bytes()))));
                 for &k in &it.levels {
                     let rel = format!("{dir}\\{}_lod_{k}.nif", it.name);
-                    let dest = out.join(&rel);
-                    let pk = params[usize::from(k)];
-                    let key = cache.map(|c| c.join(format!("v{}", lodforge_lodmodel::GENERATOR_VERSION)).join(format!("{:08x}_{k}_{:08x}.nif", it.crc, crc32(format!("{pk:?}").as_bytes()))));
-                    let (data, st, cached) = match key.as_ref().and_then(|k| std::fs::read(k).ok()) {
-                        Some(d) => {
-                            let tris = lodforge_nif::parse(&d).map(|n| n.blocks.iter().map(|b| if let lodforge_nif::Block::TriShape(s) = b { s.triangles.len() } else { 0 }).sum()).unwrap_or(0);
-                            (d, lodforge_lodmodel::Stats { triangles: tris, ..Default::default() }, true)
-                        }
-                        None => {
-                            let (d, st) = lodforge_lodmodel::generate(&bytes, &params[usize::from(k)], &it.name).map_err(|e| format!("{e:?}"))?;
-                            if let Some(k) = &key {
-                                let _ = std::fs::create_dir_all(k.parent().unwrap()).and_then(|_| std::fs::write(k, &d));
-                            }
-                            (d, st, false)
-                        }
-                    };
-                    std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-                    std::fs::write(&dest, &data).map_err(|e| e.to_string())?;
-                    made.push(Made { path: rel, level: k, source_triangles: st.source_triangles, triangles: st.triangles, cached, open: false });
+                    let (data, source_triangles, triangles, cached) = cached_level(key(k, &it.name, "").as_deref(), || lodforge_lodmodel::generate(&bytes, &params[usize::from(k)], &it.name).map_err(|e| format!("{e:?}")))?;
+                    write_model(out, &rel, &data)?;
+                    made.push(Made { path: rel, level: k, source_triangles, triangles, cached, open: false });
                 }
                 // Open-state levels for a door or gate some reference begins open: the model in
                 // the pose at the end of its `Open` sequence (none for a model without one).
@@ -344,26 +393,12 @@ pub fn generate(p: &Profile, items: &[Item], out: &Path, cache: Option<&Path>, p
                     let open_name = it.open_name();
                     for &k in &it.levels {
                         let rel = format!("{dir}\\{open_name}_lod_{k}.nif");
-                        let dest = out.join(&rel);
-                        let pk = params[usize::from(k)];
-                        let key = cache.map(|c| c.join(format!("v{}", lodforge_lodmodel::GENERATOR_VERSION)).join(format!("{:08x}_{k}_{:08x}_open.nif", it.crc, crc32(format!("{pk:?}").as_bytes()))));
-                        let (data, st, cached) = match key.as_ref().and_then(|k| std::fs::read(k).ok()) {
-                            Some(d) => {
-                                let tris = lodforge_nif::parse(&d).map(|n| n.blocks.iter().map(|b| if let lodforge_nif::Block::TriShape(s) = b { s.triangles.len() } else { 0 }).sum()).unwrap_or(0);
-                                (d, lodforge_lodmodel::Stats { triangles: tris, ..Default::default() }, true)
-                            }
-                            None => {
-                                let (n, st) = lodforge_lodmodel::generate_nif_posed(&nif, &pk, &open_name, Some(&pose)).map_err(|e| format!("{e:?}"))?;
-                                let d = n.to_bytes().map_err(|e| e.to_string())?;
-                                if let Some(k) = &key {
-                                    let _ = std::fs::create_dir_all(k.parent().unwrap()).and_then(|_| std::fs::write(k, &d));
-                                }
-                                (d, st, false)
-                            }
-                        };
-                        std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-                        std::fs::write(&dest, &data).map_err(|e| e.to_string())?;
-                        made.push(Made { path: rel, level: k, source_triangles: st.source_triangles, triangles: st.triangles, cached, open: true });
+                        let (data, source_triangles, triangles, cached) = cached_level(key(k, &open_name, "_open").as_deref(), || {
+                            let (n, st) = lodforge_lodmodel::generate_nif_posed(&nif, &params[usize::from(k)], &open_name, Some(&pose)).map_err(|e| format!("{e:?}"))?;
+                            Ok((n.to_bytes().map_err(|e| e.to_string())?, st))
+                        })?;
+                        write_model(out, &rel, &data)?;
+                        made.push(Made { path: rel, level: k, source_triangles, triangles, cached, open: true });
                     }
                 }
                 Ok(made)
@@ -382,7 +417,7 @@ pub fn generate(p: &Profile, items: &[Item], out: &Path, cache: Option<&Path>, p
 }
 
 /// LOD models of a mod folder (reference for comparisons): an index over its `meshes`.
-fn reference_index(root: &Path) -> (LodIndex, Vec<String>) {
+fn reference_index(root: &Path) -> LodIndex {
     let mut paths = Vec::new();
     let mut stack = vec![(root.join("meshes"), "meshes".to_string())];
     while let Some((dir, rel)) = stack.pop() {
@@ -397,8 +432,7 @@ fn reference_index(root: &Path) -> (LodIndex, Vec<String>) {
             }
         }
     }
-    let idx = LodIndex::scan(paths.iter().map(String::as_str), &["meshes".to_string()], &[], &Default::default());
-    (idx, paths)
+    LodIndex::scan(paths.iter().map(String::as_str), &["meshes".to_string()], &[], &Default::default())
 }
 
 fn find_dir_ci(root: &Path, name: &str) -> Option<PathBuf> {
@@ -456,7 +490,7 @@ pub fn run(a: &Args) -> Result<()> {
     let mut rows: Vec<serde_json::Value> = Vec::new();
     if let Some(name) = &a.reference_mod {
         let root = a.profile.instance.join("mods").join(name);
-        let (ridx, _) = reference_index(&root);
+        let ridx = reference_index(&root);
         let mroot = find_dir_ci(&root, "meshes").unwrap_or(root.join("meshes"));
         // Per level: models where both exist, triangles ours vs reference; coverage both ways.
         let mut both = [0usize; 3];
@@ -464,13 +498,11 @@ pub fn run(a: &Args) -> Result<()> {
         let mut ref_t = [0usize; 3];
         let mut only_ours = [0usize; 3];
         let mut covered = 0usize;
-        let mut ref_items = 0usize;
         let mut sizes: BTreeMap<u32, [usize; 2]> = BTreeMap::new();
         let made_by: HashMap<(usize, u8), &Made> = rep.made.iter().map(|(i, m)| ((*i, m.level), m)).collect();
         for (i, it) in items.iter().enumerate() {
             let rl = lod_set(&ridx, &it.stem, Some(it.crc), [Snow::None; 4], false);
             let has_ref = rl.iter().any(Option::is_some);
-            ref_items += usize::from(has_ref);
             let bucket = (it.size.max(1.0).log2().floor() as u32).min(16);
             let e = sizes.entry(bucket).or_default();
             e[0] += 1;
@@ -509,7 +541,6 @@ pub fn run(a: &Args) -> Result<()> {
         for (b, [n, r]) in &sizes {
             println!("    2^{b:<2} {n:>5} models, {r:>5} with reference ({:.0}%)", 100.0 * *r as f64 / (*n).max(1) as f64);
         }
-        let _ = ref_items;
     }
     if let Some(j) = &a.json {
         let made: Vec<serde_json::Value> = rep.made.iter().map(|(i, m)| serde_json::json!({ "model": items[*i].model, "made": m })).collect();
@@ -517,6 +548,10 @@ pub fn run(a: &Args) -> Result<()> {
     }
     Ok(())
 }
+
+/// Tab-separated field of an export reference line that holds its LOD4 model; the LOD8 and
+/// LOD16 models follow.
+const EXPORT_MODEL_FIELD: usize = 13;
 
 /// What [far_from_lod0] did.
 #[derive(Debug, Default)]
@@ -601,13 +636,13 @@ pub fn far_from_lod0(p: &Profile, exports: &mut crate::dyndolod_build::WorldExpo
                 // The stem keeps `_lod_0`: the model stays an HD LOD model (DynDOLOD's `IsHDMeshMask`),
                 // so its HD-style vertex alpha keeps meaning the snow mask of the HD snow shader.
                 let rel = format!("meshes\\lod\\lodforge\\far\\{stem}_{:08x}_far{k}.nif", crc32(format!("{c0}|{ck}").as_bytes()));
-                let key = cache.map(|c| c.join(format!("v{}", lodforge_lodmodel::GENERATOR_VERSION)).join("far").join(format!("{:08x}_{k}_{:08x}.nif", crc32(&bytes), crc32(format!("{params:?}").as_bytes()))));
-                let data = match key.as_ref().and_then(|k| std::fs::read(k).ok()) {
+                let key = cache.map(|c| c.join(format!("v{}", lodforge_lodmodel::GENERATOR_VERSION)).join("far").join(format!("{:08x}_{k}_{:08x}.nif", crc32(&bytes), crc32(format!("{params:?}|{stem}").as_bytes()))));
+                let data = match key.as_deref().and_then(cache_get) {
                     Some(d) => d,
                     None => {
                         let (d, _) = lodforge_lodmodel::generate_keep_names(&bytes, &params, &stem).map_err(|e| format!("{e:?}"))?;
                         if let Some(k) = &key {
-                            let _ = std::fs::create_dir_all(k.parent().unwrap()).and_then(|_| std::fs::write(k, &d));
+                            let _ = cache_put(k, &d);
                         }
                         d
                     }
@@ -631,7 +666,7 @@ pub fn far_from_lod0(p: &Profile, exports: &mut crate::dyndolod_build::WorldExpo
         }
     }
     rep.written.sort();
-    // Columns and the export text (fields 13 + k of a reference line).
+    // Columns and the export text (fields `EXPORT_MODEL_FIELD` + k of a reference line).
     for s in &mut exports.seasons {
         let mut by_ref: HashMap<String, [Option<String>; 3]> = HashMap::new();
         for l in &mut s.lines {
@@ -658,7 +693,7 @@ pub fn far_from_lod0(p: &Profile, exports: &mut crate::dyndolod_build::WorldExpo
                 let Some(new) = line.split('\t').next().and_then(|id| by_ref.get(id)) else { return line.to_string() };
                 let mut f: Vec<String> = line.split('\t').map(str::to_string).collect();
                 for (k, n) in new.iter().enumerate() {
-                    if let (Some(n), Some(field)) = (n, f.get_mut(13 + k)) {
+                    if let (Some(n), Some(field)) = (n, f.get_mut(EXPORT_MODEL_FIELD + k)) {
                         *field = n.clone();
                     }
                 }
@@ -674,6 +709,35 @@ pub fn far_from_lod0(p: &Profile, exports: &mut crate::dyndolod_build::WorldExpo
 mod tests {
     use super::*;
     use crate::dyndolod_build::LevelCoverage;
+
+    #[test]
+    fn cache_entries_must_be_whole() {
+        let dir = std::env::temp_dir().join(format!("lodforge-lodmodel-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = dir.join("v0").join("00000000_0_00000000.nif");
+        let mut nif = lodforge_nif::Nif::new();
+        nif.add_block(lodforge_nif::Block::Node(Default::default()));
+        let good = nif.to_bytes().unwrap();
+        let make = |d: &[u8]| {
+            let d = d.to_vec();
+            move || Ok((d, lodforge_lodmodel::Stats { source_triangles: 12, triangles: 4, ..Default::default() }))
+        };
+        // A miss generates and stores; the next call is a hit with the same counts.
+        assert_eq!(cached_level(Some(&key), make(&good)).unwrap(), (good.clone(), 12, 4, false));
+        assert_eq!(cached_level(Some(&key), || Err("not generated again".into())).unwrap(), (good.clone(), 12, 4, true));
+        assert!(std::fs::read_dir(key.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        // A model cut short is a miss and is replaced.
+        std::fs::write(&key, &good[..good.len() / 2]).unwrap();
+        assert!(cache_get(&key).is_none());
+        assert_eq!(cached_level(Some(&key), make(&good)).unwrap().3, false);
+        assert_eq!(cache_get(&key), Some(good.clone()));
+        // So is one without its counts.
+        std::fs::remove_file(cache_stats_path(&key)).unwrap();
+        assert_eq!(cached_level(Some(&key), make(&good)).unwrap().3, false);
+        // No cache: always generated.
+        assert_eq!(cached_level(None, make(&good)).unwrap().3, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn level_coverage_and_min_sizes() {

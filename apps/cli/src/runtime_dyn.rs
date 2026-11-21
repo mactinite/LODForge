@@ -12,6 +12,10 @@ use lodforge_instances::WriteOptions;
 
 use crate::profile::ProfileArgs;
 
+/// zstd level of a compressed file rewritten in place (the level it was written with is not
+/// recorded).
+const RESTAMP_ZSTD: i32 = 3;
+
 fn has_zstd(bytes: &[u8]) -> bool {
     bytes.len() >= 16 && u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) & 1 != 0
 }
@@ -21,7 +25,7 @@ fn has_zstd(bytes: &[u8]) -> bool {
 fn stamp(path: &Path, token: &str) -> Result<bool> {
     use lodforge_instances::{grass::GrassFile, meshpack::MeshPack, statics::StaticsFile, trees::TreeFile};
     let bytes = std::fs::read(path)?;
-    let opts = WriteOptions { zstd: has_zstd(&bytes).then_some(3), crc: true };
+    let opts = WriteOptions { zstd: has_zstd(&bytes).then_some(RESTAMP_ZSTD), crc: true };
     let out = match bytes.get(..4) {
         Some(b"LFTR") => {
             let mut f = TreeFile::from_bytes(&bytes)?;
@@ -75,7 +79,8 @@ pub struct OcclusionArgs {
     /// Worldspaces; default: every worldspace with object LOD files in `--out`.
     #[arg(long, value_delimiter = ',')]
     pub worlds: Vec<String>,
-    #[arg(long, default_value = "High")]
+    /// Rule preset of the build the output came from (default Medium, as `build`).
+    #[arg(long, default_value = "Medium")]
     pub preset: String,
 }
 
@@ -88,7 +93,7 @@ pub fn occlusion(a: &OcclusionArgs) -> Result<()> {
     if std::env::var_os("LODFORGE_OCC_OUT").is_some() {
         p.vfs.add_loose_root(&a.out)?;
     }
-    let dir = a.profile.instance.join("tools").join("DynDOLOD").join("Edit Scripts").join("DynDOLOD");
+    let dir = a.profile.dyndolod_config_dir();
     let c = crate::dyndolod_build::Config::load(&p, &dir, &a.preset, false)?;
     let worlds: Vec<String> = if a.worlds.is_empty() {
         let terrain = a.out.join("meshes").join("terrain");
@@ -183,7 +188,7 @@ pub fn retype_and_restamp(p: &crate::profile::Profile, root: &Path, out: &Path, 
         }
         if changed || d.common.token != token {
             d.common.token = token.to_string();
-            let opts = WriteOptions { zstd: has_zstd(&bytes).then_some(3), crc: true };
+            let opts = WriteOptions { zstd: has_zstd(&bytes).then_some(RESTAMP_ZSTD), crc: true };
             std::fs::write(f, d.to_bytes(opts)?)?;
             files += 1;
         }
@@ -244,7 +249,7 @@ pub fn check_types(root: &Path, dir: &Path) -> Result<usize> {
                 bad += 1;
                 if examples.len() < 4 {
                     let tname = index.types.get(usize::from(it.impostor - 1)).map_or("<out of range>", |t| t.name.as_str());
-                    examples.push(format!("{}:{:06X} base {plugin}:{:06X} -> {tname}", d.common.plugins[usize::from(it.original.plugin)], it.original.form, it.base.form));
+                    examples.push(format!("{}:{:06X} base {plugin}:{:06X} -> {tname}", d.common.plugins.get(usize::from(it.original.plugin)).map_or("?", String::as_str), it.original.form, it.base.form));
                 }
             }
         }

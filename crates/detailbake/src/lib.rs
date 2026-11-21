@@ -35,13 +35,31 @@ use lodforge_nif::{AvObject, Block, LightingShader, Nif, Node, ObjectNet, TriSha
 use lodforge_objlod::mesh::{LodMesh, MeshPart, ShaderSource};
 use rayon::prelude::*;
 
-const SLSF2_VERTEX_COLORS: u32 = 1 << 5;
+use lodforge_nif::flags::{ALPHA_BLEND, ALPHA_TEST, SLSF2_VERTEX_COLORS};
 /// DynDOLOD's PBR albedo scale for LOD (`pbr_linear::SCALE` in the CLI).
 pub const PBR_SCALE: f32 = 0.65;
 /// Supersamples per texel along each axis.
 const SS: u32 = 2;
 /// Packing grid cell in texels; charts keep one free cell around them (the gutter).
 const BLOCK: u32 = 4;
+/// Smallest texture side the unwrap tries.
+const MIN_TEXTURE_SIZE: u32 = 32;
+/// Widest angle (degrees) between a chart's seed normal and a triangle it takes in.
+const CHART_CONE_DEGREES: f32 = 50.0;
+/// Most vertices of a LOD model the bake takes on.
+const MAX_LOD_VERTICES: usize = 60_000;
+/// Ambient-occlusion ray length: this share of the full model's diagonal, within these bounds
+/// (game units).
+const AO_RADIUS: (f32, f32, f32) = (0.08, 128.0, 1024.0);
+/// How far along the LOD normal (both ways) the full model's surface is looked for: share of the
+/// diagonal and bounds, as [AO_RADIUS].
+const SEARCH_DISTANCE: (f32, f32, f32) = (0.06, 64.0, 512.0);
+/// Alpha-tested layers a bake ray passes through before it gives up.
+const MAX_ALPHA_LAYERS: usize = 8;
+/// Alpha cut-off of a blended (not alpha-tested) shape.
+const BLEND_CUTOFF: f32 = 0.5;
+/// Encoder of the baked textures (CPU, so bakes run beside each other without the GPU).
+const BAKE_BC7_QUALITY: Bc7Quality = Bc7Quality::High;
 /// Albedo alpha marker during the bake: a texel without AO (kept out of the balance).
 const FIXED: f32 = 2.0;
 
@@ -111,30 +129,53 @@ impl Tex {
 pub struct Textures<'a> {
     read: &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
     exists: &'a (dyn Fn(&str) -> bool + Sync),
+    /// Decoded levels by path and mip level (not by the width asked for: every width at or
+    /// above a texture's own is its top level, which would be decoded and held once per width).
     cache: Mutex<HashMap<(String, u32), Option<Arc<Tex>>>>,
+    /// Width and mip count of the textures read so far (`None`: missing or not a DDS).
+    sizes: Mutex<HashMap<String, Option<(u32, u32)>>>,
+}
+
+/// The smallest mip level of a `width`-wide texture with `mip_count` levels that is at least
+/// `want_w` wide (the top one if none is).
+fn level_for(width: u32, mip_count: u32, want_w: u32) -> u32 {
+    let mut level = 0;
+    while level + 1 < mip_count && (width >> (level + 1)) >= want_w.max(1) {
+        level += 1;
+    }
+    level
 }
 
 impl<'a> Textures<'a> {
     pub fn new(read: &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync), exists: &'a (dyn Fn(&str) -> bool + Sync)) -> Textures<'a> {
-        Textures { read, exists, cache: Mutex::new(HashMap::new()) }
+        Textures { read, exists, cache: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) }
     }
 
     /// The smallest mip level of `path` at least `want_w` wide (the top one if none is).
     fn get(&self, path: &str, want_w: u32) -> Option<Arc<Tex>> {
-        let key = (path.to_string(), want_w);
+        // A texture seen before: its level is known without reading the file again.
+        let known = self.sizes.lock().unwrap().get(path).copied();
+        if let Some(size) = known {
+            let (width, mip_count) = size?;
+            if let Some(t) = self.cache.lock().unwrap().get(&(path.to_string(), level_for(width, mip_count, want_w))) {
+                return t.clone();
+            }
+        }
+        let loaded = (|| {
+            let b = (self.read)(path)?;
+            let info = lodforge_dds::parse(&b).ok()?;
+            Some((b, info))
+        })();
+        let Some((b, info)) = loaded else {
+            self.sizes.lock().unwrap().insert(path.to_string(), None);
+            return None;
+        };
+        self.sizes.lock().unwrap().insert(path.to_string(), Some((info.width, info.mip_count)));
+        let key = (path.to_string(), level_for(info.width, info.mip_count, want_w));
         if let Some(t) = self.cache.lock().unwrap().get(&key) {
             return t.clone();
         }
-        let t = (|| {
-            let b = (self.read)(path)?;
-            let info = lodforge_dds::parse(&b).ok()?;
-            let mut level = 0;
-            while level + 1 < info.mip_count && (info.width >> (level + 1)) >= want_w.max(1) {
-                level += 1;
-            }
-            let img = lodforge_dds::decode(&b, &info, level).ok()?;
-            Some(Arc::new(Tex { w: img.width, h: img.height, px: img.rgba.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect() }))
-        })();
+        let t = lodforge_dds::decode(&b, &info, key.1).ok().map(|img| Arc::new(Tex { w: img.width, h: img.height, px: img.rgba.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect() }));
         self.cache.lock().unwrap().insert(key, t.clone());
         t
     }
@@ -142,17 +183,16 @@ impl<'a> Textures<'a> {
     /// Drops the decoded textures (between worldspaces or when memory matters).
     pub fn clear(&self) {
         self.cache.lock().unwrap().clear();
+        self.sizes.lock().unwrap().clear();
     }
 }
 
 /// A texture slot as a Data-relative lower-case path (`textures\...`), `None` when empty.
+/// The normalisation every renderer uses ([`lodforge_nif::texture_path`]): folders before
+/// `textures\` (`data\`, `SkyrimHD\build\PC\data\`) are dropped.
 pub fn texture_path(slot: &str) -> Option<String> {
-    let t = slot.trim().replace('/', "\\").to_ascii_lowercase();
-    if t.is_empty() {
-        return None;
-    }
-    let t = t.strip_prefix("data\\").map(str::to_string).unwrap_or(t);
-    Some(if t.starts_with("textures\\") { t } else { format!("textures\\{}", t.trim_start_matches('\\')) })
+    let t = lodforge_nif::texture_path(slot.trim());
+    (!t.is_empty()).then_some(t)
 }
 
 fn srgb_to_linear(v: f32) -> f32 {
@@ -322,10 +362,10 @@ struct SrcShape {
 /// NiAlphaProperty flags of a shape -> its alpha cut-off (test threshold, or 0.5 for blending).
 fn cutoff_of(alpha: Option<(u16, u8)>) -> Option<f32> {
     let (flags, threshold) = alpha?;
-    if flags & 0x200 != 0 {
+    if flags & ALPHA_TEST != 0 {
         Some(threshold as f32 / 255.0)
-    } else if flags & 1 != 0 {
-        Some(0.5)
+    } else if flags & ALPHA_BLEND != 0 {
+        Some(BLEND_CUTOFF)
     } else {
         None
     }
@@ -588,12 +628,31 @@ fn chart_mask(c: &Chart, e: Vec2, d: f32, turn: bool) -> (usize, usize, Vec<(u16
 /// Packs the charts' real shapes into a `gw` x `gh` cell grid: biggest first, each at its
 /// lowest, then leftmost free position, turned by 90 degrees when that sits lower.
 fn pack_shapes(charts: &[Chart], extents: &[Vec2], d: f32, gw: u32, gh: u32) -> Option<(Vec<Place>, u32)> {
+    pack_masks(&chart_masks(charts, extents, d), gw, gh)
+}
+
+/// Both orientations of a chart's cell mask ([`chart_mask`]).
+type Masks = [(usize, usize, Vec<(u16, u16)>); 2];
+
+/// The masks of every chart at density `d`: what [`pack_masks`] places. They do not depend on
+/// the grid, so the search over texture sizes makes them once.
+fn chart_masks(charts: &[Chart], extents: &[Vec2], d: f32) -> Vec<Masks> {
+    charts.iter().zip(extents).map(|(c, e)| [chart_mask(c, *e, d, false), chart_mask(c, *e, d, true)]).collect()
+}
+
+/// The cells the charts need at least (each in its smaller orientation): a grid with fewer cells
+/// cannot hold them.
+fn least_cells(masks: &[Masks]) -> usize {
+    masks.iter().map(|m| m[0].2.len().min(m[1].2.len())).sum()
+}
+
+/// [`pack_shapes`] for masks made before.
+fn pack_masks(masks: &[Masks], gw: u32, gh: u32) -> Option<(Vec<Place>, u32)> {
     let (gw, gh) = (gw as usize, gh as usize);
-    let masks: Vec<[(usize, usize, Vec<(u16, u16)>); 2]> = charts.iter().zip(extents).map(|(c, e)| [chart_mask(c, *e, d, false), chart_mask(c, *e, d, true)]).collect();
-    let mut order: Vec<usize> = (0..charts.len()).collect();
+    let mut order: Vec<usize> = (0..masks.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(masks[i][0].2.len()));
     let mut grid = vec![false; gw * gh];
-    let mut out = vec![Place { x: 0, y: 0, turn: false }; charts.len()];
+    let mut out = vec![Place { x: 0, y: 0, turn: false }; masks.len()];
     let mut used = 0;
     for ci in order {
         let mut best: Option<(usize, usize, usize)> = None;
@@ -646,7 +705,7 @@ fn unwrap(m: &Lod, density: f32, max_size: u32) -> Unwrap {
     let fnorm: Vec<Vec3> = m.tris.iter().map(|t| (m.pos[t[1] as usize] - m.pos[t[0] as usize]).cross(m.pos[t[2] as usize] - m.pos[t[0] as usize])).collect();
     let mut order: Vec<usize> = (0..nf).collect();
     order.sort_by(|a, b| fnorm[*b].length().total_cmp(&fnorm[*a].length()));
-    let cos_limit = 50f32.to_radians().cos();
+    let cos_limit = CHART_CONE_DEGREES.to_radians().cos();
     let mut chart_of = vec![usize::MAX; nf];
     let mut charts: Vec<Chart> = Vec::new();
     for &seed in &order {
@@ -730,9 +789,16 @@ fn unwrap(m: &Lod, density: f32, max_size: u32) -> Unwrap {
     }
     // Texture size and density: grow the square, then lower the density at the cap.
     let mut d = density;
-    let mut size = 32;
+    let mut size = MIN_TEXTURE_SIZE;
+    // The masks at the target density serve every size tried; sizes whose grid has fewer cells
+    // than the charts cover cannot hold them and are not tried.
+    let masks = chart_masks(&charts, &extents, d);
+    let need = least_cells(&masks);
     let (placed, used) = loop {
-        if let Some(p) = pack_shapes(&charts, &extents, d, size / BLOCK, size / BLOCK) {
+        let cells = (size / BLOCK) as usize * (size / BLOCK) as usize;
+        if cells >= need
+            && let Some(p) = pack_masks(&masks, size / BLOCK, size / BLOCK)
+        {
             break p;
         }
         if size < max_size {
@@ -851,14 +917,19 @@ pub fn bake(src: &Source, lod_mesh: &LodMesh, tex: &Textures<'_>, p: &Params, ou
     if lod.tris.is_empty() {
         bail!("no lighting shapes");
     }
-    if lod.pos.len() > 60_000 {
+    if lod.pos.len() > MAX_LOD_VERTICES {
         bail!("too many vertices ({})", lod.pos.len());
     }
     let ext = src.max - src.min;
     let diag = ext.length();
-    let ao_radius = (diag * 0.08).clamp(128.0, 1024.0);
-    let search = (diag * 0.06).clamp(64.0, 512.0);
+    let ao_radius = (diag * AO_RADIUS.0).clamp(AO_RADIUS.1, AO_RADIUS.2);
+    let search = (diag * SEARCH_DISTANCE.0).clamp(SEARCH_DISTANCE.1, SEARCH_DISTANCE.2);
     let uw = unwrap(&lod, p.density, p.max_size);
+    // The unwrap gives a vertex to every chart it lies in; the written shape indexes them in
+    // 16 bits, so more than that cannot be baked (found here, before the rays are cast).
+    if uw.verts.len() > usize::from(u16::MAX) {
+        bail!("too many vertices after unwrapping ({} in {} charts)", uw.verts.len(), uw.charts);
+    }
     // With `pbr` (opt-in), a PBR full model gets a PBR bake (albedo as it is, RMAOS beside it)
     // for the TruePBR LOD shaders; otherwise the vanilla bake (PBR albedo x PBR_SCALE, AO in the
     // albedo).
@@ -994,7 +1065,7 @@ pub fn bake(src: &Source, lod_mesh: &LodMesh, tex: &Textures<'_>, p: &Params, ou
     // cut-off are passed through (up to 8 layers).
     let trace_solid = |o: Vec3, d: Vec3, tmax: f32| -> Option<Hit> {
         let mut tmin = 0.0;
-        for _ in 0..8 {
+        for _ in 0..MAX_ALPHA_LAYERS {
             let hit = src.bvh.trace(o, d, tmin, tmax, false)?;
             let (si, ti) = src.tri_ref[hit.tri as usize];
             let s = &src.shapes[si as usize];
@@ -1270,7 +1341,7 @@ fn dilate(alb: &mut [[f32; 4]], nrm: &mut [[f32; 4]], rm: &mut [[f32; 4]], w: us
 /// BC7 DDS with a full mip chain (colour filtered in linear light, normals renormalised).
 pub fn encode_dds(w: u32, h: u32, rgba: &[u8], kind: MipKind) -> Vec<u8> {
     let chain = mips::chain(w, h, rgba, 32, kind, Edge::Clamp);
-    let blocks: Vec<Vec<u8>> = chain.iter().map(|(cw, ch, px)| lodforge_gpu::bc7_cpu::encode(&RgbaImage { width: *cw, height: *ch, rgba: px }, Bc7Quality::High)).collect();
+    let blocks: Vec<Vec<u8>> = chain.iter().map(|(cw, ch, px)| lodforge_gpu::bc7_cpu::encode(&RgbaImage { width: *cw, height: *ch, rgba: px }, BAKE_BC7_QUALITY)).collect();
     lodforge_dds::write_bc7(w, h, &blocks)
 }
 
@@ -1392,11 +1463,52 @@ mod tests {
         assert!(b.misses * 50 < b.samples, "{} of {} samples missed", b.misses, b.samples);
         assert!(b.width >= 32 && b.width <= 256, "{}x{}", b.width, b.height);
         let nif = lodforge_nif::parse(&b.nif).expect("nif");
+        assert_eq!(nif.block_type(0), "BSFadeNode");
         assert!(nif.blocks.iter().any(|x| matches!(x, Block::TriShape(s) if s.triangles.len() == 2)));
         let info = lodforge_dds::parse(&b.normal).expect("dds");
         let img = lodforge_dds::decode(&b.normal, &info, 0).expect("decode");
         // Centre texel of the (single) chart: flat normal (128, 128, 255) within BC7 error.
         let c = &img.rgba[((img.height / 4) * img.width + img.width / 4) as usize * 4..][..3];
         assert!((c[0] as i32 - 128).abs() <= 6 && (c[1] as i32 - 128).abs() <= 6 && c[2] >= 245, "{c:?}");
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// Every width at or above a texture's own is its top level: one decoded copy, one read.
+    #[test]
+    fn the_texture_cache_holds_a_level_once() {
+        let rgba: Vec<u8> = (0..16 * 16).flat_map(|_| [10u8, 20, 30, 255]).collect();
+        let dds = lodforge_dds::write_bc7(16, 16, &[lodforge_gpu::bc7_cpu::encode(&RgbaImage { width: 16, height: 16, rgba: &rgba }, Bc7Quality::High)]);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = |p: &str| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (p == "textures/a.dds").then(|| dds.clone())
+        };
+        let exists = |_: &str| false;
+        let tex = Textures::new(&read, &exists);
+        let a = tex.get("textures/a.dds", 16).expect("texture");
+        for want in [1, 16, 64, 4096] {
+            assert!(Arc::ptr_eq(&a, &tex.get("textures/a.dds", want).expect("texture")), "want {want}");
+        }
+        assert_eq!(tex.cache.lock().unwrap().len(), 1);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // A missing texture is remembered too.
+        assert!(tex.get("textures/none.dds", 16).is_none() && tex.get("textures/none.dds", 32).is_none());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(level_for(1024, 11, 256), 2);
+        assert_eq!(level_for(1024, 11, 4096), 0);
+        assert_eq!(level_for(1024, 1, 16), 0);
+    }
+
+    /// Paths with folders before `textures\` resolve as they do for the renderers.
+    #[test]
+    fn texture_paths_drop_leading_folders() {
+        assert_eq!(texture_path(r"SkyrimHD\build\PC\Data\Textures\Rock.dds").as_deref(), Some(r"textures\rock.dds"));
+        assert_eq!(texture_path(" data/textures/a.dds ").as_deref(), Some(r"textures\a.dds"));
+        assert_eq!(texture_path(r"landscape\a.dds").as_deref(), Some(r"textures\landscape\a.dds"));
+        assert_eq!(texture_path("  "), None);
     }
 }

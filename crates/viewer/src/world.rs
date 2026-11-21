@@ -6,6 +6,7 @@
 //! settings when the load order is available.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -105,11 +106,10 @@ impl QuadId {
     }
 }
 
-/// `lodsettings\<World>.lod` (16 bytes): south-west cell, stride, min and max level.
+/// `lodsettings\<World>.lod` (16 bytes): south-west cell, stride (not read), min and max level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LodSettings {
     pub south_west: (i32, i32),
-    pub stride: i32,
     pub min_level: i32,
     pub max_level: i32,
 }
@@ -124,7 +124,6 @@ impl LodSettings {
             |o: usize| i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         Some(LodSettings {
             south_west: (i16_at(0), i16_at(2)),
-            stride: i32_at(4),
             min_level: i32_at(8),
             max_level: i32_at(12),
         })
@@ -178,8 +177,6 @@ pub struct QuadFile {
     pub quad: QuadId,
     /// Data-relative path (normalized).
     pub path: String,
-    /// The season has its own file (`false`: the default season's file stands in).
-    pub seasonal: bool,
 }
 
 /// The generated LOD of one worldspace and season.
@@ -197,11 +194,12 @@ pub struct WorldFiles {
     pub tree_list: Option<String>,
     pub tree_atlas: Option<String>,
     pub tree_atlas_normal: Option<String>,
-    /// `meshes\lod\grass\*_lod1.nif` (Community Shaders Grass Optimizations meshes).
-    pub grass_models: Vec<String>,
     pub lodsettings: Option<LodSettings>,
     /// LODForge Runtime files (trees, repeated statics); empty for a classic output.
     pub runtime: crate::runtime::RuntimeFiles,
+    /// [`WorldFiles::grid_origin`], worked out once (the file lists do not change afterwards).
+    #[serde(skip)]
+    pub(crate) grid: OnceLock<(i32, i32)>,
 }
 
 impl WorldFiles {
@@ -243,7 +241,12 @@ impl WorldFiles {
 
     /// Grid origin: lodsettings when known, else the smallest block coordinate at the top level
     /// (every block of a level is `level` cells apart, so any block's coordinates are on the grid).
+    /// Worked out on the first call: every frame asks for it.
     pub fn grid_origin(&self) -> (i32, i32) {
+        *self.grid.get_or_init(|| self.compute_grid_origin())
+    }
+
+    fn compute_grid_origin(&self) -> (i32, i32) {
         if let Some(l) = self.lodsettings {
             return l.south_west;
         }
@@ -264,21 +267,6 @@ impl WorldFiles {
             y = y.min(qy);
         }
         (x.rem_euclid(top), y.rem_euclid(top))
-    }
-
-    /// Bounding rectangle in cells of every LOD4 (or finest available) block, inclusive of the
-    /// block's cells.
-    pub fn cell_bounds(&self) -> Option<((i32, i32), (i32, i32))> {
-        let mut it = self.terrain.iter().chain(&self.objects).map(|f| f.quad);
-        let f = it.next()?;
-        let mut b = ((f.x, f.y), (f.x + f.level - 1, f.y + f.level - 1));
-        for q in it {
-            b.0.0 = b.0.0.min(q.x);
-            b.0.1 = b.0.1.min(q.y);
-            b.1.0 = b.1.0.max(q.x + q.level - 1);
-            b.1.1 = b.1.1.max(q.y + q.level - 1);
-        }
-        Some(b)
     }
 }
 
@@ -335,15 +323,9 @@ fn quad_files(paths: &[String], world: &str, ext: &str, season: Option<&str>) ->
     by_quad
         .into_iter()
         .filter_map(|(quad, (default, seasonal))| match (seasonal, default) {
-            (Some(p), _) => Some(QuadFile {
+            (Some(p), _) | (None, Some(p)) => Some(QuadFile {
                 quad,
                 path: normalize(&p),
-                seasonal: true,
-            }),
-            (None, Some(p)) => Some(QuadFile {
-                quad,
-                path: normalize(&p),
-                seasonal: false,
             }),
             (None, None) => None,
         })
@@ -397,12 +379,6 @@ pub fn discover(
             })
             .filter(|p| lister.exists(p))
     });
-    let grass_models = lister
-        .list("meshes\\lod\\grass\\")
-        .into_iter()
-        .map(|p| normalize(&p))
-        .filter(|p| p.ends_with("_lod1.nif"))
-        .collect();
     let lodsettings = files
         .read(&format!("lodsettings\\{wl}.lod"))
         .and_then(|b| LodSettings::parse(&b));
@@ -417,9 +393,9 @@ pub fn discover(
         tree_list,
         tree_atlas,
         tree_atlas_normal,
-        grass_models,
         lodsettings,
         runtime,
+        grid: OnceLock::new(),
     }
 }
 
@@ -541,7 +517,7 @@ mod tests {
                     }
             })
             .unwrap();
-        assert!(t0.seasonal && t0.path.ends_with("tamriel.4.0.0.win.btr"));
+        assert!(t0.path.ends_with("tamriel.4.0.0.win.btr"));
         let t1 = w
             .terrain
             .iter()
@@ -554,7 +530,7 @@ mod tests {
                     }
             })
             .unwrap();
-        assert!(!t1.seasonal && t1.path.ends_with("tamriel.4.4.0.btr"));
+        assert!(t1.path.ends_with("tamriel.4.4.0.btr"));
         assert_eq!(w.trees.len(), 1);
         assert_eq!(
             w.tree_list.as_deref(),
@@ -573,7 +549,7 @@ mod tests {
         assert_eq!(d, "textures\\terrain\\tamriel\\tamriel.4.0.0.win.dds");
         assert_eq!(n, "textures\\terrain\\tamriel\\tamriel.4.0.0_n.dds");
         let d = discover(&m, &m, "Tamriel", None);
-        assert!(d.terrain.iter().all(|f| !f.seasonal));
+        assert!(d.terrain.iter().all(|f| !f.path.contains(".win.")));
     }
 
     struct LodSettingsBytes;

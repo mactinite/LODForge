@@ -3,6 +3,42 @@
 
 export type Unlisten = () => void;
 
+/** The backend's commands (the `#[tauri::command]` functions of main.rs). */
+export const COMMANDS = {
+  launchArgs: "launch_args",
+  listProfiles: "list_profiles",
+  mo2Running: "mo2_running",
+  profileInfo: "profile_info",
+  startBuild: "start_build",
+  cancelBuild: "cancel_build",
+  openViewer: "open_viewer",
+  configFiles: "config_files",
+  readConfig: "read_config",
+  writeConfig: "write_config",
+  resetConfig: "reset_config",
+  readReport: "read_report",
+} as const;
+
+/** The backend's events (the `EVENT_*` constants of main.rs). */
+export const EVENTS = {
+  /** One line of the build's standard output (JSON stage events among them). */
+  buildLine: "build-line",
+  /** One line of the build's error stream. */
+  buildError: "build-error",
+  /** The build ended; sent once, after its last output line (`BuildExit`). */
+  buildExit: "build-exit",
+  /** The viewer ended with an error (its last error lines as text). */
+  viewerError: "viewer-error",
+} as const;
+
+/** Payload of `build-exit`. */
+export interface BuildExit {
+  /** Process exit code (-1 when it has none). */
+  code: number;
+  /** The build was cancelled from the UI. */
+  cancelled: boolean;
+}
+
 interface TauriGlobal {
   core: { invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
   event: { listen: (name: string, h: (e: { payload: unknown }) => void) => Promise<Unlisten> };
@@ -34,8 +70,8 @@ export interface ConfigFile {
   name: string;
   /** Format id, see configFormats.ts. */
   format: string;
-  /** Where the file in use comes from: `overlay` (LODForge Config mod), `dyndolod` or `missing`. */
-  source: "overlay" | "dyndolod" | "missing";
+  /** Where the file in use comes from: `overlay` (LODForge Config mod) or `dyndolod`. */
+  source: "overlay" | "dyndolod";
   size: number;
   /** Read by the LODForge build (the rest are DynDOLOD/TexGen-only). */
   used: boolean;
@@ -53,7 +89,8 @@ export interface BuildEvent {
 const mock = (() => {
   const handlers: Record<string, ((e: { payload: unknown }) => void)[]> = {};
   const fire = (name: string, payload: unknown) => (handlers[name] || []).forEach((h) => h({ payload }));
-  let polls = 0;
+  let timers: ReturnType<typeof setTimeout>[] = [];
+  const later = (f: () => void, ms: number) => timers.push(setTimeout(f, ms));
   const overlay: Record<string, string> = {};
   const files: Record<string, string> = {
     "Configs\\DynDOLOD_SSE_mod_world_ignore.txt": "// ignore all references added by mod to worldspace\r\nJKs Skyrim.esp=MarkarthWorld,SolitudeWorld,WindhelmWorld\r\n",
@@ -74,56 +111,63 @@ const mock = (() => {
     invoke: async <T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> => {
       const r = (v: unknown) => v as T;
       switch (cmd) {
-        case "launch_args": {
+        case COMMANDS.launchArgs: {
           const q = new URLSearchParams(location.search);
           return r({ instance: q.get("instance"), profile: q.get("profile") });
         }
-        case "list_profiles":
+        case COMMANDS.listProfiles:
           return r(["Default", "Testing"]);
-        case "profile_info":
+        case COMMANDS.profileInfo:
           return r({ plugins: 236, worlds: ["Tamriel", "MarkarthWorld", "Blackreach", "DLC2SolstheimWorld"], seasons: ["SPR", "SUM", "AUT", "WIN"], missing_archives: 0, runtime_plugin: true, grass_cache: 0, dyndolod_dll: false, ms: 212 });
-        case "mo2_running":
+        case COMMANDS.mo2Running:
           return r(false);
-        case "config_files":
+        case COMMANDS.configFiles:
           return r(Object.keys(files).map((name) => ({ name, format: formatOf(name), source: overlay[name] !== undefined ? "overlay" : "dyndolod", size: (overlay[name] ?? files[name]).length, used: true })));
-        case "read_config":
+        case COMMANDS.readConfig:
           return r(overlay[args.name as string] ?? files[args.name as string] ?? "");
-        case "write_config":
+        case COMMANDS.writeConfig:
           overlay[args.name as string] = args.text as string;
           return r(null);
-        case "reset_config":
+        case COMMANDS.resetConfig:
           delete overlay[args.name as string];
           return r(null);
-        case "read_report":
+        case COMMANDS.readReport:
           return r(treeReport);
-        case "start_build": {
+        case COMMANDS.startBuild: {
           // Same check as main.rs check_build_args.
           const a = (args.args as string[]) ?? [];
           if (a[0] !== "build") throw "the command must start with `build`";
           if (a.some((x, i) => x === "--mode" && a[i + 1] !== "dyndolod")) throw "the UI builds DynDOLOD style only (--mode dyndolod)";
-          polls = 0;
+          timers.forEach(clearTimeout);
+          timers = [];
           const stages: [string, string, string | null, number][] = [
             ["Tamriel", "terrain-meshes", null, 3600], ["all", "texgen", null, 20000], ["all", "tree-models", null, 105000],
             ["Tamriel", "terrain-textures", null, 17500], ["Tamriel", "dyndolod-export", null, 3300], ["Tamriel", "objects", null, 131000],
             ["all", "plugins", null, 7900], ["all", "occlusion", null, 517000],
           ];
           stages.forEach(([world, stage, season, ms], i) => {
-            setTimeout(() => fire("build-line", JSON.stringify({ event: "begin", world, stage, season })), 600 * i + 50);
-            setTimeout(() => fire("build-line", JSON.stringify({ event: "stage", world, stage, season, ms })), 600 * (i + 1));
+            later(() => fire(EVENTS.buildLine, JSON.stringify({ event: "begin", world, stage, season })), 600 * i + 50);
+            later(() => fire(EVENTS.buildLine, JSON.stringify({ event: "stage", world, stage, season, ms })), 600 * (i + 1));
           });
+          // The CLI's last line, then the exit the backend reports after the output ended.
+          later(() => fire(EVENTS.buildLine, JSON.stringify({ event: "done", ms: 600 * stages.length, failed: 0 })), 600 * stages.length + 100);
+          later(() => fire(EVENTS.buildExit, { code: 0, cancelled: false }), 600 * stages.length + 300);
           // One of each kind of log line the UI grades (stages.ts classify).
           const lines: [string, string][] = [
-            ["build-error", "note: ignoring generated LOD plugins in the load order: DynDOLOD.esm (output of an earlier LOD run, never an input)"],
-            ["build-line", "Tamriel: 543 impostor types (543 from cache), 95 pages, 2467.9 MiB"],
-            ["build-error", "occlusion: MarkarthWorld: no cell lies in a Border Region, +Border dropped"],
-            ["build-error", "warning: Tamriel: 120 of 5697 cells have no NGIO grass cache file"],
-            ["build-error", "Tamriel objects: reading meshes\\terrain\\Tamriel\\Tamriel.4.0.0.btr: file not found"],
+            [EVENTS.buildError, "note: ignoring generated LOD plugins in the load order: DynDOLOD.esm (output of an earlier LOD run, never an input)"],
+            [EVENTS.buildLine, "Tamriel: 543 impostor types (543 from cache), 95 pages, 2467.9 MiB"],
+            [EVENTS.buildError, "occlusion: MarkarthWorld: no cell lies in a Border Region, +Border dropped"],
+            [EVENTS.buildError, "warning: Tamriel: 120 of 5697 cells have no NGIO grass cache file"],
+            [EVENTS.buildError, "Tamriel objects: reading meshes\\terrain\\Tamriel\\Tamriel.4.0.0.btr: file not found"],
           ];
-          lines.forEach(([ev, text], i) => setTimeout(() => fire(ev, text), 700 + 600 * i));
+          lines.forEach(([ev, text], i) => later(() => fire(ev, text), 700 + 600 * i));
           return r(null);
         }
-        case "build_status":
-          return r(++polls > 12 ? 0 : null);
+        case COMMANDS.cancelBuild:
+          timers.forEach(clearTimeout);
+          timers = [];
+          fire(EVENTS.buildExit, { code: 1, cancelled: true });
+          return r(null);
         default:
           return r(null);
       }

@@ -142,9 +142,15 @@ impl Files for VfsFiles {
 fn settings(a: &Args) -> Result<ViewSettings> {
     let mode = match a.levels.to_ascii_lowercase().as_str() {
         "game" => LodMode::Game { distance_mult: a.lod_distance },
-        l => LodMode::Single(l.trim_start_matches("lod").parse().with_context(|| format!("--levels {l}: expected game, 4, 8, 16 or 32"))?),
+        l => {
+            let level: i32 = l.trim_start_matches("lod").parse().with_context(|| format!("--levels {l}: expected game, 4, 8, 16 or 32"))?;
+            if !world::LEVELS.contains(&level) {
+                return Err(anyhow!("--levels {l}: expected game, 4, 8, 16 or 32"));
+            }
+            LodMode::Single(level)
+        }
     };
-    Ok(ViewSettings { mode, lod_distances: lod_distances(a), layers: Layers::parse(&a.layers), shading: Shading::parse(&a.shading).ok_or_else(|| anyhow!("--shading {}: expected textured, unlit, normals, flat, level or kind", a.shading))?, normal_maps: !a.no_normals, lod_source: lodforge_viewer::runtime::LodSource::parse(&a.lod_source).ok_or_else(|| anyhow!("--lod-source {}: expected auto, runtime or classic", a.lod_source))?, runtime: runtime_params(a)?, ..ViewSettings::default() })
+    Ok(ViewSettings { mode, lod_distances: lod_distances(a), layers: Layers::parse(&a.layers).map_err(|e| anyhow!("--layers {}: {e}", a.layers))?, shading: Shading::parse(&a.shading).ok_or_else(|| anyhow!("--shading {}: expected textured, unlit, normals, flat, level or kind", a.shading))?, normal_maps: !a.no_normals, lod_source: lodforge_viewer::runtime::LodSource::parse(&a.lod_source).ok_or_else(|| anyhow!("--lod-source {}: expected auto, runtime or classic", a.lod_source))?, runtime: runtime_params(a)?, ..ViewSettings::default() })
 }
 
 fn runtime_params(a: &Args) -> Result<lodforge_viewer::runtime::RuntimeParams> {
@@ -315,7 +321,7 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(lo) = &load_order {
         settings.atmosphere_data = atmosphere(lo, &world_name, &a.weather);
     }
-    let camera = a.camera.as_deref().map(|c| FreeCam::parse(c).ok_or_else(|| anyhow!("--camera {c}: expected x,y,z[,yaw,pitch]"))).transpose()?.map(|c| FreeCam { fov: a.fov, ..c });
+    let camera = a.camera.as_deref().map(|c| FreeCam::parse(c).ok_or_else(|| anyhow!("--camera {c}: expected x,y,z[,yaw,pitch] as finite numbers"))).transpose()?.map(|c| FreeCam { fov: a.fov, ..c });
 
     let lod_center = a
         .lod_center
@@ -350,6 +356,9 @@ pub fn run(a: &Args) -> Result<()> {
 
     if let Some(png) = &a.screenshot {
         let (w, h) = a.size.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))).ok_or_else(|| anyhow!("--size {}: expected WxH", a.size))?;
+        if w == 0 || h == 0 {
+            return Err(anyhow!("--size {}: width and height must be at least 1", a.size));
+        }
         let wf = world::discover(files.as_ref(), lister.as_ref(), &world_name, a.season.as_deref());
         let t = std::time::Instant::now();
         let (bytes, messages) = lodforge_viewer::screenshot(lodforge_viewer::ScreenshotConfig { files, world: wf, load, settings, camera, lod_center, width: w, height: h, samples: a.samples })?;
@@ -361,6 +370,11 @@ pub fn run(a: &Args) -> Result<()> {
         return Ok(());
     }
 
+    // The LOD water type belongs to the worldspace: the window asks again when the world changes.
+    let atmosphere_for = load_order.map(|lo| {
+        let weather = a.weather.clone();
+        Box::new(move |world: &str| atmosphere(&lo, world, &weather)) as Box<dyn Fn(&str) -> lodforge_viewer::atmosphere::Atmosphere>
+    });
     release_private_console();
     app::run(app::ViewerConfig {
         files,
@@ -374,6 +388,7 @@ pub fn run(a: &Args) -> Result<()> {
         title: format!("LODForge viewer - {} - {}", world_name, out_dir.display()),
         screenshot_dir: std::env::current_dir().unwrap_or_else(|_| out_dir.clone()),
         load_order: a.instance.is_some(),
+        atmosphere_for,
     })
 }
 

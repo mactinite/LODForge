@@ -3,8 +3,8 @@
 `lodforge view` shows a worldspace's generated LOD the way the game arranges it, so a build can
 be inspected and checked without launching Skyrim: terrain LOD (`.btr` with its diffuse and
 normal tiles), object LOD (`.bto`, including the tree and grass billboards DynDOLOD-style output
-puts there), classic tree LOD (`.lst`/`.btt` over the tree atlas) and the Grass Optimizations
-meshes listed for reference. The same renderer works without a window for automation.
+puts there) and classic tree LOD (`.lst`/`.btt` over the tree atlas). The same renderer works
+without a window for automation.
 
 ## Running it
 
@@ -209,8 +209,8 @@ has the same fields. Tolerances are in `lodforge_viewer::checks::Tolerances`.
   viewer is for geometry, placement, texture and LOD-level inspection rather than final looks.
 - Terrain LOD normal maps are read as model-space normals with the up axis in green, as the LOD
   landscape shader does.
-- Grass Optimizations meshes (`meshes\lod\grass\*_lod1.nif`) are listed but not placed: their
-  positions come from the grass cache at run time.
+- Grass Optimizations meshes (`meshes\lod\grass\*_lod1.nif`) are not shown: their positions
+  come from the grass cache at run time.
 - Dynamic LOD placed by DynDOLOD.esp at run time is not shown, nor the runtime's dynamic LOD
   (`.dyn.bin`) or far grass (`.lfg`).
 - The viewer has no loaded cells: the game draws full 3D (and no LOD) in the cells around the

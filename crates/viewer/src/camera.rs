@@ -7,6 +7,8 @@
 use glam::{Mat4, Vec3, Vec3Swizzles, Vec4};
 use serde::{Deserialize, Serialize};
 
+use crate::tunables::{NEAR_PLANE, PITCH_LIMIT};
+
 /// Free camera. `yaw` is the heading in degrees clockwise from north (+Y), as the game's Z
 /// rotation; `pitch` is degrees above the horizon.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -60,7 +62,7 @@ impl FreeCam {
     /// Turns by mouse deltas (pixels); positive dx turns right, positive dy looks down.
     pub fn turn(&mut self, dx: f32, dy: f32, sensitivity: f32) {
         self.yaw = (self.yaw + dx * sensitivity).rem_euclid(360.0);
-        self.pitch = (self.pitch - dy * sensitivity).clamp(-89.0, 89.0);
+        self.pitch = (self.pitch - dy * sensitivity).clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 
     /// Looks at a point from the current position.
@@ -73,22 +75,23 @@ impl FreeCam {
         self.pitch = (d.z / d.xy().length().max(1e-6))
             .atan()
             .to_degrees()
-            .clamp(-89.0, 89.0);
+            .clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 
-    /// `x,y,z,yaw,pitch` (yaw and pitch optional).
+    /// `x,y,z,yaw,pitch` (yaw and pitch optional). Every number must be finite; the pitch is
+    /// clamped to what the camera can hold (straight up or down has no heading).
     pub fn parse(s: &str) -> Option<FreeCam> {
         let v: Vec<f32> = s
             .split(',')
             .map(|p| p.trim().parse::<f32>().ok())
             .collect::<Option<_>>()?;
-        if v.len() < 3 || v.len() > 5 {
+        if v.len() < 3 || v.len() > 5 || v.iter().any(|x| !x.is_finite()) {
             return None;
         }
         Some(FreeCam {
             pos: [v[0], v[1], v[2]],
             yaw: v.get(3).copied().unwrap_or(0.0),
-            pitch: v.get(4).copied().unwrap_or(-20.0),
+            pitch: v.get(4).copied().unwrap_or(-20.0).clamp(-PITCH_LIMIT, PITCH_LIMIT),
             ..Default::default()
         })
     }
@@ -166,7 +169,7 @@ impl ViewParams {
     pub fn free(c: &FreeCam, aspect: f32) -> ViewParams {
         ViewParams {
             view: c.view(),
-            proj: c.projection(aspect, 8.0),
+            proj: c.projection(aspect, NEAR_PLANE),
             eye: Vec3::from(c.pos),
             ortho: false,
         }
@@ -253,6 +256,12 @@ mod tests {
         let p = FreeCam::parse("1, 2, 3, 90, -10").unwrap();
         assert_eq!((p.pos, p.yaw, p.pitch), ([1.0, 2.0, 3.0], 90.0, -10.0));
         assert!(FreeCam::parse("1,2").is_none());
+        // Straight down is clamped (no heading there), and non-finite numbers are refused.
+        let down = FreeCam::parse("0,0,0,0,-90").unwrap();
+        assert_eq!(down.pitch, -PITCH_LIMIT);
+        assert!(down.view().is_finite());
+        assert!(FreeCam::parse("nan,0,0").is_none());
+        assert!(FreeCam::parse("0,0,0,inf,0").is_none());
     }
 
     #[test]

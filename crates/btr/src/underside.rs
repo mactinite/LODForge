@@ -14,7 +14,7 @@ use lodforge_nif::{
 use crate::bounds::{Aabb, BBox};
 use crate::input::{CELL_UNITS, TerrainInput};
 use crate::mesh::{QuadOptions, build_quad};
-use crate::settings::ControlFile;
+use crate::settings::{ControlFile, level_index_checked};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UndersideSettings {
@@ -126,13 +126,21 @@ pub struct UndersideQuad {
 /// Builds every quad of the lattice that holds terrain, sorted by (y, x). Cells outside the
 /// settings' clip rectangle are left out of the input first.
 pub fn build(input: &TerrainInput, s: &UndersideSettings) -> Result<Vec<UndersideQuad>, String> {
-    let mut input = input.clone();
-    input.south_west = s.south_west;
-    input.default_land = s.land_height;
-    input.default_water = s.water_height;
+    // `LODLevel` comes from the export file: 0 would divide by zero in the quad lattice.
+    if level_index_checked(s.level).is_none() {
+        return Err(format!("underside of {}: LODLevel {} is not a LOD level (4, 8, 16 or 32)", s.world, s.level));
+    }
+    // Only the cells inside the clip rectangle are copied, not the whole input.
     let lo = (s.min_x.unwrap_or(i32::MIN), s.min_y.unwrap_or(i32::MIN));
     let hi = (s.max_x.unwrap_or(i32::MAX), s.max_y.unwrap_or(i32::MAX));
-    input.clip(lo, hi);
+    let input = TerrainInput {
+        world: input.world.clone(),
+        south_west: s.south_west,
+        max_level: input.max_level,
+        default_land: s.land_height,
+        default_water: s.water_height,
+        cells: input.cells.iter().filter(|c| c.x >= lo.0 && c.x <= hi.0 && c.y >= lo.1 && c.y <= hi.1).cloned().collect(),
+    };
     let field = input.sampler();
     let opts = QuadOptions {
         level: s.level,
@@ -198,11 +206,15 @@ pub fn build(input: &TerrainInput, s: &UndersideSettings) -> Result<Vec<Undersid
 /// The underside shader (spec 4.2): default type, ZBuffer_Test | Model_Space_Normals |
 /// Cast_Shadows, ZBuffer_Write, clamp, glossiness 1.
 pub fn underside_shader(texture_set: u32) -> LightingShader {
+    /// `ZBuffer_Test | Model_Space_Normals | Cast_Shadows`.
+    const FLAGS1: u32 = 0x8000_1200;
+    /// `ZBuffer_Write`.
+    const FLAGS2: u32 = 0x0000_0001;
     LightingShader {
         shader_type: 0,
         net: ObjectNet::default(),
-        flags1: 0x8000_1200,
-        flags2: 0x0000_0001,
+        flags1: FLAGS1,
+        flags2: FLAGS2,
         uv_offset: [0.0, 0.0],
         uv_scale: [1.0, 1.0],
         texture_set: Some(texture_set),
@@ -253,7 +265,7 @@ pub fn to_nif(world: &str, season: Option<&str>, quads: &[UndersideQuad]) -> Nif
         nif.add_block(Block::TriShape(TriShape {
             av: AvObject {
                 net: ObjectNet::default(),
-                flags: 0xE,
+                flags: crate::btr::SHAPE_FLAGS,
                 transform: Transform {
                     translation: [q.x as f32 * CELL_UNITS, q.y as f32 * CELL_UNITS, 0.0],
                     scale: q.level as f32,
@@ -420,6 +432,11 @@ mod tests {
                     + (q.positions.iter().map(|p| p[0]).fold(f32::MAX, f32::min)) * 32.0
             );
         }
+        // A level from a broken export file is an error, not a division by zero.
+        for level in [0, -32, 5] {
+            assert!(build(&input, &UndersideSettings { level, ..s.clone() }).is_err(), "level {level}");
+        }
+        assert!(build(&input, &UndersideSettings::parse("LODLevel=0\n")).is_err());
         let nif = to_nif("W", None, &quads);
         let bytes = nif.to_bytes().unwrap();
         let back = parse(&bytes).unwrap();

@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::files::Files;
 use crate::mesh::{FileKind, ShapeKind, ShapeMesh};
 use crate::trees::{TreeRef, TreeType};
-use crate::world::{CELL_UNITS, QuadId, WorldFiles};
+use crate::world::{QuadId, WorldFiles};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Severity {
@@ -630,7 +630,7 @@ pub struct HeightField {
     shapes: Vec<(Vec<[f32; 3]>, Vec<u32>)>,
 }
 
-const HF_CELL: f32 = 512.0;
+const HF_CELL: f32 = crate::tunables::HEIGHT_FIELD_CELL;
 
 impl HeightField {
     pub fn new(quads: &[&LoadedQuad]) -> HeightField {
@@ -797,7 +797,6 @@ fn tree_checks(quads: &[&LoadedQuad], trees: &TreeData, tol: &Tolerances, issues
             issues.push(Issue::new(Severity::Warning, "tree_sunken", format!("{file}: {sunken} tree billboards start more than {:.0} units below the terrain LOD (worst {d:.0})", tol.tree_sink)).file(file).level(4).at(p));
         }
     }
-    let _ = CELL_UNITS;
 }
 
 #[cfg(test)]
@@ -879,12 +878,10 @@ mod tests {
                 QuadFile {
                     quad: a.quad,
                     path: a.path.clone(),
-                    seasonal: false,
                 },
                 QuadFile {
                     quad: b.quad,
                     path: b.path.clone(),
-                    seasonal: false,
                 },
             ],
             ..Default::default()
@@ -994,12 +991,10 @@ mod tests {
                 QuadFile {
                     quad: a.quad,
                     path: a.path.clone(),
-                    seasonal: false,
                 },
                 QuadFile {
                     quad: top.quad,
                     path: top.path.clone(),
-                    seasonal: false,
                 },
             ],
             ..Default::default()

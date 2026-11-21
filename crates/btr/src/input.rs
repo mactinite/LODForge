@@ -17,6 +17,10 @@ pub const CELL_STEPS: i32 = 32;
 pub const STEP_UNITS: f32 = 128.0;
 /// Game units per cell side.
 pub const CELL_UNITS: f32 = 4096.0;
+/// A stored water height at or beyond +-2^24 is not a height: XCLW holds FLT_MAX for "use the
+/// worldspace default" (and vanilla Tamriel garbage near 2^31 and 2^32), xLODGen's terrain dump
+/// writes -FLT_MAX for "no water".
+pub const WATER_HEIGHT_LIMIT: f32 = 16_777_216.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerrainCell {
@@ -174,12 +178,12 @@ impl<'a> HeightField<'a> {
         let col = (gx - cx * CELL_STEPS) as usize;
         let row = (gy - cy * CELL_STEPS) as usize;
         let xs: &[(i32, usize)] = if col == 0 {
-            &[(0, 0), (-1, 32)]
+            &[(0, 0), (-1, GRID - 1)]
         } else {
             &[(0, col)]
         };
         let ys: &[(i32, usize)] = if row == 0 {
-            &[(0, 0), (-1, 32)]
+            &[(0, 0), (-1, GRID - 1)]
         } else {
             &[(0, row)]
         };

@@ -66,12 +66,10 @@ const TILING_TOLERANCE: f32 = 0.01;
 pub fn diffuse(nif: &Nif, s: &TriShape) -> Option<String> {
     let Some(Block::LightingShader(sh)) = s.shader_property.and_then(|r| nif.blocks.get(r as usize)) else { return None };
     let Some(Block::TextureSet(t)) = sh.texture_set.and_then(|r| nif.blocks.get(r as usize)) else { return None };
-    let d = t.first()?.trim().replace('/', "\\").to_ascii_lowercase();
-    if d.is_empty() {
-        return None;
-    }
-    let d = d.trim_start_matches('\\').to_string();
-    Some(if d.starts_with("textures\\") { d } else { format!("textures\\{d}") })
+    // The normalisation texgen renders with ([`lodforge_nif::texture_path`]): a path stored with
+    // folders before `textures\` (`data\textures\...`) names the same file there and here.
+    let d = lodforge_nif::texture_path(t.first()?.trim());
+    (!d.is_empty()).then_some(d)
 }
 
 fn alpha_threshold(nif: &Nif, s: &TriShape) -> Option<u8> {

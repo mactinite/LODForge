@@ -408,11 +408,14 @@ pub fn select_tree_meshes(trees: &[Tree], meshes: &[PackMesh], bounds: &[[f32; 6
 
 /// The statics records drawn for a camera (`StaticCull.hlsl`): in the game arrangement each
 /// record inside its level's distance band, the switch to the next level placed inside the band
-/// by the reference's hash; with one level shown, that level's records.
-pub fn select_statics(st: &[Static], meshes: &[PackMesh], cam: Vec3, planes: &[Vec4; 5], mode: LodMode, d: &LodDistances, band: f32) -> PackFrame {
+/// by the reference's hash; with one level shown, that level's records. `large_refs_only` keeps
+/// the records of large-reference meshes alone.
+#[allow(clippy::too_many_arguments)]
+pub fn select_statics(st: &[Static], meshes: &[PackMesh], cam: Vec3, planes: &[Vec4; 5], mode: LodMode, d: &LodDistances, band: f32, large_refs_only: bool) -> PackFrame {
     let ends = |mult: f32| [d.level0 * mult, d.level1 * mult, d.maximum * mult, f32::INFINITY];
     let pairs = st
         .iter()
+        .filter(|s| s.large_ref || !large_refs_only)
         .filter(|s| match mode {
             LodMode::Single(level) => i32::from(4u8 << s.level) == level,
             LodMode::Game { distance_mult } => {
@@ -522,12 +525,18 @@ mod tests {
         let d = LodDistances { level0: 10_000.0, level1: 20_000.0, maximum: 40_000.0 };
         let planes = [Vec4::new(0.0, 0.0, 0.0, 1.0); 5];
         let all = vec![s(0, 5_000.0), s(1, 5_000.0), s(0, 15_000.0), s(1, 15_000.0), s(3, 100_000.0)];
-        let f = select_statics(&all, &m, Vec3::ZERO, &planes, LodMode::Game { distance_mult: 1.0 }, &d, 2048.0);
+        let f = select_statics(&all, &m, Vec3::ZERO, &planes, LodMode::Game { distance_mult: 1.0 }, &d, 2048.0, false);
         // LOD4 near, LOD8 in its band, LOD32 far.
         assert_eq!(f.instances.len(), 3);
         let xs: Vec<f32> = f.instances.iter().map(|i| i.rows[0][3]).collect();
         assert!(xs.contains(&5_000.0) && xs.contains(&15_000.0) && xs.contains(&100_000.0));
-        let f = select_statics(&all, &m, Vec3::ZERO, &planes, LodMode::Single(8), &d, 2048.0);
+        let f = select_statics(&all, &m, Vec3::ZERO, &planes, LodMode::Single(8), &d, 2048.0, false);
         assert_eq!(f.instances.len(), 2);
+        // "Large refs only" keeps the records of large-reference meshes.
+        let mut large = all.clone();
+        large[1].large_ref = true;
+        let f = select_statics(&large, &m, Vec3::ZERO, &planes, LodMode::Single(8), &d, 2048.0, true);
+        assert_eq!(f.instances.len(), 1);
+        assert_eq!(select_statics(&all, &m, Vec3::ZERO, &planes, LodMode::Single(8), &d, 2048.0, true).instances.len(), 0);
     }
 }

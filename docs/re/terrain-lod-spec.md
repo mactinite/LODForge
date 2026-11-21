@@ -994,7 +994,7 @@ Tamriel, default season, settings of 2.6:
   by the stage B2 session before it relies on it.
 - Modules written (all new text): `crates/nif/src/writer.rs` (serializer, two-phase encoding),
   `crates/btr/src/{input,settings,quadedge,greedy,profile,mesh,bounds,btr,terrain_bin,
-  underside,compare,vcache}.rs`, `crates/btr/src/export.rs` (reworked onto `TerrainInput`),
+  underside,compare}.rs`, `crates/btr/src/export.rs` (reworked onto `TerrainInput`),
   `apps/cli/src/{terrain_meshes,terrain_underside,btr_compare}.rs` (`btr-check` replaced by
   `btr-compare`), tests `crates/nif/tests/{golden,build}.rs`, `crates/btr/tests/golden.rs`.
 - NIF writer API for the object LOD rewrite: `lodforge_nif::writer::write(&Nif)` or

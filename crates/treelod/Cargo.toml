@@ -6,6 +6,7 @@ license = "MPL-2.0"
 description = "Tree LOD (billboard .lst/.btt + tree atlas): port of xEdit's wbLOD.pas tree LOD; MPL-2.0 inside the GPL-3.0-only LODForge work (MPL 2.0 section 3.3)"
 
 [dependencies]
+crc32fast = "1"
 lodforge-esp.workspace = true
 lodforge-objlod.workspace = true
 

@@ -3,7 +3,7 @@
 //! their textures on shared atlas pages, so the runtime draws every visible (instance, cluster)
 //! pair of a page with one indirect draw.
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, write};
+use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::{Error, Result};
 
 pub const FILE_NAME: &str = "TreeMeshes.bin";
@@ -128,6 +128,18 @@ impl MeshPack {
     }
 
     pub fn to_bytes(&self, opts: WriteOptions) -> Result<Vec<u8>> {
+        self.common.validate()?;
+        // Clusters name their page with a `u16`; a page's mip count is stored in one.
+        fits_u16(self.pages.len(), "more than 65,535 pages")?;
+        for p in &self.pages {
+            fits_u16(p.mips as usize, "more than 65,535 mips in a page")?;
+            for s in [&p.albedo, &p.normal, &p.rmaos] {
+                fits_str(s)?;
+            }
+        }
+        for m in &self.meshes {
+            fits_str(&m.model)?;
+        }
         let mut chunks = self.common.chunks();
         let mut b = Buf::default();
         b.u32(self.pages.len() as u32);

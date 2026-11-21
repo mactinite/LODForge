@@ -37,7 +37,6 @@ pub trait Files: Send + Sync {
 /// A folder laid out like `Data\`, indexed once (case-insensitive lookups; listings keep the
 /// names as spelled on disk).
 pub struct DirFiles {
-    root: PathBuf,
     /// Normalized path -> (absolute path, relative path as spelled).
     index: HashMap<String, (PathBuf, String)>,
     label: String,
@@ -71,18 +70,9 @@ impl DirFiles {
             }
         }
         Ok(DirFiles {
-            root: root.to_path_buf(),
             index,
             label: label.to_string(),
         })
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub fn len(&self) -> usize {
-        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -174,23 +174,69 @@ fn coverage_shares(albedo: &[u8], w: usize, cell: usize, alpha_ref: f32) -> Vec<
 /// texel above as sky exposure).
 pub fn type_mips(b: &Baked, levels: u32, alpha_ref: f32, binary: bool) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let size = b.size();
-    let a = lodforge_dds::mips::chain(size, size, &b.albedo, levels, MipKind::Color, Edge::Clamp);
-    let n = lodforge_dds::mips::chain(size, size, &b.normal_depth, levels, MipKind::Normal, Edge::Clamp);
     let target = coverage_shares(&b.albedo, size as usize, b.frame_px as usize, alpha_ref);
-    let mut albedo: Vec<Vec<u8>> = a.into_iter().map(|l| l.2).collect();
+    let mut albedo = frame_chain(b, &b.albedo, levels, MipKind::Color);
+    let n = frame_chain(b, &b.normal_depth, levels, MipKind::Normal);
+    type_mips_finish(b, &mut albedo, &target, alpha_ref, binary);
+    (albedo, n)
+}
+
+/// The mip chain of one of a type's maps, filtered frame by frame: every frame is reduced on its
+/// own with clamped edges, so a level's texels hold nothing of the neighbouring frames (other
+/// view directions). The filter is 12 texels wide; run over the whole map it mixed about an
+/// eighth of the frame beside it into every border texel of every level, the flooding the bake
+/// dilates frame by frame to avoid.
+///
+/// Frames whose size is not a power of two (a fixed `frame_px`) do not halve into whole texels,
+/// and a chain longer than a frame's has frames below one texel: those are filtered over the
+/// whole map as before.
+fn frame_chain(b: &Baked, map: &[u8], levels: u32, kind: MipKind) -> Vec<Vec<u8>> {
+    let (size, frame, grid) = (b.size() as usize, b.frame_px as usize, b.grid as usize);
+    if !b.frame_px.is_power_of_two() || levels > levels_for(b.frame_px) {
+        return lodforge_dds::mips::chain(b.size(), b.size(), map, levels, kind, Edge::Clamp).into_iter().map(|l| l.2).collect();
+    }
+    use rayon::prelude::*;
+    let cells: Vec<Vec<(u32, u32, Vec<u8>)>> = (0..grid * grid)
+        .into_par_iter()
+        .map(|c| {
+            let (x0, y0) = (c % grid * frame, c / grid * frame);
+            let mut px = Vec::with_capacity(frame * frame * 4);
+            for y in 0..frame {
+                let s = ((y0 + y) * size + x0) * 4;
+                px.extend_from_slice(&map[s..s + frame * 4]);
+            }
+            lodforge_dds::mips::chain(b.frame_px, b.frame_px, &px, levels, kind, Edge::Clamp)
+        })
+        .collect();
+    let mut out: Vec<Vec<u8>> = (0..levels as usize).map(|l| if l == 0 { map.to_vec() } else { vec![0u8; (size >> l) * (size >> l) * 4] }).collect();
+    for (c, chain) in cells.iter().enumerate() {
+        for (l, (_, _, px)) in chain.iter().enumerate().skip(1) {
+            let (f, w) = (frame >> l, size >> l);
+            let (x0, y0) = (c % grid * f, c / grid * f);
+            for y in 0..f {
+                let d = ((y0 + y) * w + x0) * 4;
+                out[l][d..d + f * 4].copy_from_slice(&px[y * f * 4..(y + 1) * f * 4]);
+            }
+        }
+    }
+    out
+}
+
+/// Coverage and alpha of a type's albedo levels (see [`type_mips`]).
+fn type_mips_finish(b: &Baked, albedo: &mut [Vec<u8>], target: &[f32], alpha_ref: f32, binary: bool) {
+    let size = b.size();
     for (l, px) in albedo.iter_mut().enumerate().skip(1) {
         let cell = (b.frame_px >> l).max(1) as usize;
-        preserve_coverage(px, (size >> l).max(1) as usize, cell, &target, alpha_ref);
+        preserve_coverage(px, (size >> l).max(1) as usize, cell, target, alpha_ref);
     }
     if binary {
         let r = (alpha_ref * 255.0).ceil() as u8;
-        for px in &mut albedo {
+        for px in albedo.iter_mut() {
             for p in px.chunks_exact_mut(4) {
                 p[3] = if p[3] >= r { 255 } else { 0 };
             }
         }
     }
-    (albedo, n.into_iter().map(|l| l.2).collect())
 }
 
 /// Composes the pages of `slots` (`bakes[k]` goes to `slots[k]`) with their mip chains. Unused
@@ -267,8 +313,12 @@ pub fn mips(p: &Page, map: Map) -> Vec<(u32, u32, Vec<u8>)> {
 
 /// BC7 DDS of one page map, every mip level.
 pub fn page_dds(gpu: &lodforge_gpu::Gpu, p: &Page, map: Map) -> Result<Vec<u8>> {
-    let chain = mips(p, map);
-    let imgs: Vec<lodforge_gpu::RgbaImage> = chain.iter().map(|(w, h, px)| lodforge_gpu::RgbaImage { width: *w, height: *h, rgba: px }).collect();
+    // The levels are encoded where they are (no copy of the page).
+    let levels = match map {
+        Map::Albedo => &p.albedo_mips,
+        Map::NormalDepth => &p.normal_depth_mips,
+    };
+    let imgs: Vec<lodforge_gpu::RgbaImage> = levels.iter().enumerate().map(|(l, px)| lodforge_gpu::RgbaImage { width: (p.width >> l).max(1), height: (p.height >> l).max(1), rgba: px }).collect();
     let blocks = gpu.encode_bc7(&imgs)?;
     Ok(lodforge_dds::write_bc7(p.width, p.height, &blocks))
 }
@@ -361,5 +411,56 @@ mod coverage_tests {
             // The empty frame stays empty.
             assert!((0..cell).all(|y| (cell..2 * cell).all(|x| px[(y * lw + x) * 4 + 3] < 128)), "level {l}");
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_mip_tests {
+    use super::*;
+
+    /// A frame filled to its edges beside an empty one: the levels of the empty frame stay empty
+    /// and the full frame stays full up to its border (filtered over the whole map, the border
+    /// texels of both took in the other frame).
+    #[test]
+    fn mip_levels_do_not_mix_neighbouring_frames() {
+        let fit = crate::bake::Fit { min: glam::Vec3::ZERO, max: glam::Vec3::ONE, center: glam::Vec3::splat(0.5), radius: 1.0 };
+        let (grid, f) = (2usize, 16usize);
+        let w = grid * f;
+        let mut albedo = vec![0u8; w * w * 4];
+        let mut nd: Vec<u8> = std::iter::repeat_n([128u8, 128, 255, 255], w * w).flatten().collect();
+        for y in 0..f {
+            for x in 0..f {
+                let i = (y * w + x) * 4;
+                albedo[i..i + 4].copy_from_slice(&[200, 180, 40, 255]);
+                nd[i..i + 4].copy_from_slice(&[255, 128, 128, 0]);
+            }
+        }
+        let b = Baked { grid: grid as u32, frame_px: f as u32, fit, albedo, normal_depth: nd };
+        let levels = levels_for(f as u32);
+        let (am, nm) = type_mips(&b, levels, 0.5, false);
+        assert_eq!(am.len(), levels as usize);
+        assert_eq!(am[0], b.albedo);
+        for l in 1..levels as usize {
+            let (lw, lf) = (w >> l, f >> l);
+            assert_eq!(am[l].len(), lw * lw * 4);
+            for y in 0..lw {
+                for x in 0..lw {
+                    let i = (y * lw + x) * 4;
+                    if x < lf && y < lf {
+                        // (The coverage step scales a full frame's alpha down to the test value.)
+                        assert_eq!(&am[l][i..i + 3], &[200, 180, 40], "level {l} ({x}, {y})");
+                        assert!(am[l][i + 3] >= 128, "level {l} ({x}, {y}): alpha {}", am[l][i + 3]);
+                        assert_eq!(nm[l][i + 3], 0, "level {l} depth ({x}, {y})");
+                    } else {
+                        assert_eq!(am[l][i + 3], 0, "level {l} ({x}, {y})");
+                        assert_eq!(&nm[l][i..i + 4], &[128, 128, 255, 255], "level {l} ({x}, {y})");
+                    }
+                }
+            }
+        }
+        // A frame size that does not halve into whole texels keeps the whole-map filter.
+        let odd = Baked { grid: 2, frame_px: 12, fit, albedo: vec![9; 24 * 24 * 4], normal_depth: vec![9; 24 * 24 * 4] };
+        let (am, _) = type_mips(&odd, 3, 0.5, false);
+        assert_eq!(am.iter().map(Vec::len).collect::<Vec<_>>(), [24 * 24 * 4, 12 * 12 * 4, 6 * 6 * 4]);
     }
 }

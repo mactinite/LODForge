@@ -15,6 +15,7 @@ use lodforge_instances::meshpack::{CLUSTER_SIZE, MeshInput, MeshPack, NO_MESH, P
 use lodforge_instances::trees::TreeFile;
 use lodforge_instances::{Common, WriteOptions};
 
+use crate::object_atlas::ALPHA_THRESHOLD;
 use crate::profile::Profile;
 
 /// Game path stem of the pages (`<stem>_Alpha[NN].dds`: the `_Alpha` suffix makes the page renderer treat them as alpha-tested
@@ -28,6 +29,12 @@ pub const CROWN_TILE_CAP: u32 = 1024;
 /// 255 in the pack and every other vertex at most 254, so the runtime's vertex shader can tell
 /// crown planes (which it fades when seen edge-on) from trunks.
 pub const CROWN_SHAPE: &str = "Crown Cloud";
+/// NiAlphaProperty flag bit: alpha testing on.
+const ALPHA_TEST_ENABLED: u16 = 0x200;
+/// A pack model's per-part class byte: the LOD material class, and the bit for vertex colours
+/// drawn white.
+const CLASS_MASK: u8 = 0x7F;
+const CLASS_WHITEN: u8 = 0x80;
 /// UV slack before a part is re-cut (half a texel of a 512 tile).
 const UV_SLACK: f32 = 0.001;
 
@@ -314,8 +321,8 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
             // Shapes alpha-testing at another threshold get their own tile with remapped alpha.
             let mut key = format!("{},{}", shape.diffuse, shape.normal);
             match part.alpha {
-                Some((flags, threshold)) if flags & 0x200 != 0 => {
-                    if threshold != 128 {
+                Some((flags, threshold)) if flags & ALPHA_TEST_ENABLED != 0 => {
+                    if threshold != ALPHA_THRESHOLD {
                         rep.other_threshold_parts += 1;
                         key.push_str(&format!("=t{threshold}"));
                     }
@@ -327,7 +334,7 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
                 }
             }
             let class_flags = classes.get(i).copied().unwrap_or(0);
-            let (mut class, whiten) = (class_flags & 0x7F, class_flags & 0x80 != 0);
+            let (mut class, whiten) = (class_flags & CLASS_MASK, class_flags & CLASS_WHITEN != 0);
             // Complex grass: the tile holds the texture's top half (colour); the page's bottom half
             // gets the bottom half (normal, specular) at the same place.
             let complex = s.complex.contains(&shape.diffuse.to_ascii_lowercase());
@@ -379,7 +386,7 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
     // material class (`<stem>[_Snow|_SnowHD|_Ash|_AshHD]_Alpha[NN].dds`).
     let gpu = lodforge_gpu::Gpu::shared()?;
     let formats = crate::object_atlas::Formats { diffuse: crate::object_atlas::Encoding::Bc7, alpha_diffuse: crate::object_atlas::Encoding::Bc7, normal: crate::object_atlas::Encoding::Bc7, mips: u32::MAX, alpha_fill: true };
-    let mut pack = MeshPack { common: Common { world: String::new(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("tile_cap={}\npage={}\nalpha_threshold=128", s.tile_cap, s.page), token: crate::instances::build_token() }, ..Default::default() };
+    let mut pack = MeshPack { common: Common { world: String::new(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("tile_cap={}\npage={}\nalpha_threshold={ALPHA_THRESHOLD}", s.tile_cap, s.page), token: crate::instances::build_token() }, ..Default::default() };
     // (class, texture key) -> (pack page, tile).
     let mut entry: HashMap<(u8, String), (u16, lodforge_objlod::atlas_build::AtlasEntry)> = HashMap::new();
     let classes: std::collections::BTreeSet<u8> = sizes.keys().map(|(c, _)| *c).collect();
@@ -427,7 +434,7 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
         // again as bright as its full model (`lodforge lod-color`: dragon mounds, tundra rocks).
         if !pbr {
             for (k, _, _) in &list {
-                let d = lodforge_objlod::tiling::split_key(k).0.split('=').next().unwrap_or("").split(',').next().unwrap_or("").to_lowercase();
+                let d = lodforge_objlod::tiling::split_key(k).0.split('=').next().unwrap_or("").split(',').next().unwrap_or("").to_ascii_lowercase();
                 if is_raw_pbr_diffuse(&d) {
                     rep.pbr_scaled += 1;
                     layout.tones.insert(d, [crate::pbr_linear::SCALE; 3]);
@@ -447,7 +454,7 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
             width: pg.width,
             height: pg.height,
             mips: pg.width.max(pg.height).ilog2() + 1,
-            alpha_threshold: 128,
+            alpha_threshold: ALPHA_THRESHOLD,
             class,
             albedo: pg.name.to_ascii_lowercase(),
             normal: crate::object_atlas::normal_name(&pg.name).to_ascii_lowercase(),

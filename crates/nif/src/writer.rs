@@ -15,7 +15,9 @@
 //! Block type and string tables: an existing table in [`Nif::header`] is kept (so a parsed file
 //! round-trips byte for byte, unused entries included); names and types it lacks are appended in
 //! the order the blocks first use them, which is also the order observed in generated files when
-//! the tables are built from nothing.
+//! the tables are built from nothing. A header whose block type index does not cover every block
+//! is not kept as a table; its entries still name the blocks they fit (a root declared a
+//! `BSFadeNode`), and the other blocks get [`Block::default_type_name`].
 //!
 //! Serialization is two-phase: [`encode`] turns the blocks into byte vectors and [`Encoded::to_bytes`]
 //! assembles the file around them, so a family of files that differ in one block (the season
@@ -161,6 +163,10 @@ pub fn encode(nif: &Nif) -> Result<Encoded> {
             .and_then(|&t| h.block_types.get(t as usize))
         {
             Some(t) if tables_match => t.clone(),
+            // A header that names only some of the blocks (a file built from scratch whose
+            // root is declared a BSFadeNode, the other blocks left to their defaults): the
+            // name counts where it is a type this block can be written as.
+            Some(t) if header_type_fits(block, t) => t.clone(),
             _ => block
                 .default_type_name()
                 .ok_or_else(|| {
@@ -182,6 +188,26 @@ pub fn encode(nif: &Nif) -> Result<Encoded> {
         strings: tables.strings,
         blocks,
     })
+}
+
+/// Whether a decoded block can be written under the header's type name `name` when the header
+/// does not cover every block (see [`encode`]). Unknown blocks never qualify: their raw bytes
+/// only match a type the whole header vouches for.
+fn header_type_fits(block: &Block, name: &str) -> bool {
+    match block {
+        Block::Node(n) => {
+            matches!(name, "NiNode" | "BSFadeNode" | "BSLeafAnimNode")
+                || (name == "BSMultiBoundNode" && n.culling_mode.is_some())
+        }
+        Block::TriShape(s) => match name {
+            "BSTriShape" => s.segments.is_none() && s.lod_sizes.is_none(),
+            "BSSubIndexTriShape" => s.segments.is_some(),
+            "BSMeshLODTriShape" => s.lod_sizes.is_some(),
+            _ => false,
+        },
+        Block::Unknown => false,
+        other => other.default_type_name() == Some(name),
+    }
 }
 
 /// Serializes a whole file: [`encode`] + [`Encoded::to_bytes`].
@@ -640,6 +666,32 @@ mod tests {
         assert_eq!(back.roots, nif.roots);
         assert!(back.raw_blocks.is_empty());
         assert_eq!(write(&back).unwrap(), bytes);
+    }
+
+    /// A generated file names its root a BSFadeNode and leaves the other blocks to their
+    /// defaults: the root is written as declared, not as the default NiNode.
+    #[test]
+    fn partial_header_names_the_root() {
+        let mut nif = Nif::new();
+        nif.header.block_types = vec!["BSFadeNode".into()];
+        nif.header.block_type_index = vec![0];
+        nif.add_block(Block::Node(Node {
+            children: vec![Some(1)],
+            ..Default::default()
+        }));
+        nif.add_block(Block::Node(Node::default()));
+        nif.add_block(Block::TextureSet(vec!["a.dds".into()]));
+        let back = parse(&write(&nif).unwrap()).unwrap();
+        assert_eq!(
+            back.header.block_types,
+            ["BSFadeNode", "NiNode", "BSShaderTextureSet"]
+        );
+        assert_eq!(back.block_type(0), "BSFadeNode");
+        assert_eq!(back.blocks, nif.blocks);
+        // A name the block cannot be written as is ignored.
+        nif.header.block_types = vec!["BSTriShape".into()];
+        let back = parse(&write(&nif).unwrap()).unwrap();
+        assert_eq!(back.block_type(0), "NiNode");
     }
 
     #[test]

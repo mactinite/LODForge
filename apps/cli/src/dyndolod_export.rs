@@ -31,6 +31,10 @@ pub struct Args {
     /// levels where the rule asks for one (`auto`: with `--preset High`).
     #[arg(long, value_enum, default_value = "auto")]
     pub level_coverage: crate::dyndolod_build::LevelCoverage,
+    /// DynDOLOD's "Child > parent" setting for the child worldspace copies of `--side-golden`, as
+    /// `build --child-parent` (default Low, as the build).
+    #[arg(long, default_value = crate::dyndolod_build::DEFAULT_CHILD_PARENT)]
+    pub child_parent: String,
     #[arg(long, default_value = "Tamriel")]
     pub world: String,
     /// Golden DynDOLOD run folder (DynDOLOD_SSE_Default.ini, export\).
@@ -59,7 +63,7 @@ pub struct Args {
 
 pub fn run(a: &Args) -> Result<()> {
     let p = a.profile.open()?;
-    let dir = a.dyndolod_dir.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD\Edit Scripts\DynDOLOD"));
+    let dir = a.dyndolod_dir.clone().unwrap_or_else(|| a.profile.dyndolod_config_dir());
     let t = std::time::Instant::now();
     let mut c = crate::dyndolod_build::Config::load(&p, &dir, &a.preset, a.static_lod)?;
     c.keep_levels = a.level_coverage.keeps(&a.preset);
@@ -102,6 +106,7 @@ pub fn run(a: &Args) -> Result<()> {
     // or not it gets object LOD.
     if let Ok(b) = std::env::var("LODFORGE_REFBOX") {
         let v: Vec<f32> = b.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        anyhow::ensure!(v.len() >= 4, "LODFORGE_REFBOX: expected x0,y0,x1,y1[,zmin], got {b:?}");
         let zmin = v.get(4).copied().unwrap_or(f32::NEG_INFINITY);
         let mut list: Vec<(&u32, &lodforge_esp::Placement)> = world.refs.iter().filter(|(_, r)| r.position[0] >= v[0] && r.position[1] >= v[1] && r.position[0] <= v[2] && r.position[1] <= v[3] && r.position[2] >= zmin).collect();
         list.sort_by(|a, b| a.1.position[2].total_cmp(&b.1.position[2]));
@@ -122,7 +127,7 @@ pub fn run(a: &Args) -> Result<()> {
     }
     crate::dyndolod_build::with_resolver(&p, &c, |resolver| -> Result<()> {
         // FlatTextures: every tree billboard (TexGen .dds + .txt) of a loaded tree base.
-        let flat = crate::dyndolod_build::flat_textures(&p, &c, resolver);
+        let flat = crate::dyndolod_build::flat_textures(&c, resolver);
         if let Some(o) = &a.out {
             std::fs::write(o.with_file_name("LODGen_SSE_FlatTextures.txt"), flat.iter().map(|l| format!("{l}\r\n")).collect::<String>())?;
         }
@@ -139,12 +144,12 @@ pub fn run(a: &Args) -> Result<()> {
         // Header and every season.
         let export_dir = format!("{}\\", dir.parent().unwrap_or(&dir).join("Export").display()).replace('/', "\\");
         let path_output = a.path_output.clone().unwrap_or_else(|| format!("{}\\meshes\\Terrain\\{}\\Objects\\", a.profile.instance.parent().unwrap_or(&a.profile.instance).join("LODForge-DynDOLOD").display(), world.editor_id));
-        let header = crate::dyndolod_build::header(&p, &c, &world, &export_dir, &a.profile.instance.join("Stock Game").join("Data"), &path_output);
+        let header = crate::dyndolod_build::header(&p, &c, &world, &export_dir, &a.profile.game_dir().join("Data"), &path_output);
         let sw = header.south_west;
         let seasons: Vec<lodforge_seasons::Season> = a.seasons.iter().filter_map(|code| lodforge_seasons::Season::ALL.into_iter().find(|s| s.code().eq_ignore_ascii_case(code))).collect();
         let t = std::time::Instant::now();
         // Child worldspace copies only for the side-file comparison (the export comparison predates them).
-        let copies = if a.side_golden.is_some() { crate::child_copies::for_world(&p, &c, resolver, &all_worlds, &world, &a.preset) } else { Vec::new() };
+        let copies = if a.side_golden.is_some() { crate::child_copies::for_world(&p, &c, resolver, &all_worlds, &world, &a.child_parent) } else { Vec::new() };
         let we = crate::dyndolod_build::export_world(&p, &c, resolver, &world, &seasons, &header, &copies)?;
         println!("exports: {} season(s) in {} ms", we.seasons.len(), t.elapsed().as_millis());
         let dynamic = &we.dynamic;
@@ -194,10 +199,10 @@ pub fn run(a: &Args) -> Result<()> {
             file.flush()?;
         }
         if let Some(dir) = &a.plugins {
-            let near: u32 = c.num("NearGrid", 11);
-            let far: u32 = c.num("FarGrid", 21);
+            let near: u32 = c.num("NearGrid", crate::dyndolod_build::DEFAULT_NEAR_GRID);
+            let far: u32 = c.num("FarGrid", crate::dyndolod_build::DEFAULT_FAR_GRID);
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
-            let (prev_esm, prev_esp) = crate::dyndolod_build::previous_plugins(dir);
+            let (prev_esm, prev_esp) = crate::dyndolod_build::previous_plugins(dir)?;
             let token = prev_esp.as_ref().and_then(|pr| pr.token.clone()).unwrap_or_else(|| lodforge_dyndolod::dynplugins::bunch_of_numbers(seed));
             let rolling = lodforge_dyndolod::dynplugins::Rolling { esm: prev_esm.as_ref(), esp: prev_esp.as_ref(), esm_next_object_id: 0 };
             let base_data = crate::dyndolod_build::base_lod_data(&p, &c, we.lod_bases.iter().copied())?;
@@ -257,7 +262,8 @@ pub fn run(a: &Args) -> Result<()> {
             if let Ok(path) = std::env::var("LODFORGE_RAWDUMP") {
                 let mut text = String::new();
                 for l in &s.lines {
-                    let r = &world.refs[&l.ref_id];
+                    // Child-world copies and the manual lines are not references of this worldspace.
+                    let Some(r) = world.refs.get(&l.ref_id) else { continue };
                     text.push_str(&format!("{:08X}\t{:08x}\t{:08x}\t{:08x}\n", l.ref_id, r.rotation[0].to_bits(), r.rotation[1].to_bits(), r.rotation[2].to_bits()));
                 }
                 std::fs::write(path, text)?;
@@ -388,7 +394,9 @@ fn diff_lines(gold: &str, ours: &[lodforge_dyndolod::export::RefLine], skipped: 
         for (id, g) in &gmap {
             let Some(o) = omap.get(id) else { continue };
             let (gf, of): (Vec<&str>, Vec<&str>) = (g.split('\t').collect(), o.split('\t').collect());
-            if gf[13..16] == of[13..16] {
+            // A line cut short has no LOD columns to compare.
+            let (Some(gl), Some(ol)) = (gf.get(13..16), of.get(13..16)) else { continue };
+            if gl == ol {
                 continue;
             }
             let b = world.refs.get(id).and_then(|p| bases.get(&p.base));
@@ -396,7 +404,7 @@ fn diff_lines(gold: &str, ours: &[lodforge_dyndolod::export::RefLine], skipped: 
             let e = seen.entry(key).or_insert((0, String::new()));
             e.0 += 1;
             if e.1.is_empty() {
-                e.1 = format!("gold {:?}\n      ours {:?}\n      mnam {:?}", &gf[13..16], &of[13..16], b.and_then(|b| b.mnam.clone()));
+                e.1 = format!("gold {:?}\n      ours {:?}\n      mnam {:?}", gl, ol, b.and_then(|b| b.mnam.clone()));
             }
         }
         let mut v: Vec<_> = seen.into_iter().collect();

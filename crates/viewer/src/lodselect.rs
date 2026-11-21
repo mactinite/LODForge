@@ -92,11 +92,6 @@ impl Default for LodMode {
     }
 }
 
-/// Distance up to which `level` is shown with the game's default distances.
-pub fn switch_distance(level: i32) -> f32 {
-    LodDistances::default().switch_distance(level)
-}
-
 /// Blocks to draw for a camera at `cam` (x, y). `present` holds every block that has a file;
 /// `top` is the coarsest level to start from. In game mode a block is drawn when it is present
 /// and not split; a split block whose child is absent leaves that child's area empty (the

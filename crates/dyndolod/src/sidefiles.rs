@@ -127,9 +127,11 @@ impl Sources<'_> {
     }
 }
 
-/// Shapes per model path, shared by every season of a worldspace.
+/// Shapes per model path, shared by every season of a worldspace; and, per texture that could be
+/// read, whether its format has an alpha channel ([`has_alpha`]: the file is read once, not once
+/// per reference).
 #[derive(Default)]
-pub struct ModelCache(Mutex<HashMap<String, Option<Arc<Vec<ShapeInfo>>>>>);
+pub struct ModelCache(Mutex<HashMap<String, Option<Arc<Vec<ShapeInfo>>>>>, Mutex<HashMap<String, bool>>);
 
 impl ModelCache {
     pub fn shapes(&self, read: &(dyn Fn(&str) -> Option<Vec<u8>> + Sync), model: &str) -> Option<Arc<Vec<ShapeInfo>>> {
@@ -207,9 +209,17 @@ fn same_texture(a: &str, b: &str) -> bool {
 }
 
 /// Whether a texture's format has an alpha channel (not BC1, BC4, BC5, BGRX, BGR or L8).
-fn has_alpha(src: &Sources<'_>, t: &str) -> bool {
+fn has_alpha(cache: &ModelCache, src: &Sources<'_>, t: &str) -> bool {
     use lodforge_dds::Format;
-    (src.read)(&texture_path(t)).and_then(|b| lodforge_dds::parse(&b).ok()).is_some_and(|i| !matches!(i.format, Format::Bc1 | Format::Bc4 | Format::Bc5 | Format::Bgrx8 | Format::Bgr8 | Format::L8))
+    let path = texture_path(t);
+    if let Some(&known) = cache.1.lock().unwrap().get(&path) {
+        return known;
+    }
+    // A texture that cannot be read (yet) is not remembered: it may be written later.
+    let Some(info) = (src.read)(&path).and_then(|b| lodforge_dds::parse(&b).ok()) else { return false };
+    let alpha = !matches!(info.format, Format::Bc1 | Format::Bc4 | Format::Bc5 | Format::Bgrx8 | Format::Bgr8 | Format::L8);
+    cache.1.lock().unwrap().insert(path, alpha);
+    alpha
 }
 
 /// The textures a LOD model's shapes take for one base and full model, as
@@ -245,7 +255,7 @@ fn lod_entries(base: Option<&Base>, full: Option<&Arc<Vec<ShapeInfo>>>, model: &
             let full_own = full.and_then(|f| f.iter().find(|f| f.name.eq_ignore_ascii_case(&s.name))).and_then(|f| f.textures.first());
             let noalpha = texture_path(&t[0]).strip_suffix(".dds").map(|x| format!("{x}noalpha.dds")).unwrap_or_default();
             let plain = |t: &str| texture_path(t).replacen("textures\\pbr\\", "textures\\", 1);
-            if !shapes.iter().any(|x| x.alpha) && full_own.is_some_and(|f| !same_texture(&plain(f), own)) && !same_texture(&plain(&t[0]), own) &&!noalpha.is_empty() && (src.exists)(&noalpha) && has_alpha(src, &t[0]) {
+            if !shapes.iter().any(|x| x.alpha) && full_own.is_some_and(|f| !same_texture(&plain(f), own)) && !same_texture(&plain(&t[0]), own) &&!noalpha.is_empty() && (src.exists)(&noalpha) && has_alpha(cache, src, &t[0]) {
                 e[0] = if e[0].ends_with("linear.dds") { linear_texture_name(&noalpha) } else { noalpha };
             }
             Some(e)

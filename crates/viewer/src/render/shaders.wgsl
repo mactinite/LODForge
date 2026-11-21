@@ -399,7 +399,6 @@ fn vs_tree(in: TreeIn) -> TreeOut {
 @fragment
 fn fs_tree(in: TreeOut) -> @location(0) vec4<f32> {
     var base = textureSample(tree_diffuse, tree_samp, in.uv);
-    let _n = textureSample(tree_normal, tree_samp, in.uv);
     if ((in.flags & 2u) != 0u) {
         base = vec4<f32>(1.0, 0.0, 1.0, 1.0);
     }
@@ -425,9 +424,6 @@ fn fs_tree(in: TreeOut) -> @location(0) vec4<f32> {
         c = g.level_colors[0].rgb;
     } else if (mode == 5) {
         c = g.kind_colors[3].rgb;
-    }
-    if ((in.flags & 1u) != 0u) {
-        c = mix(c, vec3<f32>(1.0, 0.6, 0.1), 0.6);
     }
     return vec4<f32>(c, 1.0);
 }

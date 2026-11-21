@@ -33,6 +33,9 @@ impl Gras {
     }
 }
 
+/// Padding of a group's bounds around its instances, as AddGroup applies it.
+const GROUP_PAD: f32 = 30.0;
+
 pub struct Group {
     pub center: [f32; 3],
     pub half_extent: [f32; 3],
@@ -55,8 +58,8 @@ impl Group {
         let mut center = [0f32; 3];
         let mut half_extent = [0f32; 3];
         for k in 0..3 {
-            let l = lo[k] - 30.0;
-            let h = hi[k] + 30.0;
+            let l = lo[k] - GROUP_PAD;
+            let h = hi[k] + GROUP_PAD;
             center[k] = l + (h - l) * 0.5;
             half_extent[k] = h - center[k];
         }
@@ -94,8 +97,11 @@ impl TypeCache {
 
 /// LoadGrassType builds `meshes\<model>` and the writer skips 7 characters.
 pub fn strip_meshes(model: &str) -> &str {
-    if model.len() >= 7 && model[..7].eq_ignore_ascii_case("meshes\\") { &model[7..] } else { model }
+    // `get`: byte 7 may lie inside a character of a non-ASCII path.
+    if model.get(..MESHES_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(MESHES_PREFIX)) { &model[MESHES_PREFIX.len()..] } else { model }
 }
+
+const MESHES_PREFIX: &str = "meshes\\";
 
 pub struct CellCache {
     pub types: Vec<TypeCache>,
@@ -170,6 +176,12 @@ impl CellCache {
                 let _tri = u32_at(&mut o)?;
                 let count = u32_at(&mut o)? as usize;
                 let shorts = u32_at(&mut o)? as usize;
+                // The counts are checked against the bytes left before anything is allocated: a
+                // file NGIO left half rewritten holds stale bytes where counts are read.
+                let size = count.checked_mul(shorts)?.checked_mul(2)?;
+                if size > d.len() - o || (shorts == 0 && count > 0) {
+                    return None;
+                }
                 let mut instances = Vec::with_capacity(count);
                 for _ in 0..count {
                     let mut i = [0u16; 16];
@@ -185,5 +197,62 @@ impl CellCache {
             types.push(TypeCache { gras: 0, model, wave_period, form_id, fits_to_slope: f[0] != 0, uniform_scaling: f[1] != 0, vertex_lighting: f[2] != 0, groups });
         }
         Some((CellCache { types }, o))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cache() -> CellCache {
+        let mut t = TypeCache { gras: 0, model: "landscape\\grass\\a.nif".into(), wave_period: 1.5, form_id: 0x801, fits_to_slope: true, uniform_scaling: false, vertex_lighting: true, groups: Vec::new() };
+        t.groups.push(Group::new(vec![[1u16; 16], [2u16; 16]], (0.0, 0.0)));
+        CellCache { types: vec![t] }
+    }
+
+    #[test]
+    fn round_trip_and_trailing_bytes() {
+        let bytes = cache().to_bytes();
+        let back = CellCache::parse(&bytes).unwrap();
+        assert_eq!(back.instance_count(), 2);
+        assert_eq!(back.types[0].model, "landscape\\grass\\a.nif");
+        assert_eq!(back.types[0].groups[0].instances[1], [2u16; 16]);
+        let mut longer = bytes.clone();
+        longer.extend([0xAA; 7]);
+        assert!(CellCache::parse(&longer).is_none());
+        assert_eq!(CellCache::parse_prefix(&longer).unwrap().1, bytes.len());
+    }
+
+    #[test]
+    fn corrupt_counts_are_rejected_before_allocating() {
+        let bytes = cache().to_bytes();
+        // Layout: type count, name length + name, wave period, form id, 3 flags, group count,
+        // 6 bound floats, tri count, then the instance count and the shorts per instance.
+        let count_at = 4 + 4 + "landscape\\grass\\a.nif".len() + 1 + 4 + 4 + 3 + 4 + 24 + 4;
+        assert_eq!(u32::from_le_bytes(bytes[count_at..count_at + 4].try_into().unwrap()), 2);
+        // An instance count far beyond the file (137 GB of instances if it were believed).
+        let mut huge = bytes.clone();
+        huge[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(CellCache::parse_prefix(&huge).is_none());
+        // No shorts per instance: nothing to read, the count cannot be checked against the file.
+        let mut empty = bytes.clone();
+        empty[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        empty[count_at + 4..count_at + 8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(CellCache::parse_prefix(&empty).is_none());
+        // A count one too high for the bytes that follow.
+        let mut short = bytes.clone();
+        short[count_at..count_at + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(CellCache::parse_prefix(&short).is_none());
+        // A truncated file.
+        assert!(CellCache::parse_prefix(&bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn strip_meshes_takes_any_text() {
+        assert_eq!(strip_meshes("Meshes\\Landscape\\a.nif"), "Landscape\\a.nif");
+        assert_eq!(strip_meshes("landscape\\a.nif"), "landscape\\a.nif");
+        assert_eq!(strip_meshes("mesh"), "mesh");
+        // Byte 7 inside a two-byte character.
+        assert_eq!(strip_meshes("abcdef\u{e4}\\a.nif"), "abcdef\u{e4}\\a.nif");
     }
 }

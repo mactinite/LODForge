@@ -305,3 +305,55 @@ fn dyn_direct_parent_offsets() {
     assert_eq!(u16::from_le_bytes([raw[54], raw[55]]), 1); // B.esm
     assert_eq!(u32::from_le_bytes(raw[60..64].try_into().unwrap()), 4);
 }
+
+/// What a file stores in 16 bits must fit, or writing it is an error: a `MESH` index, a `PLUG`
+/// index and a string length do not wrap or get cut.
+#[test]
+fn counts_and_strings_that_do_not_fit_16_bits_are_errors() {
+    // 65,535 MESH entries fit; one more does not.
+    let mut f = StaticsFile::new(common("Tamriel", ""));
+    for i in 0..65_535u32 {
+        f.mesh_variant(&i.to_string(), || Mesh { model: "m.nif".into(), ..Default::default() });
+    }
+    assert!(f.to_bytes(WriteOptions::default()).is_ok());
+    f.mesh_variant("one more", || Mesh { model: "m.nif".into(), ..Default::default() });
+    assert!(f.to_bytes(WriteOptions::default()).is_err());
+
+    // A string of 65,535 bytes fits; one more byte does not (it was cut short before).
+    let mut f = StaticsFile::new(common("Tamriel", ""));
+    f.mesh("m.nif", Mesh::default);
+    f.common.params = "p".repeat(65_535);
+    assert_eq!(StaticsFile::from_bytes(&f.to_bytes(WriteOptions::default()).unwrap()).unwrap().common.params.len(), 65_535);
+    f.common.params.push('p');
+    assert!(f.to_bytes(WriteOptions::default()).is_err());
+    let mut t = trees();
+    t.types[0].model = "m".repeat(65_536);
+    assert!(t.to_bytes(WriteOptions::default()).is_err());
+
+    // PLUG index 0xFFFF means "no plugin": the table stops one short of it.
+    let mut c = common("Tamriel", "");
+    c.plugins = (0..65_534).map(|i| format!("{i}.esp")).collect();
+    assert!(c.validate().is_ok());
+    c.plugins.push("last.esp".into());
+    assert!(c.validate().is_err());
+}
+
+/// The hash of a reference does not depend on the case of the plugin name (and is the pinned
+/// FNV-1a / fmix32 combination).
+#[test]
+fn ref_hash_lower_cases_byte_by_byte() {
+    use crate::hash::{fmix32, fnv1a32};
+    for (name, form) in [("Skyrim.esm", 0x12345u32), ("JK's SKYRIM.esp", 0x800), ("", 0)] {
+        assert_eq!(ref_hash(name, form), fmix32(fnv1a32(name.to_ascii_lowercase().as_bytes()) ^ fmix32(form ^ 0x9E37_79B9)));
+    }
+}
+
+/// A file that was read knows no caller keys: adding a model to it appends an entry.
+#[test]
+fn a_read_statics_file_has_no_mesh_keys() {
+    let mut f = StaticsFile::new(common("Tamriel", ""));
+    let a = f.mesh("meshes\\a.nif", Mesh::default);
+    let mut back = StaticsFile::from_bytes(&f.to_bytes(WriteOptions::default()).unwrap()).unwrap();
+    assert_eq!(back.meshes.len(), 1);
+    assert_eq!(back.mesh("meshes\\a.nif", Mesh::default), a + 1);
+}

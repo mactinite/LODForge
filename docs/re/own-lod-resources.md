@@ -183,7 +183,7 @@ name, so DynDOLOD's own discovery (and LODForge's port of it) picks them up unch
 levels, level fallback, CRC preference. Fill mode adds a level only where discovery found
 nothing, so a `_lod_0` next to a vanilla `_lod.nif` keeps the vanilla file for the other levels.
 They are in the output (not only a cache) because dynamic LOD copies point at level-0 models at
-runtime. A cache (`.lodforge-cache` next to the output, keyed by full-model CRC32, level,
+runtime. A cache (`%LOCALAPPDATA%\LODForge\cache\lod-models`, keyed by the CRC32 of the model bytes read, the shape name, level,
 parameters and `GENERATOR_VERSION`; 5 since the extent locks, the area rule, the extent check and
 the root-transform rule of 2026-10-27, so an older output's generated models are rebuilt) makes
 rebuilds near free.

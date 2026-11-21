@@ -57,33 +57,45 @@ pub struct CardView {
     pub shift_z: f32,
 }
 
-/// Renders every grass model in `models` into two billboard views with the TexGen-style
-/// renderer (unlit albedo, the model's vertex colours, alpha-tested coverage, normal map), written
-/// as DDS under `work` and added to the VFS so the page renderer can place them.
-/// Resolved diffuse paths (lower case) of the grass models' parts that are complex grass textures.
-pub fn complex_diffuses(p: &Profile, models: &[String]) -> std::collections::HashSet<String> {
+/// Resolved diffuse paths (lower case) of the grass models' parts that are complex grass
+/// textures, and the models whose first textured part shows one of them (each model and each
+/// texture is read once).
+fn complex_scan<'a>(p: &Profile, models: &'a [String]) -> (std::collections::HashSet<String>, Vec<&'a String>) {
     let mut tx = crate::instances::TextureIndex::default();
     let mut seen: HashMap<String, bool> = HashMap::new();
+    let mut complex_models = Vec::new();
     for m in models {
         let Some(lm) = vfs_mesh(p, m) else { continue };
+        let mut first = true;
         for part in &lm.parts {
             if part.textures[0].trim().is_empty() {
                 continue;
             }
             let t = tx.resolve(p, &part.textures[0]).to_ascii_lowercase();
-            if !seen.contains_key(&t) {
-                let c = p.vfs.read(&t).ok().flatten().is_some_and(|b| is_complex_texture(&b));
-                seen.insert(t, c);
+            let c = match seen.get(&t) {
+                Some(&c) => c,
+                None => {
+                    let c = p.vfs.read(&t).ok().flatten().is_some_and(|b| is_complex_texture(&b));
+                    seen.insert(t, c);
+                    c
+                }
+            };
+            if std::mem::take(&mut first) && c {
+                complex_models.push(m);
             }
         }
     }
-    seen.into_iter().filter(|(_, c)| *c).map(|(t, _)| t).collect()
+    (seen.into_iter().filter(|(_, c)| *c).map(|(t, _)| t).collect(), complex_models)
 }
 
+/// Renders every grass model in `models` into two billboard views with the TexGen-style
+/// renderer (unlit albedo, the model's vertex colours, alpha-tested coverage, normal map), written
+/// as DDS under `work` and added to the VFS so the page renderer can place them.
 pub fn render_cards(p: &mut Profile, models: &[String], work: &Path, complex: &std::collections::HashSet<String>) -> Result<HashMap<String, RenderedCard>> {
     use lodforge_texgen::{Light, Renderer, Scene, Settings};
-    let gpu = lodforge_gpu::Gpu::new()?;
-    let renderer = Renderer::new(&gpu);
+    // The device every other stage of the build uses.
+    let gpu: &lodforge_gpu::Gpu = lodforge_gpu::Gpu::shared()?;
+    let renderer = Renderer::new(gpu);
     // Unlit: the runtime lights the cards with the LOD lighting material and the baked normals.
     // Grass is small (tens of units): half a unit per pixel, 32..256 px per view.
     let settings = Settings { units_per_pixel: 0.5, min_size: 32, max_size: 256, light: Light { direct: 0.0, ambient: 1.0, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: 112 };
@@ -289,27 +301,19 @@ pub fn build(p: &mut Profile, out: &Path, s: &Settings, write: WriteOptions) -> 
     }
     // Full meshes once, for the card and the stats.
     let mut full: HashMap<String, Option<LodMesh>> = HashMap::new();
-    // Cards: every grass model rendered into two billboard views (a scratch folder next to the
-    // output, read through the VFS while the pages are made).
-    let work = out.parent().unwrap_or(out).join(format!(".lodforge-grass-cards-{}", std::process::id()));
+    // Cards: every grass model rendered into two billboard views (a scratch folder in the temp
+    // folder, not next to the output, which may be MO2's `mods`; read through the VFS while the
+    // pages are made).
+    let work = std::env::temp_dir().join(format!(".lodforge-grass-cards-{}", std::process::id()));
     let grass_models: Vec<String> = models.keys().filter(|k| !k.contains('#')).cloned().collect();
     // Community Shaders complex grass (colour over normal/specular in one texture).
-    {
-        let mut tx = crate::instances::TextureIndex::default();
-        let complex: Vec<&String> = grass_models
-            .iter()
-            .filter(|m| {
-                vfs_mesh(p, m).and_then(|lm| lm.parts.iter().find(|q| !q.textures[0].trim().is_empty()).map(|q| tx.resolve(p, &q.textures[0]))).and_then(|t| p.vfs.read(&t).ok().flatten()).is_some_and(|b| is_complex_texture(&b))
-            })
-            .collect();
-        println!("grass: {} of {} grass models use complex grass textures", complex.len(), grass_models.len());
-        if std::env::var_os("LODFORGE_GRASS_COMPLEX_LIST").is_some() {
-            for m in &complex {
-                println!("  complex: {m}");
-            }
+    let (complex_textures, complex) = complex_scan(p, &grass_models);
+    println!("grass: {} of {} grass models use complex grass textures", complex.len(), grass_models.len());
+    if std::env::var_os("LODFORGE_GRASS_COMPLEX_LIST").is_some() {
+        for m in &complex {
+            println!("  complex: {m}");
         }
     }
-    let complex_textures = complex_diffuses(p, &grass_models);
     let s = &Settings { tile_cap: s.tile_cap, page: s.page, complex: complex_textures.clone(), own_textures: Default::default() };
     let cards = render_cards(p, &grass_models, &work, &complex_textures)?;
     let p: &Profile = p;

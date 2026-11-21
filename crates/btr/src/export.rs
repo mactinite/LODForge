@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use lodforge_esp::terrain::decode_vhgt;
 use lodforge_esp::{CELL_SHORT_DATA, LoadOrder, Worldspace};
 
-use crate::input::{GRID, TerrainCell, TerrainInput};
+use crate::input::{GRID, TerrainCell, TerrainInput, WATER_HEIGHT_LIMIT};
 
 /// Default land and water heights of a worldspace (WRLD DNAM), following the parent worldspace
 /// where the PNAM flags say the child uses the parent's land (0x01) or water (0x08) data, or where
@@ -87,7 +87,7 @@ pub fn export_cells(
                 .is_some_and(|f| f & CELL_SHORT_DATA != 0);
             let water = match world.cell_water.get(&cell) {
                 _ if short => None,
-                Some(&h) if h.abs() < 16_777_216.0 => Some(h),
+                Some(&h) if h.abs() < WATER_HEIGHT_LIMIT => Some(h),
                 _ => default_water,
             };
             let hide = world.cell_hide.get(&cell).copied().unwrap_or(0) as u8 & 0xF;

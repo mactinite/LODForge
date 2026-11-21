@@ -291,9 +291,13 @@ pub fn run(p: &Profile, out: &Path, full_of: &FullModels, write: WriteOptions, p
         }
     });
     tex.clear();
-    let results = results.into_inner().unwrap();
+    // The workers finish in any order: sorted, so the report reads the same from run to run.
+    let mut results = results.into_inner().unwrap();
+    results.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     rep.failed = failed.into_inner().unwrap();
-    let cutout = cutout.into_inner().unwrap();
+    rep.failed.sort();
+    let mut cutout = cutout.into_inner().unwrap();
+    cutout.sort();
     rep.cutout = cutout.len();
     let full_materials = full_materials.into_inner().unwrap();
     let full_pbr = full_pbr.into_inner().unwrap();

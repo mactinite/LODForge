@@ -23,6 +23,7 @@ pub mod runtime;
 pub mod scene;
 pub mod snow;
 pub mod trees;
+pub mod tunables;
 pub mod viewstate;
 pub mod world;
 
@@ -91,9 +92,12 @@ pub struct ScreenshotConfig {
 
 /// Renders one PNG of the world; returns the PNG bytes and the loader's messages.
 pub fn screenshot(cfg: ScreenshotConfig) -> Result<(Vec<u8>, Vec<String>)> {
+    if cfg.width == 0 || cfg.height == 0 {
+        return Err(anyhow!("a screenshot of {}x{} pixels: width and height must be at least 1", cfg.width, cfg.height));
+    }
     let gpu = lodforge_gpu::Gpu::new().context("opening the GPU")?;
     let layouts = Layouts::new(&gpu.device, &gpu.queue);
-    let samples = cfg.samples.clamp(1, gpu.max_msaa);
+    let samples = valid_samples(cfg.samples, gpu.max_msaa);
     let mut renderer = Renderer::new(
         &gpu.device,
         layouts.clone(),
@@ -136,6 +140,13 @@ pub fn screenshot(cfg: ScreenshotConfig) -> Result<(Vec<u8>, Vec<String>)> {
     Ok((png, scene.messages))
 }
 
+/// The largest sample count wgpu renders to on every adapter (1, 4, 8, 16) that is at most
+/// `wanted` and `max`: 2, 3 or 5 samples are not render target sample counts.
+pub fn valid_samples(wanted: u32, max: u32) -> u32 {
+    let limit = wanted.min(max);
+    tunables::MSAA_COUNTS.into_iter().find(|&n| n <= limit).unwrap_or(1)
+}
+
 /// An overview framing the loaded world.
 pub fn fit_overview(scene: &Scene, aspect: f32) -> Overview {
     let b = scene.bounds;
@@ -147,9 +158,9 @@ pub fn fit_overview(scene: &Scene, aspect: f32) -> Overview {
     let half_h = (b.max[1] - b.min[1]) * 0.5;
     Overview {
         center: [c[0], c[1]],
-        half_height: half_w.max(half_h) * 1.05 + 1000.0,
-        top_z: b.max[2] + 5000.0,
-        bottom_z: b.min[2] - 5000.0,
+        half_height: half_w.max(half_h) * tunables::OVERVIEW_FIT_SCALE + tunables::OVERVIEW_FIT_PAD,
+        top_z: b.max[2] + tunables::OVERVIEW_Z_PAD,
+        bottom_z: b.min[2] - tunables::OVERVIEW_Z_PAD,
     }
 }
 
@@ -167,5 +178,20 @@ pub fn check(
         checks::run(files, world, &refs, &trees, tol, load_order),
         messages,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_samples;
+
+    #[test]
+    fn samples_round_down_to_a_valid_count() {
+        assert_eq!(valid_samples(4, 4), 4);
+        assert_eq!(valid_samples(3, 4), 1);
+        assert_eq!(valid_samples(2, 16), 1);
+        assert_eq!(valid_samples(0, 4), 1);
+        assert_eq!(valid_samples(8, 4), 4);
+        assert_eq!(valid_samples(13, 16), 8);
+    }
 }
 

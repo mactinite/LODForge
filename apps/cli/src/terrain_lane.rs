@@ -46,9 +46,12 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     cv: Condvar,
+    /// Set when the lane is dropped without [`TerrainLane::finish`] (the build ended early): the
+    /// stages not started yet are skipped.
+    cancelled: std::sync::atomic::AtomicBool,
 }
 
-/// A running lane; dropping it joins the thread.
+/// A running lane; dropping it cancels the stages not started yet and joins the thread.
 pub struct TerrainLane {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -56,7 +59,7 @@ pub struct TerrainLane {
 
 impl TerrainLane {
     pub fn start(args: LaneArgs) -> TerrainLane {
-        let shared = Arc::new(Shared { state: Mutex::new(State::default()), cv: Condvar::new() });
+        let shared = Arc::new(Shared { state: Mutex::new(State::default()), cv: Condvar::new(), cancelled: std::sync::atomic::AtomicBool::new(false) });
         let s = shared.clone();
         let thread = std::thread::Builder::new().name("terrain-lane".into()).spawn(move || run(&args, &s)).expect("spawning the terrain lane");
         TerrainLane { shared, thread: Some(thread) }
@@ -90,6 +93,10 @@ impl TerrainLane {
 
 impl Drop for TerrainLane {
     fn drop(&mut self) {
+        // Not finished: nobody waits for the rest of the terrain, only for the running stage.
+        if self.thread.is_some() {
+            self.shared.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.join();
     }
 }
@@ -104,6 +111,9 @@ fn run(a: &LaneArgs, shared: &Shared) {
         shared.cv.notify_all();
     };
     let step = |world: &str, stage: &str, season: Option<&str>, f: &mut dyn FnMut() -> anyhow::Result<()>| {
+        if shared.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let t = Instant::now();
         crate::build::begin(a.json, world, stage, season);
         match f() {
@@ -125,7 +135,7 @@ fn run(a: &LaneArgs, shared: &Shared) {
                 meshes_done(world);
                 if a.heightfield {
                     step(world, "runtime-heightfield", None, &mut || {
-                        match crate::runtime_heightfield::write_world(ctx.p, &a.out, world, 2, 48.0, &crate::instances::build_token())? {
+                        match crate::runtime_heightfield::write_world(ctx.p, &a.out, world, crate::runtime_heightfield::DEFAULT_SPACING, crate::runtime_heightfield::DEFAULT_MARGIN, &crate::instances::build_token())? {
                             Some(r) => println!("  {}: {} x {} samples, {} holes", r.path.display(), r.nx, r.ny, r.holes),
                             None => println!("  {world}: no lodsettings (no terrain LOD): no heightfield"),
                         }

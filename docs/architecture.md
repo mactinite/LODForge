@@ -127,5 +127,5 @@ produced output.
 
 `--json` emits `begin` and `stage` objects and a final `done` object with `ms` and `failed`.
 Some stages also print ordinary text. Consumers must pick out the lines that start with `{`,
-capture stderr and check the exit code. The UI forwards stdout/stderr as events and polls the
-exit status.
+capture stderr and check the exit code. The UI forwards stdout/stderr as events and sends one
+exit event once both streams have ended.

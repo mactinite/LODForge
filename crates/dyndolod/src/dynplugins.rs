@@ -11,7 +11,40 @@ use lodforge_esp::{LoadOrder, Worldspace};
 
 use crate::bases::Base;
 use crate::export::DynamicRef;
-use crate::plugin::{COMPANION, CellContent, NEW, PluginBuilder, Previous, Rec, WorldContent, record_key};
+use crate::largerefs::IS_FULL_LOD;
+use crate::plugin::{COMPANION, CellContent, FULL_OBJECT_MASK, NEW, PluginBuilder, Previous, Rec, WorldContent, record_key};
+
+/// Record flag "Has Distant LOD" of a base record, "Visible When Distant" of a reference.
+const HAS_DISTANT_LOD: u32 = 0x8000;
+/// Flag DynDOLOD sets on the references it generates (meaning unknown; kept for parity).
+const DYNDOLOD_REF: u32 = 0x4000_0000;
+/// The `<World>_ShesonObject` master reference: persistent, Is Full LOD.
+const MASTER_REF_FLAGS: u32 = DYNDOLOD_REF | IS_FULL_LOD | lodforge_esp::record::FLAG_PERSISTENT;
+/// A dynamic LOD reference: persistent, initially disabled, Is Full LOD.
+const DYNAMIC_REF_FLAGS: u32 = MASTER_REF_FLAGS | lodforge_esp::record::FLAG_INITIALLY_DISABLED;
+/// The terrain underside reference: persistent, initially disabled, Is Full LOD.
+const UNDERSIDE_REF_FLAGS: u32 = IS_FULL_LOD | lodforge_esp::record::FLAG_INITIALLY_DISABLED | lodforge_esp::record::FLAG_PERSISTENT;
+/// A `_Disciple_` marker reference, as DynDOLOD writes it.
+const MARKER_REF_FLAGS: u32 = DYNDOLOD_REF | 0x200;
+/// Flags a base copy keeps from the original base: Has Distant LOD, 0x10000 and 0x800.
+const BASE_COPY_FLAGS: u32 = HAS_DISTANT_LOD | 0x0001_0000 | 0x800;
+/// Base of a replaced original: `XMarker` (Skyrim.esm).
+const XMARKER_BASE: u32 = 0x3B;
+/// Height a replaced original is moved to, out of sight.
+const REPLACED_Z: f32 = -30000.0;
+/// `glowmultiple` of `DynDOLOD_NG_Worlds.txt`.
+const GLOW_MULTIPLE: &str = "1.75";
+/// `TreeLODMaxTilt` default (degrees), used by [`build_worlds`]; [`build_worlds_with_tilt`]
+/// takes the configured value.
+pub const DEFAULT_TREE_LOD_MAX_TILT: f64 = 30.0;
+
+const _: () = {
+    assert!(MASTER_REF_FLAGS == 0x4001_0400);
+    assert!(DYNAMIC_REF_FLAGS == 0x4001_0C00);
+    assert!(UNDERSIDE_REF_FLAGS == 0x0001_0C00);
+    assert!(MARKER_REF_FLAGS == 0x4000_0200);
+    assert!(BASE_COPY_FLAGS == 0x0001_8800);
+};
 
 pub const KEYWORD_ID: u32 = 0x910;
 /// KYWD whose EditorID is the plugin format version the DLL compares (`3.07`).
@@ -192,11 +225,11 @@ pub fn base_lod_section(lo: &LoadOrder, bases: &HashMap<u32, Base>, ids: impl In
     let mut lines = String::new();
     for id in ids.into_iter().collect::<std::collections::BTreeSet<_>>() {
         let base = bases.get(&id).ok_or_else(|| format!("missing LOD base {id:08X}"))?;
-        if base.flags & 0x8000 != 0 {
+        if base.flags & HAS_DISTANT_LOD != 0 {
             continue;
         }
         let owner = owners.get(&crate::bases::owner_key(id)).ok_or_else(|| format!("missing owner of LOD base {id:08X}"))?;
-        let local = if id >> 24 == 0xfe { id & 0xfff } else { id & 0xffffff };
+        let local = crate::plugin::local_id(id);
         if local == 0 {
             return Err(format!("invalid zero local ID for LOD base {id:08X}"));
         }
@@ -232,7 +265,7 @@ pub struct WorldDynamic<'a> {
 /// the tag being the defining plugin's file name in lower case without punctuation (golden:
 /// `jksskyrimesp&00F6A3_DynDOLOD_CHILD`).
 pub fn child_copy_editor_id(plugin: &str, local: u32) -> String {
-    let tag: String = plugin.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let tag = crate::plugin::plugin_tag(plugin);
     format!("{tag}&{local:06X}_DynDOLOD_CHILD")
 }
 
@@ -245,7 +278,7 @@ pub fn child_copy_key(plugin: &str, local: u32) -> String {
 /// (local object id, defining plugin file name) of a load-order form id.
 pub fn plugin_name_of(lo: &LoadOrder, owners: &HashMap<u32, usize>, id: u32) -> (u32, String) {
     let name = owners.get(&crate::bases::owner_key(id)).map(|&i| lo.plugins[i].plugin.name.clone()).unwrap_or_default();
-    let local = if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
+    let local = crate::plugin::local_id(id);
     (local, name)
 }
 
@@ -296,7 +329,7 @@ impl ChildCopyIds {
         let map = self.by_world.entry(world.form_id).or_default();
         for cp in copies {
             let p = &cp.placement;
-            let grid = ((p.position[0] / 4096.0).floor() as i32, (p.position[1] / 4096.0).floor() as i32);
+            let grid = crate::plugin::cell_of(p.position);
             if !world.cell_records.contains_key(&grid) {
                 continue;
             }
@@ -391,7 +424,7 @@ fn esm_world(lo: &LoadOrder, esm: &mut PluginBuilder, world: &Worldspace, parent
         for v in [(x as f32 + 0.5) * 4096.0, (y as f32 + 0.5) * 4096.0, 0.0, 0.0, 0.0, 0.0] {
             data.extend(v.to_le_bytes());
         }
-        let marker = Rec::new(b"REFR", 0x4000_0200, rid).field(b"EDID", zs(&edid)).field(b"NAME", (NEW | DISCIPLE_MARKER_ID).to_le_bytes().to_vec()).field(b"DATA", data);
+        let marker = Rec::new(b"REFR", MARKER_REF_FLAGS, rid).field(b"EDID", zs(&edid)).field(b"NAME", (NEW | DISCIPLE_MARKER_ID).to_le_bytes().to_vec()).field(b"DATA", data);
         grids.insert(m.grid, (cell, vec![marker], vec![rid]));
         ids.insert(m.grid, rid);
     }
@@ -440,14 +473,14 @@ fn revert_record(lo: &LoadOrder, world: &Worldspace, id: u32, edid: &str) -> Opt
     if !rec.copyable_ref() || rec.form_id != id {
         return None;
     }
-    rec.flags &= !0x10000;
+    rec.flags &= !IS_FULL_LOD;
     rec.fields.retain(|(s, _)| s != b"EDID");
     rec.fields.insert(0, (*b"EDID", zs(edid)));
     Some(rec)
 }
 
 fn reference_editor_id(plugin: &str, local: u32, world: &str) -> String {
-    let tag: String = plugin.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let tag = crate::plugin::plugin_tag(plugin);
     format!("{tag}&{local:06X}_{world}_DynDOLOD_REFERENCE")
 }
 
@@ -532,7 +565,7 @@ fn base_copy(esm: &mut PluginBuilder, copies: &mut HashMap<(u32, String), u32>, 
     let id = esm.keyed_id(&record_key(&b.signature, &edid, model));
     let obnd: Vec<u8> = b.bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
     // Has Distant LOD (0x8000) and 0x10000 / 0x800 carry over from the original base.
-    let mut rec = Rec::new(&b.signature, b.flags & 0x0001_8800, id).field(b"EDID", zs(&edid)).field(b"OBND", obnd).field(b"MODL", zs(model));
+    let mut rec = Rec::new(&b.signature, b.flags & BASE_COPY_FLAGS, id).field(b"EDID", zs(&edid)).field(b"OBND", obnd).field(b"MODL", zs(model));
     if !mods.is_empty() {
         let (d, offsets) = mods_field(&mods);
         rec = rec.field_ids(b"MODS", d, &offsets);
@@ -591,6 +624,14 @@ pub fn build(lo: &LoadOrder, world: &Worldspace, bases: &HashMap<u32, Base>, dyn
 /// one DynDOLOD.esp, one data file per worldspace).
 #[allow(clippy::too_many_arguments)]
 pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap<u32, Base>, near_grid: u32, far_grid: u32, token: &str, rolling: &Rolling<'_>, workarounds: Option<Workarounds>, swaps: Option<&SwapFn<'_>>) -> Result<MultiOutput, String> {
+    build_worlds_with_tilt(lo, worlds, bases, near_grid, far_grid, token, rolling, workarounds, swaps, DEFAULT_TREE_LOD_MAX_TILT)
+}
+
+/// [`build_worlds`] with the configured `TreeLODMaxTilt` (degrees): a copied child-world tree
+/// tilted more than that is Visible When Distant, by the rule that keeps it out of tree LOD in
+/// the export ([`crate::export::tree_tilted`]).
+#[allow(clippy::too_many_arguments)]
+pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap<u32, Base>, near_grid: u32, far_grid: u32, token: &str, rolling: &Rolling<'_>, workarounds: Option<Workarounds>, swaps: Option<&SwapFn<'_>>, tree_max_tilt: f64) -> Result<MultiOutput, String> {
     // DynDOLOD.esm: the keywords and the large-reference workarounds.
     let mut esm = PluginBuilder::new(FIRST_OBJECT_ID);
     esm.esm = true;
@@ -605,7 +646,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
     if workarounds.is_some() {
         // The marker base: an Is Marker STAT with MarkerX.nif, as DynDOLOD writes it.
         esm.add(
-            Rec::new(b"STAT", 0x0080_0000, NEW | DISCIPLE_MARKER_ID)
+            Rec::new(b"STAT", crate::largerefs::BASE_IS_MARKER, NEW | DISCIPLE_MARKER_ID)
                 .field(b"EDID", zs("DynDOLOD_DiscipleMarker"))
                 .field(b"OBND", vec![0xEE, 0xFF, 0xEC, 0xFF, 0x00, 0x00, 0x12, 0x00, 0x12, 0x00, 0x10, 0x00])
                 .field(b"MODL", zs(MARKER_MODEL))
@@ -648,7 +689,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
         let mut persistent = Vec::new();
         let master_edid = format!("{}_ShesonObject", world.editor_id);
         let master_ref = esp.keyed_id(&record_key(b"REFR", &master_edid, ""));
-        persistent.push(Rec::new(b"REFR", 0x4001_0400, master_ref).field(b"EDID", zs(&master_edid)).field(b"NAME", master_base.to_le_bytes().to_vec()).field(b"DATA", vec![0u8; 24]));
+        persistent.push(Rec::new(b"REFR", MASTER_REF_FLAGS, master_ref).field(b"EDID", zs(&master_edid)).field(b"NAME", master_base.to_le_bytes().to_vec()).field(b"DATA", vec![0u8; 24]));
         // Terrain underside (golden): DynDOLOD.esm MSTT `<W>_UNDERSIDE_DynDOLOD_BASERECORD` with the
         // mesh; DynDOLOD.esp FLST `<W>_UNDERSIDE_DynDOLOD_LIST` (the worldspace and its child
         // worldspaces) and a persistent, initially disabled, Is Full LOD REFR
@@ -674,10 +715,10 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
             let nolod_edid = format!("{w}_UNDERSIDE_DynDOLOD_NOLOD");
             let nolod = esp.keyed_id(&record_key(b"REFR", &nolod_edid, ""));
             persistent.push(
-                Rec::new(b"REFR", 0x0001_0C00, nolod)
+                Rec::new(b"REFR", UNDERSIDE_REF_FLAGS, nolod)
                     .field(b"EDID", zs(&nolod_edid))
                     .field_ids(b"VMAD", vmad.bytes, &vmad.ids)
-                    .field(b"NAME", (COMPANION | (base & 0x00FF_FFFF)).to_le_bytes().to_vec())
+                    .field(b"NAME", (COMPANION | (base & FULL_OBJECT_MASK)).to_le_bytes().to_vec())
                     .field(b"DATA", data),
             );
         }
@@ -685,6 +726,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
         let mut disabled = String::new();
         let mut copied = CopiedRefs::default();
         let mut esm_persistent = Vec::new();
+        let mut world_copyable: Option<bool> = None;
         for d in dynamic {
             let b = bases.get(&d.base).ok_or_else(|| format!("dynamic reference {:08X}: missing base {:08X}", d.ref_id, d.base))?;
             let r = world.refs.get(&d.ref_id).ok_or_else(|| format!("dynamic reference {:08X}: missing placement", d.ref_id))?;
@@ -701,7 +743,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
                     list.push((base_id, id2, format!("{}_DynDOLOD_BASERECORD|{}_DynDOLOD_BASERECORD", b.editor_id, sb.editor_id)));
                 }
             }
-            let base_id = COMPANION | (base_id & 0x00FF_FFFF);
+            let base_id = COMPANION | (base_id & FULL_OBJECT_MASK);
             let mut data = Vec::with_capacity(24);
             for v in r.position.iter().chain(r.rotation.iter()) {
                 data.extend_from_slice(&v.to_le_bytes());
@@ -711,24 +753,26 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
             let (ol, op) = plugin_name(d.ref_id);
             let edid = reference_editor_id(&op, ol, &world.editor_id);
             let rid = replacement_ids.get(&d.ref_id).copied().unwrap_or_else(|| esp.keyed_id(&record_key(b"REFR", &edid, "")));
-            let mut rec = Rec::new(b"REFR", 0x4001_0C00, rid).field(b"EDID", zs(&edid)).field(b"NAME", base_id.to_le_bytes().to_vec());
+            let mut rec = Rec::new(b"REFR", DYNAMIC_REF_FLAGS, rid).field(b"EDID", zs(&edid)).field(b"NAME", base_id.to_le_bytes().to_vec());
             if r.has_scale && r.scale != 1.0 {
                 rec = rec.field(b"XSCL", r.scale.to_le_bytes().to_vec());
             }
             if d.replace {
-                if world.world_record.and_then(|at| Rec::copy(lo, at)).is_none()
-                    || world.persistent_cell.and_then(|(_, at)| Rec::copy(lo, at)).is_none()
-                {
+                // Checked once per worldspace: the records are the same for every replacement.
+                let copyable = *world_copyable.get_or_insert_with(|| {
+                    world.world_record.and_then(|at| Rec::copy(lo, at)).is_some() && world.persistent_cell.and_then(|(_, at)| Rec::copy(lo, at)).is_some()
+                });
+                if !copyable {
                     return Err(format!("replacement {:08X}: missing world or persistent cell record", d.ref_id));
                 }
                 // Keep the original identity for saves/quests, but remove its geometry and parent.
                 // The DLL also disables existing saved instances through [Disabled].
                 let mut hidden = data.clone();
-                hidden[8..12].copy_from_slice(&(-30000.0f32).to_le_bytes());
-                let replaced_edid = format!("dyndolodesp&{:06X}_{edid}_DynDOLOD_REPLACED", rid & 0x00FF_FFFF);
+                hidden[8..12].copy_from_slice(&REPLACED_Z.to_le_bytes());
+                let replaced_edid = format!("dyndolodesp&{:06X}_{edid}_DynDOLOD_REPLACED", rid & FULL_OBJECT_MASK);
                 let mut original = Rec::new(b"REFR", r.flags & lodforge_esp::record::FLAG_PERSISTENT, d.ref_id)
                     .field(b"EDID", zs(&replaced_edid))
-                    .field(b"NAME", 0x3Bu32.to_le_bytes().to_vec());
+                    .field(b"NAME", XMARKER_BASE.to_le_bytes().to_vec());
                 if r.has_scale && r.scale != 1.0 {
                     original = original.field(b"XSCL", r.scale.to_le_bytes().to_vec());
                 }
@@ -758,18 +802,18 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
             let near_tree = b.signature == *b"TREE" && d.grid == crate::rules::Grid::NearLod;
             let delay = d.replace || (rule_far && !d.large) || (d.persistent && !near_tree);
             let (pl, pp) = if let Some(parent) = replacement_ids.get(&d.enable_parent) {
-                (parent & 0x00FF_FFFF, "DynDOLOD.esp".into())
+                (parent & FULL_OBJECT_MASK, "DynDOLOD.esp".into())
             } else if d.enable_parent != 0 {
                 plugin_name(d.enable_parent)
             } else if d.replace {
-                (rid & 0x00FF_FFFF, "DynDOLOD.esp".into())
+                (rid & FULL_OBJECT_MASK, "DynDOLOD.esp".into())
             } else {
                 (ol, op.clone())
             };
             let flag = |b: bool| if b { "1" } else { "" };
             objects.push_str(&format!(
                 "{},DynDOLOD.esp,{},{},{},{},{},{pl},{pp},-1,-1,,{},,{ol},{op},{}\r\n",
-                rid & 0x00FF_FFFF,
+                rid & FULL_OBJECT_MASK,
                 u8::from(far),
                 flag(delay),
                 flag(d.initially_enabled),
@@ -786,7 +830,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
         for (cp, model) in &wd.child_copies {
             let p = &cp.placement;
             let Some(b) = bases.get(&p.base) else { continue };
-            let grid = ((p.position[0] / 4096.0).floor() as i32, (p.position[1] / 4096.0).floor() as i32);
+            let grid = crate::plugin::cell_of(p.position);
             if !world.cell_records.contains_key(&grid) {
                 continue;
             }
@@ -799,14 +843,14 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
             }
             // Visible When Distant on everything but upright trees (golden: STAT copies and
             // tilted trees), unless the base has 0x10000.
-            let vwd = (!crate::assign::is_tree(b) || crate::export::tree_tilted(p.rotation, 30.0)) && b.flags & 0x0001_0000 == 0;
+            let vwd = (!crate::assign::is_tree(b) || crate::export::tree_tilted(p.rotation, tree_max_tilt)) && b.flags & 0x0001_0000 == 0;
             let edid = child_copy_editor_id(&op, ol);
             // The id settled up front (the runtime statics export already names it), else by key.
             let id = match wd.child_copy_ids.get(&cp.copy_id) {
                 Some(&object_id) => NEW | object_id,
                 None => esm.keyed_id(&child_copy_key(&op, ol)),
             };
-            let mut rec = Rec::new(b"REFR", if vwd { 0x8000 } else { 0 }, id).field(b"EDID", zs(&edid)).field(b"NAME", base_id.to_le_bytes().to_vec());
+            let mut rec = Rec::new(b"REFR", if vwd { HAS_DISTANT_LOD } else { 0 }, id).field(b"EDID", zs(&edid)).field(b"NAME", base_id.to_le_bytes().to_vec());
             if p.has_scale && p.scale != 1.0 {
                 rec = rec.field(b"XSCL", p.scale.to_le_bytes().to_vec());
             }
@@ -824,7 +868,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
             lod_refs.extend(dynamic.iter().filter(|d| !d.replace).map(|d| d.ref_id));
             for id in crate::largerefs::revert_refs(world, &lod_refs) {
                 let (ol, op) = plugin_name(id);
-                let tag: String = op.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                let tag = crate::plugin::plugin_tag(&op);
                 let Some(rec) = revert_record(lo, world, id, &format!("{tag}&{ol:06X}_DynDOLOD_REVERT")) else { continue };
                 if world.large_ref_cells.contains_key(&id) {
                     esm_persistent.push(rec);
@@ -839,7 +883,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
                 let (wl, wp) = plugin_name(w.form_id);
                 for m in cells {
                     let Some(&mid) = ids.get(&m.grid) else { continue };
-                    let mut s = format!("{wl},{wp},{},{},{},DynDOLOD.esm,{}", m.grid.0, m.grid.1, mid & 0x00FF_FFFF, m.count);
+                    let mut s = format!("{wl},{wp},{},{},{},DynDOLOD.esm,{}", m.grid.0, m.grid.1, mid & FULL_OBJECT_MASK, m.count);
                     for &p in &m.persistent {
                         let (pl, pp) = plugin_name(p);
                         s.push_str(&format!(",{pp};{pl}"));
@@ -856,7 +900,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
                         continue;
                     }
                     let (ol, op) = plugin_name(id);
-                    let tag: String = op.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                    let tag = crate::plugin::plugin_tag(&op);
                     let rec = revert_record(lo, ch.world, id, &format!("{tag}&{ol:06X}_DynDOLOD_REVERT"))
                         .ok_or_else(|| format!("child-world reset {id:08X}: cannot copy original reference"))?;
                     let large = ch.world.large_ref_cells.contains_key(&id);
@@ -866,7 +910,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
                 if ch.bounds.is_none() {
                     continue;
                 }
-                if ch.world.parent_flags & 0x02 == 0 {
+                if ch.world.parent_flags & crate::occlusion::PARENT_USE_LOD == 0 {
                     let cells = crate::largerefs::marker_cells(lo, ch.world, bases);
                     let ids = esm_world(lo, &mut esm, ch.world, Some(world), &cells, Vec::new(), CopiedRefs::default());
                     line(ch.world, &cells, &ids);
@@ -893,7 +937,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
         let markers: String = marker_lines.iter().map(|l| format!("{l}\r\n")).collect();
         let world_txt = format!(
             "[Config]\r\nbunchofnumbers={token}\r\nmaster={},DynDOLOD.esp\r\nx={}\r\ny={}\r\n[Objects]\r\n{objects}[Markers]\r\n{markers}[Disabled]\r\n{disabled}[Resets]\r\n{resets}",
-            master_ref & 0x00FF_FFFF,
+            master_ref & FULL_OBJECT_MASK,
             south_west.0,
             south_west.1
         );
@@ -920,7 +964,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
     }
     let names: String = worlds.iter().map(|w| format!("{}\r\n", w.world.editor_id.to_ascii_lowercase())).collect();
     let worlds_txt = format!(
-        "[Config]\r\nbunchofnumbers={token}\r\nesmplugin=dyndolod.esm\r\nespplugin=dyndolod.esp\r\nglowmultiple=1.75\r\nneargrid={near_grid}\r\nfargrid={far_grid}\r\ndebug=false\r\n[Worlds]\r\n{names}"
+        "[Config]\r\nbunchofnumbers={token}\r\nesmplugin=dyndolod.esm\r\nespplugin=dyndolod.esp\r\nglowmultiple={GLOW_MULTIPLE}\r\nneargrid={near_grid}\r\nfargrid={far_grid}\r\ndebug=false\r\n[Worlds]\r\n{names}"
     );
     // Seasons of Skyrim: `;<default EDID>|<seasonal EDID>` then `0x<id>~DynDOLOD.esm|0x<id>~DynDOLOD.esm`.
     let seasons = swaps
@@ -930,7 +974,7 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
             for (section, lines) in sections {
                 text.push_str(&format!("[{section}]\r\n"));
                 for (a, c, comment) in lines {
-                    text.push_str(&format!(";{comment}\r\n0x{:X}~DynDOLOD.esm|0x{:X}~DynDOLOD.esm\r\n", a & 0x00FF_FFFF, c & 0x00FF_FFFF));
+                    text.push_str(&format!(";{comment}\r\n0x{:X}~DynDOLOD.esm|0x{:X}~DynDOLOD.esm\r\n", a & FULL_OBJECT_MASK, c & FULL_OBJECT_MASK));
                 }
             }
             (code.to_string(), text)

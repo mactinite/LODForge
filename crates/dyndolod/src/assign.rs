@@ -199,7 +199,7 @@ impl Resolver<'_> {
     pub fn billboard(&self, b: &Base, stem: &str) -> Option<String> {
         let mi = *self.owners.get(&crate::bases::owner_key(b.form_id))?;
         let plugin = self.plugins.get(mi)?.to_ascii_lowercase();
-        let local = if b.form_id >> 24 == 0xFE { b.form_id & 0xFFF } else { b.form_id & 0x00FF_FFFF };
+        let local = crate::plugin::local_id(b.form_id);
         let path = format!("textures\\terrain\\lodgen\\{plugin}\\{stem}_{local:08x}.dds");
         (self.exists)(&path).then_some(path)
     }

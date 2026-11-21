@@ -29,7 +29,8 @@ pub struct Args {
     pub worlds: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     pub seasons: Vec<String>,
-    #[arg(long, default_value = "High")]
+    /// Rule preset of the build the output came from (default Medium, as `build`).
+    #[arg(long, default_value = "Medium")]
     pub preset: String,
     #[arg(long, default_value = "Low")]
     pub child_parent: String,
@@ -85,7 +86,7 @@ pub fn run(a: &Args) -> Result<()> {
     } else {
         a.worlds.clone()
     };
-    let dir = a.profile.instance.join("tools").join("DynDOLOD").join("Edit Scripts").join("DynDOLOD");
+    let dir = a.profile.dyndolod_config_dir();
     let mut c = crate::dyndolod_build::Config::load(&p, &dir, &a.preset, false)?;
     c.ultra = true;
     let all = lodforge_esp::scan_worldspaces(&p.load_order)?;
@@ -118,7 +119,7 @@ pub fn run(a: &Args) -> Result<()> {
         })?;
         let set = if a.bake {
             let bases = crate::instances::runtime_bases(&c, ws, &we.seasons);
-            let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join("tools").join("DynDOLOD"));
+            let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.dyndolod_dir());
             crate::impostors::build_stage(&p, &dyndolod, &out, world, &a.seasons, &a.impostor_opts, &bases)?
         } else {
             set_from_index(&p, &sets_dir.join(world).join("impostors.json"))?

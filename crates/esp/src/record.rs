@@ -16,6 +16,8 @@ use std::io::Read;
 use crate::{Error, Result};
 
 pub const HEADER_LEN: usize = 24;
+/// Most bytes reserved up front for a decompressed record (larger records grow as they are read).
+const MAX_PREALLOCATION: usize = 64 << 20;
 
 pub const FLAG_COMPRESSED: u32 = 0x0004_0000;
 pub const FLAG_DELETED: u32 = 0x0000_0020;
@@ -112,7 +114,8 @@ impl<'a> Record<'a> {
             return Err(Error::Malformed { offset: self.offset, what: "compressed record shorter than 4 bytes" });
         }
         let size = u32_at(self.raw, 0) as usize;
-        let mut out = Vec::with_capacity(size);
+        // The size comes from the file: a damaged one must not reserve gigabytes up front.
+        let mut out = Vec::with_capacity(size.min(MAX_PREALLOCATION));
         flate2::read::ZlibDecoder::new(&self.raw[4..])
             .read_to_end(&mut out)
             .map_err(|e| Error::Decompress { offset: self.offset, source: e })?;

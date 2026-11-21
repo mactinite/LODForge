@@ -68,16 +68,15 @@ pub struct DirMaterial {
     pub falloff_scale: f32,
     pub falloff_bias: f32,
     pub noise_uv_scale: f32,
-    pub material_uv_scale: f32,
     pub projection: [f32; 3],
-    pub normal_dampener: f32,
     /// Colour the projected texture is multiplied with (sRGB, 0..1).
     pub color: [f32; 3],
 }
 
 impl DirMaterial {
     /// Parses the 48-byte MATO `DATA` field: falloff scale, falloff bias, noise UV scale,
-    /// material UV scale, projection vector, normal dampener, single pass colour, flags.
+    /// material UV scale, projection vector, normal dampener, single pass colour, flags (the
+    /// material UV scale, the normal dampener and the flags are not used).
     pub fn from_mato_data(d: &[u8]) -> Option<DirMaterial> {
         if d.len() < 44 {
             return None;
@@ -87,23 +86,19 @@ impl DirMaterial {
             falloff_scale: f(0),
             falloff_bias: f(1),
             noise_uv_scale: f(2),
-            material_uv_scale: f(3),
             projection: [f(4), f(5), f(6)],
-            normal_dampener: f(7),
             color: [f(8), f(9), f(10)],
         };
-        let all = [m.falloff_scale, m.falloff_bias, m.noise_uv_scale, m.normal_dampener];
+        let all = [m.falloff_scale, m.falloff_bias, m.noise_uv_scale];
         all.iter().all(|v| v.is_finite()).then_some(m)
     }
 
-    const fn vanilla(fs: f32, fb: f32, noise: f32, color: [f32; 3], damp: f32) -> DirMaterial {
+    const fn vanilla(fs: f32, fb: f32, noise: f32, color: [f32; 3]) -> DirMaterial {
         DirMaterial {
             falloff_scale: fs,
             falloff_bias: fb,
             noise_uv_scale: noise,
-            material_uv_scale: 512.0,
             projection: [0.0, 0.0, 1.0],
-            normal_dampener: damp,
             color,
         }
     }
@@ -131,10 +126,10 @@ impl Default for SnowMaterials {
     /// AshLODMaterialMtns1P, AshMaterialSolstheimMtns1P (Dragonborn.esm).
     fn default() -> Self {
         SnowMaterials {
-            snow: DirMaterial::vanilla(0.25, 0.5, 1500.0, [0.3686, 0.4118, 0.4588], 0.4),
-            snow_hd: DirMaterial::vanilla(0.45, 0.25, 50.0, [0.4745, 0.5176, 0.5686], 1.0),
-            ash: DirMaterial::vanilla(0.35, 0.6, 1300.0, [0.2784, 0.2784, 0.2706], 0.4),
-            ash_hd: DirMaterial::vanilla(0.4, 0.5, 20.0, [0.3216, 0.3216, 0.3216], 0.4),
+            snow: DirMaterial::vanilla(0.25, 0.5, 1500.0, [0.3686, 0.4118, 0.4588]),
+            snow_hd: DirMaterial::vanilla(0.45, 0.25, 50.0, [0.4745, 0.5176, 0.5686]),
+            ash: DirMaterial::vanilla(0.35, 0.6, 1300.0, [0.2784, 0.2784, 0.2706]),
+            ash_hd: DirMaterial::vanilla(0.4, 0.5, 20.0, [0.3216, 0.3216, 0.3216]),
         }
     }
 }

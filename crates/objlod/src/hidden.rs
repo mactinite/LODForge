@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::grid::{LodGrid, Quad, cell_of, file_name_btr};
+use crate::grid::{CELL_UNITS, LodGrid, Quad, cell_of, file_name_btr};
 use crate::terrain::TerrainHeights;
 
 /// Which points of a triangle are tested.
@@ -141,7 +141,7 @@ impl<'a> Terrain<'a> {
             TerrainKind::BtrOwn => self.btr.as_ref()?.height_in(*quad, x, y),
             TerrainKind::BtrClamp => {
                 let o = quad.origin();
-                let size = quad.level as f32 * 4096.0;
+                let size = quad.level as f32 * CELL_UNITS;
                 self.btr.as_ref()?.height_in(*quad, x.clamp(o[0] + 0.01, o[0] + size - 0.01), y.clamp(o[1] + 0.01, o[1] + size - 0.01))
             }
             TerrainKind::Land => self.land.as_ref()?.height_at(x, y),
@@ -241,31 +241,117 @@ impl TerrainView<'_, '_> {
         }
     }
 
+    /// Only the samples the rule reads are looked up (three of the seven for the default rule),
+    /// and the water only when the terrain does not hide the triangle already.
     pub fn hidden(&self, rule: &HiddenRule, tri: &[[f32; 3]; 3]) -> bool {
         let pts = Terrain::sample_points(tri);
+        let (idx, _) = rule_samples(rule.samples);
         let mut t = [None; 7];
-        let mut w = [None; 7];
-        for (i, p) in pts.iter().enumerate() {
-            t[i] = self.height_at(rule.terrain, p[0], p[1]).map(|h| p[2] - h);
-            w[i] = if rule.water { self.water_at(p[0], p[1]).map(|h| p[2] - h) } else { None };
+        for &i in idx {
+            t[i] = self.height_at(rule.terrain, pts[i][0], pts[i][1]).map(|h| pts[i][2] - h);
         }
-        rule_hidden(rule, &t, &w)
+        if terrain_hidden(rule, &t) {
+            return true;
+        }
+        if !rule.water {
+            return false;
+        }
+        let mut w = [None; 7];
+        for &i in idx {
+            w[i] = self.water_at(pts[i][0], pts[i][1]).map(|h| pts[i][2] - h);
+        }
+        water_hidden(rule, &w)
+    }
+
+    /// [`TerrainView::hidden`] for triangle `tri` of the vertices `world`: the corner samples
+    /// are looked up once per vertex and kept in `depths` for the other triangles that share it
+    /// (a corner's depth depends on the vertex alone, so the answer is the same).
+    pub fn hidden_indexed(&self, rule: &HiddenRule, world: &[[f32; 3]], tri: &[u16; 3], depths: &mut CornerDepths) -> bool {
+        let corners = [world[tri[0] as usize], world[tri[1] as usize], world[tri[2] as usize]];
+        let pts = Terrain::sample_points(&corners);
+        let (idx, _) = rule_samples(rule.samples);
+        let mut t = [None; 7];
+        for &i in idx {
+            let p = pts[i];
+            t[i] = if i < 3 {
+                *depths.terrain[tri[i] as usize].get_or_insert_with(|| self.height_at(rule.terrain, p[0], p[1]).map(|h| p[2] - h))
+            } else {
+                self.height_at(rule.terrain, p[0], p[1]).map(|h| p[2] - h)
+            };
+        }
+        if terrain_hidden(rule, &t) {
+            return true;
+        }
+        if !rule.water {
+            return false;
+        }
+        let mut w = [None; 7];
+        for &i in idx {
+            let p = pts[i];
+            w[i] = if i < 3 {
+                *depths.water[tri[i] as usize].get_or_insert_with(|| self.water_at(p[0], p[1]).map(|h| p[2] - h))
+            } else {
+                self.water_at(p[0], p[1]).map(|h| p[2] - h)
+            };
+        }
+        water_hidden(rule, &w)
     }
 }
 
-/// The rule on precomputed sample depths (above terrain, above water).
-pub fn rule_hidden(rule: &HiddenRule, terrain: &[Option<f32>; 7], water: &[Option<f32>; 7]) -> bool {
-    let (idx, needed): (&[usize], usize) = match rule.samples {
+/// Depths of a part's vertices above the terrain and above the water, filled as triangles ask
+/// for them ([`TerrainView::hidden_indexed`]): outer `None` = not looked up yet.
+#[derive(Debug, Default)]
+pub struct CornerDepths {
+    terrain: Vec<Option<Option<f32>>>,
+    water: Vec<Option<Option<f32>>>,
+}
+
+impl CornerDepths {
+    /// Forgets everything and makes room for `vertices` vertices.
+    pub fn reset(&mut self, vertices: usize) {
+        self.terrain.clear();
+        self.terrain.resize(vertices, None);
+        self.water.clear();
+        self.water.resize(vertices, None);
+    }
+}
+
+/// The samples a rule reads (indices into [`Terrain::sample_points`]) and how many of them must
+/// be below the surface.
+fn rule_samples(samples: Samples) -> (&'static [usize], usize) {
+    match samples {
         Samples::Vertices => (&[0, 1, 2], 3),
         Samples::VerticesCentroid => (&[0, 1, 2, 6], 4),
         Samples::Seven => (&[0, 1, 2, 3, 4, 5, 6], 7),
         Samples::Centroid => (&[6], 1),
         Samples::AnyCorner => (&[0, 1, 2], 1),
         Samples::Majority => (&[0, 1, 2], 2),
-    };
-    let below = |d: &[Option<f32>; 7], margin: f32, none_below: bool| idx.iter().filter(|&&i| d[i].map_or(none_below, |v| v < -margin)).count() >= needed;
-    below(terrain, rule.shift, rule.outside_hidden) || (rule.water && below(water, 0.0, false))
+    }
 }
+
+fn samples_below(samples: Samples, d: &[Option<f32>; 7], margin: f32, none_below: bool) -> bool {
+    let (idx, needed) = rule_samples(samples);
+    idx.iter().filter(|&&i| d[i].map_or(none_below, |v| v < -margin)).count() >= needed
+}
+
+/// The terrain half of [`rule_hidden`].
+fn terrain_hidden(rule: &HiddenRule, terrain: &[Option<f32>; 7]) -> bool {
+    samples_below(rule.samples, terrain, rule.shift, rule.outside_hidden)
+}
+
+/// The water half of [`rule_hidden`].
+fn water_hidden(rule: &HiddenRule, water: &[Option<f32>; 7]) -> bool {
+    rule.water && samples_below(rule.samples, water, 0.0, false)
+}
+
+/// The rule on precomputed sample depths (above terrain, above water).
+pub fn rule_hidden(rule: &HiddenRule, terrain: &[Option<f32>; 7], water: &[Option<f32>; 7]) -> bool {
+    terrain_hidden(rule, terrain) || water_hidden(rule, water)
+}
+
+/// Bins of the triangle index per cell side, and their size in game units (256).
+const BINS_PER_CELL: usize = 16;
+const BIN_UNITS: f32 = CELL_UNITS / BINS_PER_CELL as f32;
 
 /// The land triangles of one `.btr` file in world units with a bin index.
 pub struct BtrMesh {
@@ -283,7 +369,7 @@ impl BtrMesh {
     /// From the parsed description of a file at quad `q`.
     pub fn new(b: &lodforge_btr::Btr, q: &Quad) -> BtrMesh {
         let level = q.level as f32;
-        let origin = [q.x as f32 * 4096.0, q.y as f32 * 4096.0];
+        let origin = [q.x as f32 * CELL_UNITS, q.y as f32 * CELL_UNITS];
         let to_world = |p: [f32; 3]| [p[0] * level + origin[0], p[1] * level + origin[1], p[2] * level + b.z_shift];
         let mut tris: Vec<[[f32; 3]; 3]> = Vec::with_capacity(b.land.triangles.len());
         for t in &b.land.triangles {
@@ -294,8 +380,8 @@ impl BtrMesh {
                 tris.push(tri);
             }
         }
-        let bin = 256.0f32;
-        let n = (q.level as usize * 4096 / 256).max(1);
+        let bin = BIN_UNITS;
+        let n = (q.level as usize * BINS_PER_CELL).max(1);
         let mut bins = vec![Vec::new(); n * n];
         for (i, tri) in tris.iter().enumerate() {
             let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -320,8 +406,8 @@ impl BtrMesh {
             for t in &w.triangles {
                 // The cell of the triangle's centroid (its corners sit on cell lines).
                 let c = t.map(|i| to_world(w.positions[i as usize]));
-                let cx = ((c[0][0] + c[1][0] + c[2][0]) / 3.0 / 4096.0).floor() as i32;
-                let cy = ((c[0][1] + c[1][1] + c[2][1]) / 3.0 / 4096.0).floor() as i32;
+                let cx = ((c[0][0] + c[1][0] + c[2][0]) / 3.0 / CELL_UNITS).floor() as i32;
+                let cy = ((c[0][1] + c[1][1] + c[2][1]) / 3.0 / CELL_UNITS).floor() as i32;
                 water.entry((cx, cy)).or_insert(c[0][2]);
             }
         }
@@ -460,6 +546,28 @@ mod tests {
         let view = t.view(&q);
         assert!(view.hidden(&r(0.0, Samples::Seven, false), &buried));
         assert!(!view.hidden(&r(0.0, Samples::Seven, false), &outside));
+        // Sampling only what a rule reads, and the corners once per vertex, answers as the
+        // rule on all seven samples does, for every sample set, margin and source.
+        let world: Vec<[f32; 3]> = [buried, straddling, outside].concat();
+        let mut depths = CornerDepths::default();
+        for samples in [Samples::Vertices, Samples::VerticesCentroid, Samples::Seven, Samples::Centroid, Samples::AnyCorner, Samples::Majority] {
+            for (shift, water, outside_hidden) in [(0.0, false, false), (10.0, true, false), (0.0, true, true), (150.0, false, true)] {
+                for terrain in [TerrainKind::Btr, TerrainKind::BtrOwn, TerrainKind::BtrClamp] {
+                    let rule = HiddenRule { terrain, samples, shift, water, outside_hidden };
+                    depths.reset(world.len());
+                    // Twice: the second pass answers from the kept corner depths.
+                    for _ in 0..2 {
+                        for (k, tri) in [buried, straddling, outside].iter().enumerate() {
+                            let (td, wd) = t.depths(terrain, &q, tri);
+                            let want = rule_hidden(&rule, &td, &wd);
+                            assert_eq!(view.hidden(&rule, tri), want, "{} triangle {k}", rule.text());
+                            let i = (k * 3) as u16;
+                            assert_eq!(view.hidden_indexed(&rule, &world, &[i, i + 1, i + 2], &mut depths), want, "{} triangle {k} (indexed)", rule.text());
+                        }
+                    }
+                }
+            }
+        }
         assert_eq!(HiddenRule::parse("btr:v3c:10:water").unwrap().text(), "btr:v3c:10:water:outkept");
         assert_eq!(HiddenRule::parse("btrown:v3:0:water:outhidden").unwrap().text(), "btrown:v3:0:water:outhidden");
         assert!(HiddenRule::parse("x").is_none());

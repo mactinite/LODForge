@@ -29,6 +29,15 @@ use rayon::prelude::*;
 
 /// Water height of a cell without water.
 pub const NO_WATER: f32 = -f32::MAX;
+/// An `XCLW` at or beyond this magnitude is no height (vanilla records hold `FF FF 7F 7F` and
+/// similar): the cell takes the worldspace's default water.
+pub const WATER_HEIGHT_LIMIT: f32 = 16_777_216.0;
+/// WRLD `PNAM` bits: what the worldspace takes from its parent.
+pub const PARENT_USE_LAND: u8 = 0x01;
+pub const PARENT_USE_LOD: u8 = 0x02;
+pub const PARENT_USE_WATER: u8 = 0x08;
+/// WRLD `DATA` flag No LOD Water.
+pub const WORLD_NO_LOD_WATER: u8 = 0x08;
 
 /// A cell's winning LAND heights with the cell's water height.
 #[derive(Debug, Clone)]
@@ -66,7 +75,7 @@ pub fn cell_water(world: &Worldspace, cell: (i32, i32), default: f32) -> f32 {
         return NO_WATER;
     }
     match world.cell_water.get(&cell) {
-        Some(&h) if h.abs() < 16_777_216.0 => h,
+        Some(&h) if h.abs() < WATER_HEIGHT_LIMIT => h,
         _ => default,
     }
 }
@@ -94,14 +103,14 @@ pub fn land_cells(lo: &LoadOrder, world: &Worldspace, default_water: f32) -> lod
 pub fn world_heights(world: &Worldspace, parent: Option<&Worldspace>) -> (f32, f32) {
     let parent_dnam = parent.and_then(|p| p.default_heights);
     let land = match (world.default_heights, parent_dnam) {
-        (_, Some(p)) if world.parent_flags & 0x01 != 0 => p.0,
+        (_, Some(p)) if world.parent_flags & PARENT_USE_LAND != 0 => p.0,
         (Some(d), _) => d.0,
         (None, Some(p)) => p.0,
         (None, None) => 0.0,
     };
     let water = match (world.default_heights, parent_dnam) {
-        (_, Some(p)) if world.parent_flags & 0x08 != 0 => p.1,
-        (Some(_), _) if world.flags & 0x08 != 0 => NO_WATER,
+        (_, Some(p)) if world.parent_flags & PARENT_USE_WATER != 0 => p.1,
+        (Some(_), _) if world.flags & WORLD_NO_LOD_WATER != 0 => NO_WATER,
         (Some(d), _) => d.1,
         (None, _) => 0.0,
     };
@@ -214,7 +223,7 @@ pub fn lod_settings(read: &dyn Fn(&str) -> Option<Vec<u8>>, world: &str) -> Opti
 pub fn occlusion_worlds<'a>(worlds: &'a [Worldspace], main: &'a Worldspace, children: bool) -> Vec<&'a Worldspace> {
     let mut todo = vec![main];
     if children {
-        let mut kids: Vec<&Worldspace> = worlds.iter().filter(|w| w.parent == Some(main.form_id) && w.parent_flags & 0x02 != 0 && !w.cell_records.is_empty()).collect();
+        let mut kids: Vec<&Worldspace> = worlds.iter().filter(|w| w.parent == Some(main.form_id) && w.parent_flags & PARENT_USE_LOD != 0 && !w.cell_records.is_empty()).collect();
         kids.sort_by_key(|w| w.form_id);
         todo.extend(kids);
     }

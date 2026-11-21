@@ -25,7 +25,6 @@ pub mod quadedge;
 pub mod settings;
 pub mod terrain_bin;
 pub mod underside;
-pub mod vcache;
 
 pub use btr::Btr;
 pub use input::{HeightField, TerrainCell, TerrainInput};

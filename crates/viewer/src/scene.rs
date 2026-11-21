@@ -68,7 +68,8 @@ pub struct GpuShape {
 }
 
 pub struct GpuQuad {
-    pub data: LoadedQuad,
+    /// Shared with a checks run on its own thread.
+    pub data: Arc<LoadedQuad>,
     pub vbuf: wgpu::Buffer,
     pub ibuf: wgpu::Buffer,
     pub materials: Vec<MaterialGpu>,
@@ -76,7 +77,6 @@ pub struct GpuQuad {
     pub materials_bg: wgpu::BindGroup,
     pub shapes: Vec<GpuShape>,
     pub aabb: Aabb,
-    pub bytes: u64,
 }
 
 impl GpuQuad {
@@ -98,13 +98,11 @@ impl GpuQuad {
 }
 
 pub struct GpuTrees {
-    pub instances: Vec<TreeInstance>,
     pub buffer: wgpu::Buffer,
     pub atlas: Arc<TextureBindGroup>,
     pub data: TreeData,
     /// Instance range of each block.
     pub blocks: Vec<(QuadId, Range<u32>)>,
-    pub unknown_types: usize,
 }
 
 /// Runtime tree impostors: instances grouped by atlas page, one texture bind group per page.
@@ -112,7 +110,6 @@ pub struct GpuImpostors {
     pub buffer: wgpu::Buffer,
     pub pages: Vec<(Range<u32>, Arc<TextureBindGroup>)>,
     pub count: u32,
-    pub types: usize,
 }
 
 /// A runtime mesh pack on the GPU (`TreeMeshes.bin` / `StaticMeshes.bin`).
@@ -157,7 +154,6 @@ pub struct Scene {
     pub total: usize,
     pub done: bool,
     pub messages: Vec<String>,
-    pub bytes: u64,
 }
 
 impl Scene {
@@ -184,7 +180,6 @@ impl Scene {
                     };
                 }
                 self.bounds = self.bounds.union(&q.aabb);
-                self.bytes += q.bytes;
                 self.by_id.insert(id, self.quads.len());
                 self.quads.push(*q);
             }
@@ -195,9 +190,9 @@ impl Scene {
         }
     }
 
-    /// The loaded files, for the checks.
-    pub fn loaded_quads(&self) -> Vec<&LoadedQuad> {
-        self.quads.iter().map(|q| &q.data).collect()
+    /// The loaded files, for the checks (shared, so a run can leave the window's thread).
+    pub fn loaded_quads(&self) -> Vec<Arc<LoadedQuad>> {
+        self.quads.iter().map(|q| q.data.clone()).collect()
     }
 
     pub fn tree_data(&self) -> TreeData {
@@ -505,8 +500,6 @@ fn load_quad(l: &Loader, f: &QuadFile, kind: FileKind) -> GpuQuad {
     if materials.is_empty() {
         materials.push(MaterialGpu::default());
     }
-    let bytes =
-        (vertices.len() * std::mem::size_of::<crate::render::Vertex>() + indices.len() * 4) as u64;
     let vbuf = l
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -530,7 +523,7 @@ fn load_quad(l: &Loader, f: &QuadFile, kind: FileKind) -> GpuQuad {
         });
     let materials_bg = l.layouts.materials_bind_group(&l.device, &materials_buf);
     GpuQuad {
-        data,
+        data: Arc::new(data),
         vbuf,
         ibuf,
         materials,
@@ -538,7 +531,6 @@ fn load_quad(l: &Loader, f: &QuadFile, kind: FileKind) -> GpuQuad {
         materials_bg,
         shapes,
         aabb,
-        bytes,
     }
 }
 
@@ -551,13 +543,12 @@ fn load_trees(l: &Loader, tx: &Sender<LoadEvent>) {
     for m in messages {
         let _ = tx.send(LoadEvent::Message(m));
     }
-    let mut instances = Vec::new();
+    let mut instances: Vec<TreeInstance> = Vec::new();
     let mut blocks = Vec::new();
-    let mut unknown_types = 0;
     let by_path: HashMap<&str, &QuadFile> = w.trees.iter().map(|f| (f.path.as_str(), f)).collect();
     for (path, refs) in &data.blocks {
-        let (inst, unknown) = trees::instances(refs, &data.types);
-        unknown_types += unknown;
+        // References of unknown types are drawn magenta and reported by the checks.
+        let (inst, _) = trees::instances(refs, &data.types);
         let start = instances.len() as u32;
         instances.extend(inst);
         if let Some(f) = by_path.get(path.as_str()) {
@@ -583,25 +574,21 @@ fn load_trees(l: &Loader, tx: &Sender<LoadEvent>) {
         l.layouts
             .texture_bind_group(&l.device, diffuse, normal, false),
     );
-    let contents: Vec<TreeInstance> = if instances.is_empty() {
-        vec![bytemuck::Zeroable::zeroed()]
-    } else {
-        instances.clone()
-    };
+    if instances.is_empty() {
+        instances.push(bytemuck::Zeroable::zeroed());
+    }
     let buffer = l
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("trees"),
-            contents: bytemuck::cast_slice(&contents),
+            contents: bytemuck::cast_slice(&instances),
             usage: wgpu::BufferUsages::VERTEX,
         });
     let _ = tx.send(LoadEvent::Trees(Box::new(GpuTrees {
-        instances,
         buffer,
         atlas,
         data,
         blocks,
-        unknown_types,
     })));
 }
 
@@ -701,7 +688,7 @@ fn upload_impostors(l: &Loader, trees: &[crate::runtime::Tree], index: &lodforge
         .collect();
     let contents: Vec<crate::impostors::ImpostorInstance> = if gpu.is_empty() { vec![bytemuck::Zeroable::zeroed()] } else { gpu.clone() };
     let buffer = l.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("impostors"), contents: bytemuck::cast_slice(&contents), usage: wgpu::BufferUsages::VERTEX });
-    GpuImpostors { buffer, pages, count: gpu.len() as u32, types: index.types.len() }
+    GpuImpostors { buffer, pages, count: gpu.len() as u32 }
 }
 
 /// Uploads a mesh pack: model-space vertices, indices, one material per atlas page (alpha test

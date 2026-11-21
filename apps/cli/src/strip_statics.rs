@@ -51,7 +51,8 @@ pub fn check(a: &CheckArgs) -> Result<()> {
                     continue;
                 }
                 for r in recs {
-                    let m = &st.meshes[usize::from(r.mesh)].model;
+                    // A record naming a MESH entry the file does not have (a damaged file) is skipped.
+                    let Some(m) = st.meshes.get(usize::from(r.mesh)).map(|m| &m.model) else { continue };
                     if m.contains(&f) {
                         let d = r.angles_rad().map(f32::to_degrees);
                         println!("{}{m} {} {} {} {} {} {} {}", a.model_root, r.pos[0], r.pos[1], r.pos[2], d[0], d[1], d[2], r.scale.to_f32());
@@ -82,7 +83,7 @@ pub fn check(a: &CheckArgs) -> Result<()> {
                 let m = usize::from(r.mesh);
                 let none = st.pack_meshes.get(m).is_none_or(|&p| p == lodforge_instances::meshpack::NO_MESH);
                 if none {
-                    *per.entry(st.meshes[m].model.clone()).or_default() += 1;
+                    *per.entry(st.meshes.get(m).map_or_else(|| format!("<MESH entry {m} missing>"), |e| e.model.clone())).or_default() += 1;
                 }
             }
         }

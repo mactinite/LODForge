@@ -158,6 +158,18 @@ pub const CROWN_TEXTURES: &str = "dyndolod\\lod\\trees";
 /// tree atlas remaps it to 128, and its plane fade thins a plane by scaling this alpha.
 pub const CROWN_ALPHA_THRESHOLD: u8 = 64;
 
+/// Shader flags of the crown material (`crown_material`).
+const SLSF1_ZBUFFER_TEST: u32 = 0x8000_0000;
+const SLSF2_ZBUFFER_WRITE: u32 = 0x1;
+const SLSF2_DOUBLE_SIDED: u32 = 0x10;
+const SLSF2_VERTEX_COLORS: u32 = 0x20;
+const SLSF2_SOFT_LIGHTING: u32 = 0x0200_0000;
+/// NiAlphaProperty flag bit: alpha testing on.
+const ALPHA_TEST_ENABLED: u16 = 0x200;
+/// NiAlphaProperty flags of a crown whose source leaves have no alpha property (0x12EC: blending
+/// off, source alpha / inverse source alpha, alpha test on, greater or equal).
+const DEFAULT_ALPHA_FLAGS: u16 = 4844;
+
 /// A tree's cloud crown and trunk levels, ready to render (CPU part, runs in parallel).
 pub struct CloudPrep {
     nif: lodforge_nif::Nif,
@@ -168,6 +180,8 @@ pub struct CloudPrep {
     /// The first crown part's shape (for the crown's material).
     crown_shape: Option<usize>,
     pub crown_source: usize,
+    /// Notes of the bark / foliage split.
+    notes: Vec<String>,
 }
 
 pub fn cloud_prep(bytes: &[u8], textures: &dyn Fn(&str) -> Option<Arc<AlphaImage>>, params: &[LevelParams], cp: &lodforge_treemodel::cloud::CloudParams) -> Result<CloudPrep, String> {
@@ -260,7 +274,7 @@ pub fn cloud_prep(bytes: &[u8], textures: &dyn Fn(&str) -> Option<Arc<AlphaImage
     }
     let crown_shape = crown.first().map(|p| p.shape);
     let trunks = levels.iter().map(|l| l.parts.iter().filter(|p| p.kind == Kind::Trunk).cloned().collect()).collect();
-    Ok(CloudPrep { nif, shapes, trunks, tiles, crown_shape, crown_source: sum(Kind::Crown) })
+    Ok(CloudPrep { nif, shapes, trunks, tiles, crown_shape, crown_source: sum(Kind::Crown), notes: notes.0 })
 }
 
 /// The crown's material: the first crown shape's shader made plain, double-sided, without vertex
@@ -282,28 +296,28 @@ fn crown_material(prep: &CloudPrep, diffuse: &str, normal: &str) -> lodforge_tre
     // ZBuffer_Test only; ZBuffer_Write, Double_Sided and Vertex_Colors (white vertex colours on the
     // quads). The source leaf shader's other flags (Vertex_Alpha, which takes alpha from vertex
     // colours the quads did not have, among them) left the crowns unclipped squares in game.
-    let soft = shader.flags2 & 0x0200_0000 != 0;
-    shader.flags1 = 0x8000_0000;
-    shader.flags2 = 0x31;
+    let soft = shader.flags2 & SLSF2_SOFT_LIGHTING != 0;
+    shader.flags1 = SLSF1_ZBUFFER_TEST;
+    shader.flags2 = SLSF2_ZBUFFER_WRITE | SLSF2_DOUBLE_SIDED | SLSF2_VERTEX_COLORS;
     // Soft lighting (thin foliage lit from behind, through a slot-2 mask) when the leaves have it,
     // with the crown diffuse as the mask, as DynDOLOD's own crown LOD models do
     // (reachtree02passthru_lod.nif: slot 2 = the branch diffuse; flags2 0x02000031 in object LOD).
     // Without it, vanilla broadleaf crowns lit at about half the brightness of the full tree.
     if soft {
-        shader.flags2 |= 0x0200_0000;
+        shader.flags2 |= SLSF2_SOFT_LIGHTING;
     }
     shader.net = lodforge_nif::ObjectNet { name: shader.net.name.clone(), ..Default::default() };
     let alpha = src
         .and_then(|s| match s.alpha_property.and_then(|r| prep.nif.blocks.get(r as usize)) {
-            Some(lodforge_nif::Block::Alpha { flags, .. }) => Some((*flags | 0x200, CROWN_ALPHA_THRESHOLD)),
+            Some(lodforge_nif::Block::Alpha { flags, .. }) => Some((*flags | ALPHA_TEST_ENABLED, CROWN_ALPHA_THRESHOLD)),
             _ => None,
         })
-        .or(Some((4844, CROWN_ALPHA_THRESHOLD)));
+        .or(Some((DEFAULT_ALPHA_FLAGS, CROWN_ALPHA_THRESHOLD)));
     let mut textures = vec![diffuse.to_string(), normal.to_string()];
     if soft {
         textures.push(diffuse.to_string());
     }
-    lodforge_treemodel::write::Material { name: "Crown Cloud".into(), shader, textures, alpha }
+    lodforge_treemodel::write::Material { name: crate::tree_pack::CROWN_SHAPE.into(), shader, textures, alpha }
 }
 
 /// Renders the tiles, packs the crown textures and writes every level. Returns the files (Data-
@@ -394,12 +408,9 @@ pub fn cloud_finish(gpu: &lodforge_gpu::Gpu, renderer: &lodforge_texgen::Rendere
 pub fn generate(p: &Profile, c: &crate::dyndolod_build::Config, r: &Resolver<'_>, out: &Path, params: &[LevelParams], all: bool, only: &[String], crown: CrownMode, cp: &lodforge_treemodel::cloud::CloudParams) -> Result<Report> {
     let folder = out.join("meshes").join(lodforge_treemodel::write::FOLDER);
     std::fs::create_dir_all(&folder)?;
-    // An earlier run's files (Data-relative; bare names are models): removed, never "installed".
+    // An earlier run's files (Data-relative; bare names are models): replaced, never "installed".
     let rel = |l: &str| if l.contains('\\') { l.to_string() } else { format!("meshes\\{}\\{l}", lodforge_treemodel::write::FOLDER) };
     let own: HashSet<String> = std::fs::read_to_string(folder.join(LIST)).unwrap_or_default().lines().map(|l| rel(&l.trim().to_ascii_lowercase())).filter(|l| !l.ends_with('\\')).collect();
-    for f in &own {
-        let _ = std::fs::remove_file(out.join(f));
-    }
     // Distinct models of candidate tree bases.
     let mut models: BTreeMap<String, ()> = BTreeMap::new();
     for b in c.bases.values() {
@@ -426,41 +437,62 @@ pub fn generate(p: &Profile, c: &crate::dyndolod_build::Config, r: &Resolver<'_>
         }
         todo.push((model.clone(), crc));
     }
+    // The earlier run's files this run replaces are removed; with `only`, the other models' stay
+    // (and stay listed).
+    let (stale, kept) = split_own(&own, &todo, !only.is_empty());
+    for f in &stale {
+        let _ = std::fs::remove_file(out.join(f));
+    }
+    // The list of this run's files and the kept ones (also written when the run stops early, so
+    // the files already made count as generated the next time).
+    let write_list = |rep: &mut Report| -> Result<()> {
+        rep.made.sort_by(|a, b| a.model.cmp(&b.model));
+        let list: String = rep.made.iter().flat_map(|m| m.files.iter()).chain(&kept).map(|f| format!("{f}\r\n")).collect();
+        Ok(std::fs::write(folder.join(LIST), list)?)
+    };
     let textures = Textures::new(p);
     if crown == CrownMode::Cloud {
-        let preps: Vec<(String, u32, Result<CloudPrep, String>)> = todo
-            .par_iter()
-            .map(|(model, crc)| {
-                let prep = p.vfs.read(model).ok().flatten().ok_or_else(|| "mesh not readable".to_string()).and_then(|b| cloud_prep(&b, &|t| textures.get(t), params, cp));
-                (model.clone(), *crc, prep)
-            })
-            .collect();
         let gpu = lodforge_gpu::Gpu::shared()?;
         let renderer = lodforge_texgen::Renderer::new(&gpu);
         let read = |t: &str| p.vfs.read(t).ok().flatten();
-        for (model, crc, prep) in preps {
-            let stem = model.rsplit('\\').next().unwrap_or(&model).trim_end_matches(".nif").to_string();
-            match prep.and_then(|pr| cloud_finish(&gpu, &renderer, &read, &pr, &stem, crc, cp)) {
-                Ok((files, tris)) => {
-                    let mut made = Made { model: model.clone(), files: Vec::new(), triangles: tris, bytes: 0, notes: Vec::new() };
-                    for (path, data) in files {
-                        let dest = out.join(&path);
-                        if let Some(d) = dest.parent() {
-                            std::fs::create_dir_all(d)?;
+        let mut stopped: Option<std::io::Error> = None;
+        // A few trees at a time: a prepared tree holds its model, every slice and the trunk levels.
+        'trees: for chunk in todo.chunks(CLOUD_BATCH) {
+            let preps: Vec<(String, u32, Result<CloudPrep, String>)> = chunk
+                .par_iter()
+                .map(|(model, crc)| {
+                    let prep = p.vfs.read(model).ok().flatten().ok_or_else(|| "mesh not readable".to_string()).and_then(|b| cloud_prep(&b, &|t| textures.get(t), params, cp));
+                    (model.clone(), *crc, prep)
+                })
+                .collect();
+            for (model, crc, prep) in preps {
+                let stem = model.rsplit('\\').next().unwrap_or(&model).trim_end_matches(".nif").to_string();
+                match prep.and_then(|pr| cloud_finish(&gpu, &renderer, &read, &pr, &stem, crc, cp).map(|made| (made, pr.notes))) {
+                    Ok(((files, tris), notes)) => {
+                        let mut made = Made { model: model.clone(), files: Vec::new(), triangles: tris, bytes: 0, notes };
+                        for (path, data) in files {
+                            let dest = out.join(&path);
+                            if let Err(e) = dest.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&dest, &data)) {
+                                stopped = Some(e);
+                                break;
+                            }
+                            made.bytes += data.len();
+                            made.files.push(path);
                         }
-                        std::fs::write(&dest, &data)?;
-                        made.bytes += data.len();
-                        made.files.push(path);
+                        rep.made.push(made);
+                        if stopped.is_some() {
+                            break 'trees;
+                        }
                     }
-                    rep.made.push(made);
+                    Err(e) => rep.failed.push((model, e)),
                 }
-                Err(e) => rep.failed.push((model, e)),
             }
         }
-        rep.made.sort_by(|a, b| a.model.cmp(&b.model));
-        let list: String = rep.made.iter().flat_map(|m| m.files.iter()).map(|f| format!("{f}\r\n")).collect();
-        std::fs::write(folder.join(LIST), list)?;
-        return Ok(rep);
+        write_list(&mut rep)?;
+        return match stopped {
+            Some(e) => Err(e.into()),
+            None => Ok(rep),
+        };
     }
     let results: Vec<Result<Made, (String, String)>> = todo
         .par_iter()
@@ -485,10 +517,30 @@ pub fn generate(p: &Profile, c: &crate::dyndolod_build::Config, r: &Resolver<'_>
             Err(e) => rep.failed.push(e),
         }
     }
-    rep.made.sort_by(|a, b| a.model.cmp(&b.model));
-    let list: String = rep.made.iter().flat_map(|m| m.files.iter()).map(|f| format!("{f}\r\n")).collect();
-    std::fs::write(folder.join(LIST), list)?;
+    write_list(&mut rep)?;
     Ok(rep)
+}
+
+/// Cloud crowns: trees prepared (in parallel) before their GPU pass.
+const CLOUD_BATCH: usize = 16;
+
+/// An earlier run's files (`own`: Data-relative, lower case) split into those this run replaces
+/// and those it keeps, both sorted. A run over every candidate replaces them all; a filtered one
+/// (`--only`) replaces the files of the models it generates, `<stem>_<crc>passthru_lod*.nif` and
+/// `<stem>_<crc>crown*.dds`, and leaves the other models' alone.
+fn split_own(own: &HashSet<String>, todo: &[(String, u32)], filtered: bool) -> (Vec<String>, Vec<String>) {
+    let prefixes: Vec<String> = todo
+        .iter()
+        .map(|(model, crc)| format!("{}_{crc:08x}", model.rsplit('\\').next().unwrap_or(model).trim_end_matches(".nif").to_ascii_lowercase()))
+        .collect();
+    let replaced = |f: &String| {
+        let name = f.rsplit('\\').next().unwrap_or(f);
+        !filtered || prefixes.iter().any(|p| name.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with("passthru_lod") || r.starts_with("crown")))
+    };
+    let (mut stale, mut kept): (Vec<String>, Vec<String>) = own.iter().cloned().partition(replaced);
+    stale.sort();
+    kept.sort();
+    (stale, kept)
 }
 
 fn inspect(p: &Profile, models: &[String], render: Option<&Path>, params: &[LevelParams], crown: CrownMode, cp: &lodforge_treemodel::cloud::CloudParams) -> Result<()> {
@@ -550,7 +602,6 @@ fn inspect(p: &Profile, models: &[String], render: Option<&Path>, params: &[Leve
     Ok(())
 }
 
-/// The models side by side as TexGen's billboard camera sees them, on grey.
 /// The models side by side as TexGen's billboard camera sees them, each `height` pixels high
 /// (billboard heights round up to a power of two), on grey: (width, height, RGBA).
 fn sheet_image(gpu: &lodforge_gpu::Gpu, renderer: &lodforge_texgen::Renderer, read: &dyn Fn(&str) -> Option<Vec<u8>>, nifs: &[lodforge_nif::Nif], height: f32) -> (u32, u32, Vec<u8>) {
@@ -724,4 +775,34 @@ pub fn run(a: &Args) -> Result<()> {
         println!("  failed {m}: {why}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filtered_run_keeps_the_other_models() {
+        let own: HashSet<String> = [
+            r"meshes\dyndolod\lod\trees\treepineforest01_0a1b2c3dpassthru_lod.nif",
+            r"meshes\dyndolod\lod\trees\treepineforest01_0a1b2c3dpassthru_lod_1.nif",
+            r"textures\dyndolod\lod\trees\treepineforest01_0a1b2c3dcrown.dds",
+            r"textures\dyndolod\lod\trees\treepineforest01_0a1b2c3dcrown_n.dds",
+            r"meshes\dyndolod\lod\trees\treeaspen01_11111111passthru_lod.nif",
+            r"textures\dyndolod\lod\trees\treeaspen01_11111111crown.dds",
+        ]
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+        let todo = [(r"meshes\landscape\trees\TreePineForest01.nif".to_string(), 0x0a1b_2c3d)];
+        let (stale, kept) = split_own(&own, &todo, true);
+        assert_eq!(stale.len(), 4);
+        assert!(stale.iter().all(|f| f.contains("treepineforest01_0a1b2c3d")));
+        assert_eq!(kept, [r"meshes\dyndolod\lod\trees\treeaspen01_11111111passthru_lod.nif", r"textures\dyndolod\lod\trees\treeaspen01_11111111crown.dds"]);
+        // The same model with another CRC (a changed mesh) is another model's file.
+        assert_eq!(split_own(&own, &[(r"meshes\landscape\trees\treeaspen01.nif".to_string(), 0x2222_2222)], true).0.len(), 0);
+        // A run over every candidate replaces everything.
+        let (stale, kept) = split_own(&own, &todo, false);
+        assert_eq!((stale.len(), kept.len()), (6, 0));
+    }
 }

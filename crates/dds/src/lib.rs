@@ -104,7 +104,12 @@ const DDPF_RGB: u32 = 0x40;
 const DDPF_LUMINANCE: u32 = 0x2_0000;
 const DDSCAPS2_CUBEMAP: u32 = 0x200;
 
-/// Parses the header(s) of a DDS file.
+/// Largest width or height [`parse`] accepts (four times Direct3D 11's 16384): sizes beyond it
+/// are damaged headers, and the level sizes computed from them would not fit in memory.
+pub const MAX_DIMENSION: u32 = 65536;
+
+/// Parses the header(s) of a DDS file. Zero or absurd dimensions are rejected and the mip count is
+/// limited to a full chain, so the level list of a parsed file is always sane.
 pub fn parse(b: &[u8]) -> Result<DdsInfo> {
     if b.len() < 128 || &b[0..4] != b"DDS " {
         return Err(Error::NotDds);
@@ -112,7 +117,12 @@ pub fn parse(b: &[u8]) -> Result<DdsInfo> {
     let h = 4; // DDS_HEADER starts after the magic
     let height = u32_at(b, h + 8);
     let width = u32_at(b, h + 12);
-    let mip_count = u32_at(b, h + 24).max(1);
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(Error::Unsupported(format!("{width} x {height} texture")));
+    }
+    // A full chain ends at 1x1: a header that declares more levels (or garbage) is cut there.
+    let full_chain = 32 - width.max(height).leading_zeros();
+    let mip_count = u32_at(b, h + 24).clamp(1, full_chain);
     let pf = h + 72;
     let pf_flags = u32_at(b, pf + 4);
     let four_cc = &b[pf + 8..pf + 12];
@@ -342,6 +352,28 @@ mod tests {
         let info = parse(&b).unwrap();
         assert_eq!((info.width, info.height, info.mip_count, info.format, info.data_offset), (8, 8, 3, Format::Bc7, 148));
         assert_eq!(b.len(), 148 + 96);
+    }
+
+    #[test]
+    fn rejects_zero_sizes_and_clamps_the_mip_count() {
+        for (w, h) in [(0, 8), (8, 0), (0, 0), (MAX_DIMENSION + 1, 4)] {
+            let mut b = header(w, h, 1, b"DXT1");
+            b.extend_from_slice(&[0u8; 64]);
+            assert!(matches!(parse(&b), Err(Error::Unsupported(_))), "{w}x{h}");
+        }
+        // 8x8 has four levels (4 + 1 + 1 + 1 blocks); a header declaring more is cut to them,
+        // whatever the number (it used to size an allocation).
+        for declared in [5, 40, u32::MAX] {
+            let mut b = header(8, 8, declared, b"DXT1");
+            b.extend_from_slice(&[0u8; 7 * 8]);
+            let info = parse(&b).unwrap();
+            assert_eq!(info.mip_count, 4, "declared {declared}");
+            assert_eq!(info.mips().len(), 4);
+        }
+        // 0 still means one level.
+        let mut b = header(8, 8, 0, b"DXT1");
+        b.extend_from_slice(&[0u8; 32]);
+        assert_eq!(parse(&b).unwrap().mip_count, 1);
     }
 
     #[test]

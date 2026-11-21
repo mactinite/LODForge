@@ -114,14 +114,7 @@ pub fn type_name(model: &str) -> String {
 
 /// CRC-32 (IEEE).
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c ^= u32::from(b);
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-        }
-    }
-    !c
+    crc32fast::hash(data)
 }
 
 #[cfg(test)]
@@ -135,5 +128,24 @@ mod tests {
         assert!(a.starts_with("treepineforest01_") && a.len() == "treepineforest01_".len() + 8);
         assert_ne!(a, type_name(r"meshes\other\treepineforest01.nif"));
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// The table-driven CRC gives what the bit-by-bit one this replaced gave.
+    #[test]
+    fn crc32_matches_the_bitwise_one() {
+        let bitwise = |data: &[u8]| {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        let long: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for data in [&b""[..], b"a", b"meshes/landscape/trees/treepineforest01.nif", &long[..], &long[..4097]] {
+            assert_eq!(crc32(data), bitwise(data), "{} bytes", data.len());
+        }
     }
 }

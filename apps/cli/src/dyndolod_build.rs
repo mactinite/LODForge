@@ -33,7 +33,7 @@ use lodforge_esp::Worldspace;
 use lodforge_objlod::atlas_build::{AtlasLayout, layout};
 use lodforge_seasons::{Season, SeasonSwaps};
 
-use crate::profile::Profile;
+use crate::profile::{Profile, object_id};
 
 /// `--level-coverage`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub struct Opts {
     /// child worldspace configs filters the references copied from cities into their parent
     /// (default Low, DynDOLOD's default; independent of the rule preset: the High golden run
     /// still ignored `stonewall` / `treepine` bases, which only the Low list names).
-    #[arg(long, default_value = "Low")]
+    #[arg(long, default_value = DEFAULT_CHILD_PARENT)]
     pub child_parent: String,
     /// Keep the child-world copies the floating rule leaves out: models under 150 units standing
     /// above the parent's ground with no LOD surface under them (Whiterun's brazier bowls on
@@ -85,7 +85,7 @@ pub struct Opts {
     /// `meshes\lod\lodforge\` in the output.
     #[arg(long)]
     pub lod_models: bool,
-    /// Cache for generated LOD models (default: `.lodforge-cache` next to the output).
+    /// Cache for generated LOD models (default: `%LOCALAPPDATA%\LODForge\cache\lod-models`).
     #[arg(long)]
     pub lod_model_cache: Option<PathBuf>,
     /// Smallest object size (game units) that gets a generated model level 0, 1, 2 (default
@@ -116,7 +116,8 @@ pub struct Opts {
     #[arg(long)]
     pub atlas_full_max_tile: Option<u32>,
     /// Folder for LODGen's input files (export, atlas map, terrain .bin, grass); default:
-    /// `.lodforge-work-<pid>` next to the output, removed after the build.
+    /// `.lodforge-work-<pid>` next to the output (next to `mods` with `--mo2-mod`), removed after
+    /// the build.
     #[arg(long)]
     pub work_dir: Option<PathBuf>,
     /// Grass LOD: off, DynDOLOD-style grass in the LOD4 object LOD (`bto`), or LOD meshes for Community Shaders' Grass Optimizations (`go`). `bto` reads
@@ -181,15 +182,32 @@ pub fn child_config(c: &Config, child: &str, parent: &str) -> (Option<(i32, i32,
     ((v.len() >= 4).then(|| (v[0], v[1], v[2], v[3])), ini.get(parent, "NoCellsWithNAVM").is_some_and(|s| s.trim() == "1"))
 }
 
+/// DynDOLOD's default "Child > parent" setting (`build --child-parent`).
+pub const DEFAULT_CHILD_PARENT: &str = "Low";
+/// The game's default `uLargeRefLODGridSize` and `uGridsToLoad`.
+const DEFAULT_LARGE_REF_GRID: i32 = 11;
+const DEFAULT_GRIDS_TO_LOAD: i32 = 5;
+/// Defaults of `DynDOLOD_SSE.ini` keys read in more than one place.
+pub const DEFAULT_TREE_MAX_TILT: f64 = 30.0;
+pub const DEFAULT_NEAR_GRID: u32 = 11;
+pub const DEFAULT_FAR_GRID: u32 = 21;
+pub const DEFAULT_UNDERSIDE_HEIGHT: f32 = 500.0;
+
 /// Cells between the loaded grid and the large-reference grid: (uLargeRefLODGridSize -
-/// uGridsToLoad) / 2 from the profile's INIs (defaults 11 and 5).
+/// uGridsToLoad) / 2 from the profile's game INIs (`profile::game_inis`: `[General]`, keys
+/// without case, `skyrimcustom.ini` over `skyrim.ini` over `skyrimprefs.ini`; defaults 11 and 5).
+/// uLargeRefLODGridSize is a prefs setting: the value in `skyrimprefs.ini` wins when it has one
+/// (as before 2026-11-21, when only that file was read for it).
 pub fn large_ref_margin(prof: &crate::profile::ProfileArgs) -> i32 {
-    let dir = prof.instance.join("profiles").join(&prof.profile);
-    let read = |file: &str, key: &str, default: i32| -> i32 {
-        std::fs::read_to_string(dir.join(file)).ok().and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix(key).and_then(|v| v.trim().parse().ok()))).unwrap_or(default)
-    };
-    let large = read("skyrimprefs.ini", "uLargeRefLODGridSize=", 11);
-    let grids = read("skyrim.ini", "uGridsToLoad=", 5);
+    let dir = prof.profile_dir();
+    let prefs_large = crate::profile::prefs_ini_value(&dir, "General", "uLargeRefLODGridSize").and_then(|v| v.parse().ok());
+    large_ref_margin_of(&crate::profile::game_inis(&dir), prefs_large)
+}
+
+fn large_ref_margin_of(inis: &[Ini], prefs_large: Option<i32>) -> i32 {
+    let read = |key: &str, default: i32| -> i32 { crate::profile::game_ini_value(inis, "General", key).and_then(|v| v.parse().ok()).unwrap_or(default) };
+    let large = prefs_large.unwrap_or_else(|| read("uLargeRefLODGridSize", DEFAULT_LARGE_REF_GRID));
+    let grids = read("uGridsToLoad", DEFAULT_GRIDS_TO_LOAD);
     ((large - grids) / 2).max(0)
 }
 
@@ -420,8 +438,7 @@ pub fn with_resolver<R>(p: &Profile, c: &Config, f: impl FnOnce(&Resolver<'_>) -
 /// (`FlatLODWithNormalMapVertexColor` when the billboard has an `_n.dds`, else
 /// `FlatLODVertexColor`), `FlatLODColorVariance`, depth, shift X, shift Y,
 /// `FlatLODHeightVariance`, and an empty last field, numbers in Delphi's `FloatToStr` form.
-pub fn flat_textures(p: &Profile, c: &Config, r: &Resolver<'_>) -> Vec<String> {
-    let _ = p;
+pub fn flat_textures(c: &Config, r: &Resolver<'_>) -> Vec<String> {
     let normals = lodforge_dyndolod::overlay::path(&c.dir, r"Configs\DynDOLOD_SSE_flat_normals.txt");
     let normals = normals.display().to_string().replace('/', "\\").to_ascii_lowercase();
     let normals = [normals.as_str(); 4].join(";");
@@ -478,7 +495,7 @@ pub fn large_refs(lo: &lodforge_esp::LoadOrder, world: &Worldspace) -> HashSet<u
             continue;
         }
         if let Some(pl) = world.refs.get(&r) {
-            let cell = ((pl.position[0] / 4096.0).floor() as i32, (pl.position[1] / 4096.0).floor() as i32);
+            let cell = crate::profile::cell_at(pl.position);
             if cell == grid && lo.plugins[pl.plugin as usize].plugin.is_master() {
                 large.insert(r);
             }
@@ -496,7 +513,7 @@ pub fn tree_object_bounds(c: &Config, world: &str) -> Vec<(i32, i32, i32, i32)> 
 
 /// `TreeLODMaxTilt` from `DynDOLOD_SSE.ini` in `dir` (default 30).
 pub fn tree_max_tilt(dir: &Path) -> f64 {
-    Ini::read(&lodforge_dyndolod::overlay::path(dir, "DynDOLOD_SSE.ini")).ok().and_then(|i| i.get("DynDOLOD", "TreeLODMaxTilt").and_then(|v| v.trim().parse().ok())).unwrap_or(30.0)
+    Ini::read(&lodforge_dyndolod::overlay::path(dir, "DynDOLOD_SSE.ini")).ok().and_then(|i| i.get("DynDOLOD", "TreeLODMaxTilt").and_then(|v| v.trim().parse().ok())).unwrap_or(DEFAULT_TREE_MAX_TILT)
 }
 
 /// [`tree_object_bounds`] from a configuration folder.
@@ -612,6 +629,13 @@ fn lod_key(l: &RefLine) -> String {
     k
 }
 
+/// South-west cell of the level `level` quad that holds `cell`, on the grid anchored at the
+/// lodsettings south-west cell `sw` (as `lodforge_objlod::grid`: floored, so cells south or west
+/// of `sw` land in the quad below, not in the one at `sw`).
+fn quad_of(cell: (i32, i32), sw: (i32, i32), level: i32) -> (i32, i32) {
+    (sw.0 + (cell.0 - sw.0).div_euclid(level) * level, sw.1 + (cell.1 - sw.1).div_euclid(level) * level)
+}
+
 /// Builds the export of every season. Season exports carry `LODCoords`: the quads whose lines
 /// differ from the default season (LODGen copies the rest).
 pub fn export_world(p: &Profile, c: &Config, r: &Resolver<'_>, world: &Worldspace, seasons: &[Season], header: &Header, copies: &[lodforge_dyndolod::childworld::ChildCopy]) -> Result<WorldExport> {
@@ -627,7 +651,7 @@ pub fn export_world(p: &Profile, c: &Config, r: &Resolver<'_>, world: &Worldspac
     let mut large = large_refs(lo, world);
     large.extend(copies.iter().filter(|c| c.large).map(|c| c.copy_id));
     let bounds = tree_object_bounds(c, &world.editor_id);
-    let tilt: f64 = c.num("TreeLODMaxTilt", 30.0);
+    let tilt: f64 = c.num("TreeLODMaxTilt", DEFAULT_TREE_MAX_TILT);
     let sw = header.south_west;
     let mut default_lines: HashMap<u32, String> = HashMap::new();
     let mut out = WorldExport { seasons: Vec::new(), dynamic: Vec::new(), seasonal_dynamic: Vec::new(), child_copies: Vec::new(), lod_refs: Vec::new(), lod_bases: HashSet::new() };
@@ -650,10 +674,9 @@ pub fn export_world(p: &Profile, c: &Config, r: &Resolver<'_>, world: &Worldspac
             changed.extend(default_lines.keys().filter(|id| !ours.contains_key(id)));
             for id in changed {
                 let Some(rf) = world.refs.get(&id) else { continue };
-                let cell = ((rf.position[0] / 4096.0).floor() as i32, (rf.position[1] / 4096.0).floor() as i32);
+                let cell = crate::profile::cell_at(rf.position);
                 for (i, l) in [4, 8, 16, 32].into_iter().enumerate() {
-                    let q = |c: i32, s: i32| s + (c - s) / l * l;
-                    lc[i].insert((q(cell.0, sw.0), q(cell.1, sw.1)));
+                    lc[i].insert(quad_of(cell, sw, l));
                 }
             }
             h.lod_coords = Some(lc.map(|s| s.into_iter().collect()));
@@ -905,9 +928,22 @@ pub fn write_world_files(export_dir: &Path, world: &str, exports: &WorldExport, 
 
 /// DynDOLOD.esm and DynDOLOD.esp of an earlier LODForge build in `out`, for rolling updates
 /// (plugins written by DynDOLOD itself or anything else are not continued).
-pub fn previous_plugins(out: &Path) -> (Option<Previous>, Option<Previous>) {
-    let read = |name: &str| std::fs::read(out.join(name)).ok().and_then(|b| Previous::read(&b)).filter(|p| p.author == "LODForge");
-    (read("DynDOLOD.esm"), read("DynDOLOD.esp"))
+///
+/// A LODForge plugin that is damaged (cut short, a record that does not decompress) is an error:
+/// read in part, the records behind the damage would get new form ids and break the saves that
+/// rolling updates keep working.
+pub fn previous_plugins(out: &Path) -> Result<(Option<Previous>, Option<Previous>)> {
+    let read = |name: &str| -> Result<Option<Previous>> {
+        let path = out.join(name);
+        let Ok(bytes) = std::fs::read(&path) else { return Ok(None) };
+        match Previous::read_checked(&bytes) {
+            Ok(p) => Ok(Some(p).filter(|p| p.author == "LODForge")),
+            // Not ours (or no plugin at all): not continued, so its state does not matter.
+            Err(_) if Previous::read(&bytes).is_none_or(|p| p.author != "LODForge") => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("{}: the earlier build's plugin is damaged ({e}); its form ids cannot be kept. Restore the file, or pass --renumber to number the plugins from scratch (breaks saves made with them)", path.display())),
+        }
+    };
+    Ok((read("DynDOLOD.esm")?, read("DynDOLOD.esp")?))
 }
 
 /// The DynDOLOD.esm form ids of the child-world copies, settled before the object LOD stage
@@ -916,19 +952,24 @@ pub fn previous_plugins(out: &Path) -> (Option<Previous>, Option<Previous>) {
 /// when this build writes no plugins (`--runtime-no-dyndolod-plugins`, `--no-plugins`), from
 /// whatever DynDOLOD.esm the output holds, LODForge's or DynDOLOD's own, since that is the one
 /// the game loads with the statics; copies it lacks stay synthetic instances.
-pub fn child_copy_ids(opts: &Opts, writes_plugins: bool, out: &Path) -> lodforge_dyndolod::dynplugins::ChildCopyIds {
+pub fn child_copy_ids(opts: &Opts, writes_plugins: bool, out: &Path) -> Result<lodforge_dyndolod::dynplugins::ChildCopyIds> {
     let path = out.join("DynDOLOD.esm");
     let prev = if writes_plugins {
-        if opts.renumber { None } else { previous_plugins(out).0 }
+        if opts.renumber { None } else { previous_plugins(out)?.0 }
     } else {
-        std::fs::read(&path).ok().and_then(|b| Previous::read(&b))
+        // The plugin the game loads with the statics: a damaged one would name only some of the
+        // copies, so it is an error, not a shorter id map.
+        match std::fs::read(&path) {
+            Ok(b) => Some(Previous::read_checked(&b).map_err(|e| anyhow::anyhow!("{}: cannot take the child-world copies' reference ids from it ({e}); restore or remove the file", path.display()))?),
+            Err(_) => None,
+        }
     };
     match &prev {
         Some(p) => println!("  child-world copies take their reference ids from {} ({} records, author {}, next object id {:X}){}", path.display(), p.records, p.author, p.next_object_id, if writes_plugins { "; new copies get ids after it" } else { "; copies it lacks stay synthetic" }),
         None if writes_plugins => println!("  child-world copies get new DynDOLOD.esm reference ids{}", if opts.renumber { " (--renumber)" } else { " (no earlier LODForge DynDOLOD.esm in the output)" }),
         None => println!("  no DynDOLOD.esm in {}: child-world copies stay synthetic in the runtime statics", out.display()),
     }
-    lodforge_dyndolod::dynplugins::ChildCopyIds::new(prev.as_ref(), writes_plugins)
+    Ok(lodforge_dyndolod::dynplugins::ChildCopyIds::new(prev.as_ref(), writes_plugins))
 }
 
 /// One worldspace's input to [`write_plugins`], from its export.
@@ -969,7 +1010,7 @@ pub fn workarounds_on(c: &Config, opts: &Opts) -> bool {
 /// sets point at, lower-case).
 #[allow(clippy::too_many_arguments)]
 pub fn write_plugins(p: &Profile, c: &Config, opts: &Opts, worlds: &[PluginWorld<'_>], all_worlds: &[Worldspace], undersides: &HashSet<String>, margin: i32, out: &Path, copy_ids: Option<&lodforge_dyndolod::dynplugins::ChildCopyIds>) -> Result<(usize, usize, std::collections::BTreeSet<String>)> {
-    let (prev_esm, prev_esp) = if opts.renumber { (None, None) } else { previous_plugins(out) };
+    let (prev_esm, prev_esp) = if opts.renumber { (None, None) } else { previous_plugins(out)? };
     for (name, prev) in [("DynDOLOD.esm", &prev_esm), ("DynDOLOD.esp", &prev_esp)] {
         if let Some(pr) = prev {
             println!("  loading {name} next object ID {:X} from {} for rolling updates ({} records)", pr.next_object_id, out.join(name).display(), pr.records);
@@ -985,10 +1026,10 @@ pub fn write_plugins(p: &Profile, c: &Config, opts: &Opts, worlds: &[PluginWorld
     // The child-world copies' ids were settled before the object LOD stage (`child_copy_ids`),
     // from the same earlier plugin; the new ones among them are taken.
     let rolling = lodforge_dyndolod::dynplugins::Rolling { esm: prev_esm.as_ref(), esp: prev_esp.as_ref(), esm_next_object_id: copy_ids.map_or(0, |ci| ci.next_object_id) };
-    let height: f32 = c.num("TerrainUndersideHeight", 500.0);
+    let height: f32 = c.num("TerrainUndersideHeight", DEFAULT_UNDERSIDE_HEIGHT);
     // The underside is enabled in the worldspace and in the child worldspaces that use its land.
     let underside = |w: &Worldspace| -> Option<(f32, Vec<u32>)> {
-        undersides.contains(&w.editor_id).then(|| (height, std::iter::once(w.form_id).chain(all_worlds.iter().filter(|x| x.parent == Some(w.form_id) && x.parent_flags & 1 != 0).map(|x| x.form_id)).collect()))
+        undersides.contains(&w.editor_id).then(|| (height, std::iter::once(w.form_id).chain(all_worlds.iter().filter(|x| x.parent == Some(w.form_id) && x.parent_flags & crate::profile::PARENT_USE_LAND != 0).map(|x| x.form_id)).collect()))
     };
     let child_matches = lodforge_dyndolod::childworld::known_matches(&c.dir);
     let inputs: Vec<lodforge_dyndolod::dynplugins::WorldDynamic<'_>> = worlds
@@ -1029,7 +1070,7 @@ pub fn write_plugins(p: &Profile, c: &Config, opts: &Opts, worlds: &[PluginWorld
         v
     };
     let base_data = base_lod_data(p, c, worlds.iter().flat_map(|w| w.lod_bases.iter().copied()))?;
-    let mut m = lodforge_dyndolod::dynplugins::build_worlds(&p.load_order, &inputs, &c.bases, c.num("NearGrid", 11), c.num("FarGrid", 21), &token, &rolling, workarounds, Some(&swaps)).map_err(anyhow::Error::msg)?;
+    let mut m = lodforge_dyndolod::dynplugins::build_worlds_with_tilt(&p.load_order, &inputs, &c.bases, c.num("NearGrid", DEFAULT_NEAR_GRID), c.num("FarGrid", DEFAULT_FAR_GRID), &token, &rolling, workarounds, Some(&swaps), c.num("TreeLODMaxTilt", DEFAULT_TREE_MAX_TILT)).map_err(anyhow::Error::msg)?;
     m.worlds_txt.push_str(&base_data);
     let data = out.join("SKSE").join("Plugins").join("DynDOLOD_Data");
     std::fs::create_dir_all(&data)?;
@@ -1046,6 +1087,14 @@ pub fn write_plugins(p: &Profile, c: &Config, opts: &Opts, worlds: &[PluginWorld
         std::fs::write(out.join("Seasons").join(format!("DynDOLOD_{code}.ini")), text)?;
     }
     Ok((inputs.iter().map(|w| w.dynamic.len()).sum(), inputs.len(), linear.into_inner().unwrap()))
+}
+
+/// `<World>` of an `Occlusion_<World>` INI key (any case), `None` for other keys.
+fn occlusion_key_world(key: &str) -> Option<&str> {
+    const PREFIX: &str = "Occlusion_";
+    // `get`: a key with non-ASCII text has no boundary guarantee at the prefix length.
+    let (head, world) = (key.get(..PREFIX.len())?, key.get(PREFIX.len()..)?);
+    (head.eq_ignore_ascii_case(PREFIX) && !world.is_empty()).then_some(world)
 }
 
 /// The occlusion settings of a main worldspace: params, and `mode(world, is_main)`.
@@ -1067,9 +1116,9 @@ impl OcclusionInputs {
             .ini
             .sections_named("DynDOLOD")
             .flat_map(|s| s.entries.iter())
-            .filter(|(k, _)| k.len() > 10 && k[..10].eq_ignore_ascii_case("Occlusion_"))
+            .filter_map(|(k, _)| Some((k, occlusion_key_world(k)?)))
             .filter(|(k, _)| c.ini.get("DynDOLOD", k).is_some_and(|v| v.trim() == "0"))
-            .map(|(k, _)| k[10..].to_ascii_lowercase())
+            .map(|(_, world)| world.to_ascii_lowercase())
             .collect();
         OcclusionInputs { params, main_mode, off }
     }
@@ -1085,7 +1134,7 @@ impl OcclusionInputs {
 /// Whether `w` is a child worldspace done with its parent's occlusion (it shares the parent's LOD
 /// and the parent is built).
 pub fn occlusion_with_parent(w: &lodforge_esp::Worldspace, all: &[lodforge_esp::Worldspace], worlds: &[String]) -> bool {
-    w.parent_flags & 0x02 != 0 && w.parent.is_some_and(|pid| all.iter().any(|x| x.form_id == pid && worlds.iter().any(|n| n.eq_ignore_ascii_case(&x.editor_id))))
+    w.parent_flags & crate::profile::PARENT_USE_LOD != 0 && w.parent.is_some_and(|pid| all.iter().any(|x| x.form_id == pid && worlds.iter().any(|n| n.eq_ignore_ascii_case(&x.editor_id))))
 }
 
 /// The object LOD height map the objects stage left for a worldspace.
@@ -1124,7 +1173,7 @@ pub fn write_occlusion_with(p: &Profile, c: &Config, worlds: &[String], out: &Pa
             }
             None => crate::occlusion::compute_worlds(&lo, &read, &w.editor_id, heightmap.as_deref(), inputs.params, &|child, is_main| inputs.mode(child, is_main))?,
         };
-        done.extend(crate::occlusion::add_worlds(&lo, &read, &computed, inputs.params, &mut pb)?);
+        done.extend(crate::occlusion::add_worlds(&lo, &read, &p.language, &computed, inputs.params, &mut pb)?);
     }
     if !pb.worlds.is_empty() {
         std::fs::write(out.join("Occlusion.esp"), pb.write(&lo))?;
@@ -1317,6 +1366,9 @@ pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs
     let (mut cached, mut remapped) = (0, 0);
     let current: HashMap<(String, u32), u32> = src.gras.iter().map(|g| ((lodforge_grass::cgid::strip_meshes(&g.model).to_ascii_lowercase(), object_id(g.form_id)), g.form_id)).collect();
     let files: Vec<(String, PathBuf)> = p.vfs.list_prefix(&prefix).into_iter().filter_map(|rel| Some((rel.strip_prefix("grass\\")?.to_string(), p.vfs.loose_path(&rel)?.to_path_buf()))).collect();
+    // Cache files that do not parse (cut short when the precache crashed): linked as they are,
+    // and reported, since their cells get no grass.
+    let unparsed = std::sync::atomic::AtomicUsize::new(0);
     let done: Vec<Result<bool>> = files
         .par_iter()
         .map(|(name, from)| {
@@ -1328,6 +1380,9 @@ pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs
                     Ok(true)
                 }
                 None => {
+                    if lodforge_grass::cgid::CellCache::parse_prefix(&bytes).is_none() {
+                        unparsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if std::fs::hard_link(from, &dst).is_err() {
                         std::fs::write(&dst, &bytes)?;
                     }
@@ -1339,6 +1394,10 @@ pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs
     for d in done {
         remapped += usize::from(d?);
         cached += 1;
+    }
+    let unparsed = unparsed.into_inner();
+    if unparsed > 0 {
+        eprintln!("warning: {w}: {unparsed} of {cached} NGIO grass cache files are damaged (not a complete .cgid) and give no grass; delete them and precache those cells again");
     }
     // Cells with LAND but no cache file are skipped (nothing is generated).
     let have: HashSet<(i32, i32)> = world.lands.values().map(|l| l.cell).collect();
@@ -1362,11 +1421,6 @@ pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs
         std::fs::write(&flat, complex_grass_flat(c, &std::fs::read_to_string(&flat).unwrap_or_default()))?;
     }
     Ok(GrassInputs { dir, map: bb.join("grass_map.txt"), flat: bb.join("grass_flat.txt"), cached, remapped, files })
-}
-
-/// Object id of a form id without its load-order slot (light plugins keep the low 12 bits).
-fn object_id(id: u32) -> u32 {
-    if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF }
 }
 
 /// Rewrites the GRAS form ids of a `.cgid` for the current load order. NGIO stores load-order
@@ -1403,7 +1457,11 @@ pub fn remap_cache_form_ids(d: &[u8], current: &HashMap<(String, u32), u32>) -> 
             o += 24 + 4;
             let count = u32_at(&mut o)? as usize;
             let shorts = u32_at(&mut o)? as usize;
-            o += count * shorts * 2;
+            // Sizes from the file: a corrupt one must not overflow the offset.
+            o = o.checked_add(count.checked_mul(shorts)?.checked_mul(2)?)?;
+            if o > d.len() {
+                return None;
+            }
         }
         if o > d.len() {
             return None;
@@ -1670,6 +1728,48 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn season_quads_floor_below_the_origin() {
+        // Cells south-west of the lodsettings origin belong to the quad below it.
+        assert_eq!(quad_of((-97, -96), (-96, -96), 4), (-100, -96));
+        assert_eq!(quad_of((-93, -1), (-96, -96), 4), (-96, -4));
+        assert_eq!(quad_of((-97, 40), (-96, -96), 32), (-128, 32));
+    }
+
+    #[test]
+    fn occlusion_keys() {
+        assert_eq!(occlusion_key_world("Occlusion_Tamriel"), Some("Tamriel"));
+        assert_eq!(occlusion_key_world("occlusion_x"), Some("x"));
+        assert_eq!(occlusion_key_world("Occlusion_"), None);
+        assert_eq!(occlusion_key_world("OcclusionMode"), None);
+        // A multi-byte character across the prefix length is not a panic.
+        assert_eq!(occlusion_key_world("Occlusion\u{e9}World"), None);
+    }
+
+    #[test]
+    fn large_ref_margin_from_inis() {
+        assert_eq!(large_ref_margin_of(&[], None), 3);
+        // The key in skyrimcustom.ini (later file), lower case, with spaces.
+        assert_eq!(large_ref_margin_of(&[Ini::parse("[General]\nuLargeRefLODGridSize=11\n"), Ini::parse("[general]\nugridstoload = 7\n")], None), 2);
+        assert_eq!(large_ref_margin_of(&[Ini::parse("[General]\nuLargeRefLODGridSize=5\nuGridsToLoad=7\n")], None), 0);
+        // The large-reference grid of skyrimprefs.ini wins over a stale copy in a later file.
+        assert_eq!(large_ref_margin_of(&[Ini::parse("[General]\nuLargeRefLODGridSize=11\n"), Ini::parse("[General]\nuLargeRefLODGridSize=5\nuGridsToLoad=5\n")], Some(11)), 3);
+    }
+
+    #[test]
+    fn damaged_grass_cache_sizes_do_not_overflow() {
+        // One type, empty name, one group whose count x shorts overflows.
+        let mut d = Vec::new();
+        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(&[0; 4 + 4 + 3]);
+        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&[0; 24 + 4]);
+        d.extend_from_slice(&u32::MAX.to_le_bytes());
+        d.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(remap_cache_form_ids(&d, &HashMap::new()), None);
+    }
 
     #[test]
     fn tree_brightness_keys() {

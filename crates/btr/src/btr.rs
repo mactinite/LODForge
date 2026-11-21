@@ -40,14 +40,23 @@ pub struct Btr {
     pub water_aabb: Option<Aabb>,
 }
 
+/// `NiAVObject` flags of every terrain LOD shape (spec 1.4).
+pub(crate) const SHAPE_FLAGS: u32 = 0xE;
+/// Shader type "LOD Landscape Noise".
+const TERRAIN_SHADER_TYPE: u32 = 18;
+/// `ZBuffer_Test | Own_Emit | Model_Space_Normals`.
+const TERRAIN_SHADER_FLAGS1: u32 = 0x8040_1000;
+/// `ZBuffer_Write | LOD_Landscape`.
+const TERRAIN_SHADER_FLAGS2: u32 = 0x0000_0003;
+
 /// The land shader of every golden BTR (spec 1.6): LOD Landscape Noise, ZBuffer_Test | Own_Emit
 /// | Model_Space_Normals, ZBuffer_Write | LOD_Landscape, clamp, glossiness 1, no lighting effects.
 pub fn terrain_shader(texture_set: Ref) -> LightingShader {
     LightingShader {
-        shader_type: 18,
+        shader_type: TERRAIN_SHADER_TYPE,
         net: ObjectNet::default(),
-        flags1: 0x8040_1000,
-        flags2: 0x0000_0003,
+        flags1: TERRAIN_SHADER_FLAGS1,
+        flags2: TERRAIN_SHADER_FLAGS2,
         uv_offset: [0.0, 0.0],
         uv_scale: [1.0, 1.0],
         texture_set,
@@ -176,7 +185,8 @@ fn water_shapes(level: i32, cells: &[WaterCell]) -> Vec<ShapeData> {
 impl Btr {
     /// The file description of a built quad.
     pub fn from_mesh(m: &QuadMesh, z_shift: f32) -> Btr {
-        let lb = BBox::from_points(&m.land.positions);
+        // A quad whose land is entirely hidden (`HideQuads`) has no vertices: zero bounds.
+        let lb = BBox::from_points(&m.land.positions).or_origin();
         let land = ShapeData {
             positions: m.land.positions.clone(),
             uvs: m.land.uvs.clone(),
@@ -223,7 +233,7 @@ impl Btr {
                     name: name.map(str::to_string),
                     ..Default::default()
                 },
-                flags: 0xE,
+                flags: SHAPE_FLAGS,
                 transform: Transform {
                     translation: [0.0, 0.0, self.z_shift],
                     scale: self.level as f32,
@@ -580,6 +590,25 @@ mod tests {
             texture_paths("Tamriel", 4, 0, 0, Some("WIN"))
         );
         assert_eq!(Btr::from_nif(&win).unwrap(), Btr::from_nif(&back).unwrap());
+    }
+
+    #[test]
+    fn a_quad_without_land_has_finite_bounds() {
+        // Every quadrant hidden (`HideQuads`): no land vertex is left.
+        let mut m = mesh();
+        m.land = LandMesh::default();
+        m.water.clear();
+        let b = Btr::from_mesh(&m, 0.0);
+        assert!(b.land.positions.is_empty());
+        assert_eq!((b.land.bound_center, b.land.bound_radius), ([0.0; 3], 0.0));
+        assert_eq!(b.land_aabb, Aabb::default());
+        // With water left, the water bounds are those of the water alone.
+        let mut m = mesh();
+        m.land = LandMesh::default();
+        let b = Btr::from_mesh(&m, 0.0);
+        assert_eq!(b.land_aabb, Aabb::default());
+        let w = b.water_aabb.unwrap();
+        assert!(w.position.iter().chain(&w.extent).all(|v| v.is_finite()));
     }
 
     #[test]

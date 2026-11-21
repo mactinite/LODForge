@@ -11,6 +11,8 @@
 //! origin + local * L and height = z * L + z_shift. Skirts are vertical and so cover no grid point.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 
@@ -18,9 +20,8 @@ use lodforge_nif::parse;
 
 use crate::btr::{Btr, file_name};
 use crate::input::{CELL_STEPS, GRID, STEP_UNITS, TerrainCell, TerrainInput};
+use crate::settings::LEVELS;
 
-/// LOD levels tried per block, finest first.
-const LEVELS: [i32; 4] = [4, 8, 16, 32];
 /// Cells per block: a block is the LOD4 quad a cell lies in.
 const BLOCK: i32 = 4;
 /// Barycentric tolerance, in grid units, so that points on a shared edge count as inside.
@@ -120,10 +121,12 @@ pub fn from_lod_meshes(
     let default_land = input.default_land;
     let mut blocks: Vec<_> = blocks.into_iter().collect();
     blocks.sort_by_key(|(b, _)| (b.1, b.0));
+    let coarse = CoarseMeshes { world: &world, read, meshes: Mutex::new(HashMap::new()), unreadable: AtomicUsize::new(0) };
     let results: Vec<BlockResult> = blocks
         .par_iter()
-        .map(|(block, cells)| fill_block(&world, sw, *block, cells, &levels, default_land, read))
+        .map(|(block, cells)| fill_block(&world, sw, *block, cells, &levels, default_land, read, &coarse))
         .collect();
+    report.unreadable += coarse.unreadable.load(Ordering::Relaxed);
 
     let mut index: HashMap<(i32, i32), usize> = input
         .cells
@@ -168,7 +171,42 @@ struct BlockResult {
     uncovered: usize,
 }
 
+/// Data-relative path of a shipped terrain LOD mesh.
+fn mesh_path(world: &str, level: i32, q: (i32, i32)) -> String {
+    format!(
+        "meshes\\terrain\\{world}\\{}",
+        file_name(world, level, q.0, q.1, None)
+    )
+}
+
+/// The meshes of the levels above the block size, read and parsed once for all the blocks they
+/// cover (a LOD32 mesh covers 64 blocks). A LOD4 mesh covers one block and is not kept.
+struct CoarseMeshes<'a> {
+    world: &'a str,
+    read: &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
+    #[allow(clippy::type_complexity)]
+    meshes: Mutex<HashMap<(i32, i32, i32), Arc<OnceLock<Option<Btr>>>>>,
+    /// Files that exist but are not laid out like a BTR, each counted once.
+    unreadable: AtomicUsize,
+}
+
+impl CoarseMeshes<'_> {
+    fn get(&self, level: i32, q: (i32, i32)) -> Arc<OnceLock<Option<Btr>>> {
+        let slot = self.meshes.lock().unwrap().entry((level, q.0, q.1)).or_default().clone();
+        slot.get_or_init(|| {
+            let bytes = (self.read)(&mesh_path(self.world, level, q))?;
+            let btr = parse(&bytes).ok().and_then(|nif| Btr::from_nif(&nif));
+            if btr.is_none() {
+                self.unreadable.fetch_add(1, Ordering::Relaxed);
+            }
+            btr
+        });
+        slot
+    }
+}
+
 /// Heights of the block's cells from the finest readable mesh covering the block.
+#[allow(clippy::too_many_arguments)]
 fn fill_block(
     world: &str,
     sw: (i32, i32),
@@ -177,22 +215,32 @@ fn fill_block(
     levels: &[i32],
     default_land: f32,
     read: &(dyn Fn(&str) -> Option<Vec<u8>> + Sync),
+    coarse: &CoarseMeshes<'_>,
 ) -> BlockResult {
     let n = BLOCK as usize * CELL_STEPS as usize + 1;
     let (x0, y0) = (block.0 * CELL_STEPS, block.1 * CELL_STEPS);
     let mut unreadable = 0;
     for &level in levels {
         let q = quad_of(block, sw, level);
-        let path = format!(
-            "meshes\\terrain\\{world}\\{}",
-            file_name(world, level, q.0, q.1, None)
-        );
-        let Some(bytes) = read(&path) else { continue };
-        let Some(btr) = parse(&bytes).ok().and_then(|nif| Btr::from_nif(&nif)) else {
-            unreadable += 1;
-            continue;
+        let (own, shared);
+        let btr: &Btr = if level > BLOCK {
+            shared = coarse.get(level, q);
+            match shared.get().and_then(Option::as_ref) {
+                Some(b) => b,
+                None => continue,
+            }
+        } else {
+            let Some(bytes) = read(&mesh_path(world, level, q)) else { continue };
+            own = parse(&bytes).ok().and_then(|nif| Btr::from_nif(&nif));
+            match &own {
+                Some(b) => b,
+                None => {
+                    unreadable += 1;
+                    continue;
+                }
+            }
         };
-        let window = rasterize(&btr, q, (x0, y0), n);
+        let window = rasterize(btr, q, (x0, y0), n);
         let mut uncovered = 0;
         let out = cells
             .iter()
@@ -440,7 +488,9 @@ mod tests {
                 "{name} asked"
             );
         }
-        assert_eq!(asked.len(), 64 * 4, "four levels per block, 64 blocks in the LOD32 quad");
+        // 64 blocks in the LOD32 quad: a LOD4 file each, and every coarser file asked for once
+        // (16 LOD8, 4 LOD16, 1 LOD32), not once per block.
+        assert_eq!(asked.len(), 64 + 16 + 4 + 1);
     }
 
     #[test]

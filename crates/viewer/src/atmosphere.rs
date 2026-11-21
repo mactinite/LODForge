@@ -19,7 +19,6 @@ pub mod color {
     pub const SKY_LOWER: usize = 7;
     pub const HORIZON: usize = 8;
     pub const FOG_FAR: usize = 12;
-    pub const WATER_MULTIPLIER: usize = 14;
 }
 
 /// Everything the viewer takes from a weather and a water type. Colours are sRGB 0..1 as the
@@ -39,10 +38,7 @@ pub struct Atmosphere {
     pub horizon: [f32; 3],
     pub sunlight: [f32; 3],
     pub ambient: [f32; 3],
-    pub water_multiplier: [f32; 3],
     pub water_deep: [f32; 3],
-    pub water_shallow: [f32; 3],
-    pub water_reflection: [f32; 3],
     pub water_fresnel: f32,
     pub water_reflectivity: f32,
 }
@@ -68,10 +64,7 @@ impl Default for Atmosphere {
             horizon: rgb8(125, 163, 183),
             sunlight: rgb8(163, 150, 135),
             ambient: rgb8(170, 192, 197),
-            water_multiplier: rgb8(175, 237, 214),
             water_deep: rgb8(5, 16, 5),
-            water_shallow: rgb8(37, 52, 37),
-            water_reflection: rgb8(103, 122, 117),
             water_fresnel: 0.05,
             water_reflectivity: 1.0,
         }
@@ -108,7 +101,6 @@ impl Atmosphere {
             set(&mut self.sky_lower, color::SKY_LOWER);
             set(&mut self.horizon, color::HORIZON);
             set(&mut self.fog_far_color, color::FOG_FAR);
-            set(&mut self.water_multiplier, color::WATER_MULTIPLIER);
         }
         if let Some(d) = fnam {
             if let (Some(near), Some(far)) = (f32_at(d, 0), f32_at(d, 4)) {
@@ -126,8 +118,9 @@ impl Atmosphere {
         }
     }
 
-    /// Takes the water colours from WATR `DNAM`: reflectivity at byte 20, fresnel at 24,
-    /// shallow / deep / reflection colours (RGBA8) at 40 / 44 / 48.
+    /// Takes the water looks from WATR `DNAM`: reflectivity at byte 20, fresnel at 24, the deep
+    /// colour (RGBA8) at 44 (the shallow and reflection colours at 40 / 48 are not used: distant
+    /// water reflects the sky).
     pub fn apply_water(&mut self, editor_id: &str, dnam: &[u8]) {
         if dnam.len() < 52 {
             return;
@@ -139,9 +132,7 @@ impl Atmosphere {
         if let Some(v) = f32_at(dnam, 24) {
             self.water_fresnel = v.clamp(0.0, 1.0);
         }
-        self.water_shallow = rgb_at(dnam, 40).unwrap_or(self.water_shallow);
         self.water_deep = rgb_at(dnam, 44).unwrap_or(self.water_deep);
-        self.water_reflection = rgb_at(dnam, 48).unwrap_or(self.water_reflection);
     }
 
     /// Shader constants (sRGB colours; the shader works in gamma space like the game without
@@ -207,7 +198,6 @@ mod tests {
         a.water_deep = [1.0; 3];
         a.apply_water("DefaultWater", &d);
         assert_eq!(a.water_deep, rgb8(5, 16, 5));
-        assert_eq!(a.water_reflection, rgb8(103, 122, 117));
         assert!((a.water_fresnel - 0.05).abs() < 1e-6);
         assert_eq!(a.gpu()[0], [1200.0, 80000.0, 0.4, 0.85]);
     }

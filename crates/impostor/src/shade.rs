@@ -41,7 +41,7 @@ pub struct Shading {
 
 impl Default for Shading {
     fn default() -> Self {
-        Shading { enabled: true, direct: 1.35, ambient: 0.55, light: [0.0, 0.0, 1.0], wrap: 0.3, ao_strength: 0.75, ao_depth: 0.25, transmit: 0.35 }
+        Shading { enabled: true, direct: lodforge_texgen::TREE_BILLBOARD_DIRECT, ambient: lodforge_texgen::TREE_BILLBOARD_AMBIENT, light: [0.0, 0.0, 1.0], wrap: 0.3, ao_strength: 0.75, ao_depth: 0.25, transmit: 0.35 }
     }
 }
 

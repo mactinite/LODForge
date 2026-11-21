@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Default)]
 pub struct Stats {
-    /// Per level index: triangles placed before and after hidden-face removal (equal until
-    /// stage B2.3).
+    /// Per level index: triangles placed before and after hidden-face removal.
     pub total_tris: [AtomicUsize; 4],
     pub reduced_tris: [AtomicUsize; 4],
     /// Per level index: triangles dropped by the hidden-face test.
@@ -26,8 +25,6 @@ pub struct Stats {
     pub splits: AtomicUsize,
     /// Shapes whose textures came from the AltTextures side file.
     pub alt_textures: AtomicUsize,
-    /// Source shapes skipped while importing models (hidden, skinned, no shader, ...).
-    pub skipped_parts: AtomicUsize,
     /// Shapes named HD.
     pub hd_shapes: AtomicUsize,
     /// Source parts remapped into an atlas tile, and those re-cut along UV tile edges first.

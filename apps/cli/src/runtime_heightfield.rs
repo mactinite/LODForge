@@ -29,6 +29,10 @@ pub const NO_HEIGHT: i16 = i16::MIN;
 /// Game units per stored unit (i16 range +-65534 units).
 pub const UNIT: f32 = 2.0;
 pub const FILE_SUFFIX: &str = ".hf.bin";
+/// Default sample spacing in LAND grid steps and default margin in game units (`--spacing`,
+/// `--margin`; the build writes its heightfields with these).
+pub const DEFAULT_SPACING: u32 = 2;
+pub const DEFAULT_MARGIN: f32 = 48.0;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -41,10 +45,10 @@ pub struct Args {
     #[arg(long, value_delimiter = ',')]
     pub worlds: Vec<String>,
     /// Sample spacing in LAND grid steps of 128 units (2 = 256 units; the erosion radius is the same).
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = DEFAULT_SPACING)]
     pub spacing: u32,
     /// Lowered below the eroded minimum by this many game units (terrain LOD mesh error headroom).
-    #[arg(long, default_value_t = 48.0)]
+    #[arg(long, default_value_t = DEFAULT_MARGIN)]
     pub margin: f32,
 }
 

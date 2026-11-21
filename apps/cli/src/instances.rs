@@ -190,8 +190,7 @@ impl FormNames {
             return None;
         }
         let i = *self.owners.get(&owner_key(id))?;
-        let local = if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
-        Some((self.names.get(i)?.as_str(), local))
+        Some((self.names.get(i)?.as_str(), crate::profile::object_id(id)))
     }
 }
 
@@ -244,7 +243,7 @@ fn eligible<'a>(c: &'a Config, world: &'a Worldspace, l: &RefLine, bounds: &[(i3
         kept.tilted += 1;
         return None;
     }
-    let cell = ((pl.position[0] / 4096.0).floor() as i32, (pl.position[1] / 4096.0).floor() as i32);
+    let cell = crate::profile::cell_at(pl.position);
     if bounds.iter().any(|&(x0, y0, x1, y1)| (x0..=x1).contains(&cell.0) && (y0..=y1).contains(&cell.1)) {
         kept.bounds += 1;
         return None;
@@ -256,7 +255,7 @@ fn eligible<'a>(c: &'a Config, world: &'a Worldspace, l: &RefLine, bounds: &[(i3
 /// impostor exists yet: the impostor stage bakes them all.
 pub fn runtime_bases(c: &Config, world: &Worldspace, seasons: &[SeasonExport]) -> HashSet<u32> {
     let bounds = crate::dyndolod_build::tree_object_bounds(c, &world.editor_id);
-    let tilt: f64 = c.num("TreeLODMaxTilt", 30.0);
+    let tilt: f64 = c.num("TreeLODMaxTilt", crate::dyndolod_build::DEFAULT_TREE_MAX_TILT);
     let mut kept = Kept::default();
     let mut out = HashSet::new();
     for s in seasons {
@@ -272,7 +271,7 @@ pub fn runtime_bases(c: &Config, world: &Worldspace, seasons: &[SeasonExport]) -
 /// Selects the trees of one season export the runtime draws, typed by the impostor set.
 pub fn select_trees(c: &Config, world: &Worldspace, s: &SeasonExport, names: &FormNames, impostors: &crate::impostors::SetReport) -> SeasonTrees {
     let bounds = crate::dyndolod_build::tree_object_bounds(c, &world.editor_id);
-    let tilt: f64 = c.num("TreeLODMaxTilt", 30.0);
+    let tilt: f64 = c.num("TreeLODMaxTilt", crate::dyndolod_build::DEFAULT_TREE_MAX_TILT);
     let season = s.season.map(|x| x.code().to_string()).unwrap_or_default();
     let mut file = TreeFile { common: Common { world: world.editor_id.clone(), season, generator: generator(), plugins: Vec::new(), params: format!("tree_max_tilt={tilt}"), token: build_token() }, ..Default::default() };
     file.types = impostors.types.iter().map(|t| TreeType { name: t.name.clone(), model: t.model.clone(), model_crc32: t.model_crc32, ..Default::default() }).collect();
@@ -422,14 +421,18 @@ impl RuntimeObjects {
 pub fn statics_file(world: &str, season: &str, rt: &RuntimeObjects, quads: &[(lodforge_objlod::Quad, &[lodforge_objlod::instancing::Instance])], mesh: impl Fn(&str) -> Option<Arc<lodforge_objlod::mesh::LodMesh>>) -> StaticsFile {
     let params = format!("min_copies={}\nmodel_masks={}\ntree_refs={}", rt.min_copies, rt.model_masks.join(","), u8::from(rt.tree_models));
     let mut f = StaticsFile::new(Common { world: world.to_string(), season: season.to_string(), generator: generator(), plugins: Vec::new(), params, token: build_token() });
+    // MESH entry -> the (full model, its AltTextures key) pairs of its references, handed to
+    // `rt.full_models` once at the end (one lock per file, not per instance).
+    let mut full_models: HashMap<u16, std::collections::BTreeSet<(String, String)>> = HashMap::new();
     for (q, list) in quads {
         for i in *list {
+            let base_edid = i.base_edid.to_ascii_lowercase();
             // One MESH entry per (model, large reference, AltTextures set).
             let textures = i.alt_textures.clone().unwrap_or_default();
             // Snow / ash entries split by the base's own directional material (the static pack
             // gives their parts draw pages with the full model's material instead of the LOD one).
             let snowy = i.part_classes.iter().any(|&c| matches!(c & 0x7F, lodforge_objlod::instancing::PART_SNOW | lodforge_objlod::instancing::PART_SNOW_HD | lodforge_objlod::instancing::PART_ASH | lodforge_objlod::instancing::PART_ASH_HD));
-            let snow = if snowy { rt.snow_variants.get(&i.base_edid.to_ascii_lowercase()).copied() } else { None };
+            let snow = if snowy { rt.snow_variants.get(&base_edid).copied() } else { None };
             // ... and by the full model's own AltTextures (the detail bake bakes each variant).
             let full_alt = crate::detail_bake::alt_key(&i.full_alt);
             let key = format!("{}|{}|{}|{:?}|{}|{}", i.model, u8::from(i.large_ref), textures.iter().map(|(d, n)| format!("{d},{n}")).collect::<Vec<_>>().join(";"), i.part_classes, snow.map(|s| s.key()).unwrap_or_default(), full_alt);
@@ -448,8 +451,7 @@ pub fn statics_file(world: &str, season: &str, rt: &RuntimeObjects, quads: &[(lo
                 f.meshes[usize::from(m)].flags |= MESH_TREE;
             }
             if !i.full_model.is_empty() {
-                let entry = (world.to_string(), season.to_string(), m);
-                rt.full_models.lock().unwrap().entry(entry).or_default().insert((i.full_model.to_ascii_lowercase().replace('/', "\\"), full_alt));
+                full_models.entry(m).or_default().insert((i.full_model.to_ascii_lowercase().replace('/', "\\"), full_alt));
             }
             let id = u32::from_str_radix(&i.ref_id, 16).unwrap_or(0);
             let (plugin, form) = if lodforge_dyndolod::childworld::is_copy(id) {
@@ -480,15 +482,21 @@ pub fn statics_file(world: &str, season: &str, rt: &RuntimeObjects, quads: &[(lo
                     let full = i.full_model.to_ascii_lowercase().replace('/', "\\");
                     let full = if full.starts_with("meshes\\") { full } else { format!("meshes\\{full}") };
                     // The base's own material, not the MESH entry's (the detail bake dims PBR snow for LOD).
-                    let snow = rt.snow_variants.get(&i.base_edid.to_ascii_lowercase()).copied();
+                    let snow = rt.snow_variants.get(&base_edid).copied();
                     let alt: Vec<(&str, i32, &str, u32)> = rt
                         .alt_variants
-                        .get(&i.base_edid.to_ascii_lowercase())
+                        .get(&base_edid)
                         .map(|v| v.iter().filter_map(|a| rt.names.split(a.txst).map(|(n, local)| (a.shape.as_str(), a.index, n, local))).collect())
                         .unwrap_or_default();
-                    f.add_near(p, form, &full, radius, snow, &alt).snow_pbr = rt.snow_pbr_variants.get(&i.base_edid.to_ascii_lowercase()).copied();
+                    f.add_near(p, form, &full, radius, snow, &alt).snow_pbr = rt.snow_pbr_variants.get(&base_edid).copied();
                 }
             }
+        }
+    }
+    if !full_models.is_empty() {
+        let mut shared = rt.full_models.lock().unwrap();
+        for (m, pairs) in full_models {
+            shared.entry((world.to_string(), season.to_string(), m)).or_default().extend(pairs);
         }
     }
     f.finish();

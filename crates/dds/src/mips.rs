@@ -92,7 +92,7 @@ impl FloatImage {
         }
         for p in &self.px {
             let rgb = match kind {
-                MipKind::Color => [linear_to_srgb(p[0]), linear_to_srgb(p[1]), linear_to_srgb(p[2])],
+                MipKind::Color => unreachable!("colour is encoded above"),
                 MipKind::Normal => {
                     let n = renormalize([p[0], p[1], p[2]]);
                     [n[0] * 0.5 + 0.5, n[1] * 0.5 + 0.5, n[2] * 0.5 + 0.5]

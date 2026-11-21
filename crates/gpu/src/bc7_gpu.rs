@@ -6,7 +6,7 @@ use std::sync::mpsc;
 
 use wgpu::util::DeviceExt;
 
-use crate::{Bc7Quality, Gpu, Result, RgbaImage, bc7_cpu, bc7_tables};
+use crate::{BLOCKS_PER_GROUP, Bc7Quality, Gpu, MAX_GROUPS_X, Result, RgbaImage, bc7_cpu, bc7_tables};
 
 /// Whether [Gpu::encode_bc7] runs the `high`/`best` encoders on the GPU (process-wide default
 /// for new contexts).
@@ -87,7 +87,8 @@ impl Gpu {
             readback: wgpu::Buffer,
             binds: Vec<(wgpu::BindGroup, u32)>,
         }
-        let layout = self.bc7_ispc.pipeline.get_bind_group_layout(0);
+        let ispc = self.bc7_ispc();
+        let layout = ispc.pipeline.get_bind_group_layout(0);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bc7_ispc") });
         let mut jobs = Vec::with_capacity(images.len());
         for img in images {
@@ -106,8 +107,8 @@ impl Gpu {
             while row < by {
                 let rows = rows_per_chunk.min(by - row);
                 let blocks = (bx * rows) as u32;
-                let groups = blocks.div_ceil(64);
-                let gx = groups.min(32768);
+                let groups = blocks.div_ceil(BLOCKS_PER_GROUP);
+                let gx = groups.min(MAX_GROUPS_X);
                 let params = Params {
                     blocks_x: bx as u32,
                     blocks_y: rows as u32,
@@ -137,7 +138,7 @@ impl Gpu {
                         wgpu::BindGroupEntry { binding: 0, resource: uni.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &input, offset: src_off, size: std::num::NonZeroU64::new(src_len) }) },
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &out, offset: dst_off, size: std::num::NonZeroU64::new(dst_len) }) },
-                        wgpu::BindGroupEntry { binding: 3, resource: self.bc7_ispc.tables.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: ispc.tables.as_entire_binding() },
                     ],
                 });
                 binds.push((bind, groups));
@@ -147,11 +148,11 @@ impl Gpu {
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("bc7_ispc"), timestamp_writes: None });
-            pass.set_pipeline(&self.bc7_ispc.pipeline);
+            pass.set_pipeline(&ispc.pipeline);
             for j in &jobs {
                 for (bind, groups) in &j.binds {
                     pass.set_bind_group(0, bind, &[]);
-                    let x = (*groups).min(32768);
+                    let x = (*groups).min(MAX_GROUPS_X);
                     pass.dispatch_workgroups(x, groups.div_ceil(x), 1);
                 }
             }

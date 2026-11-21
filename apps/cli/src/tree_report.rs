@@ -35,9 +35,10 @@ pub struct Args {
     /// Write the CSV here (default: print the summary only).
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// The mod whose files count as DynDOLOD Resources.
-    #[arg(long, default_value = "DynDOLOD Resources SE 3")]
-    pub resources_mod: String,
+    /// The mod whose files count as DynDOLOD Resources (default: the enabled mod that is
+    /// DynDOLOD Resources, else `DynDOLOD Resources SE 3`).
+    #[arg(long)]
+    pub resources_mod: Option<String>,
 }
 
 /// What one LOD level of a tree shows.
@@ -220,18 +221,18 @@ pub fn summary(world: &str, rows: &[Row]) -> String {
 
 pub fn run(a: &Args) -> Result<()> {
     let p = a.profile.open()?;
-    let dir = a.dyndolod_config.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD\Edit Scripts\DynDOLOD"));
+    let dir = a.dyndolod_config.clone().unwrap_or_else(|| a.profile.dyndolod_config_dir());
     let worlds = lodforge_esp::scan_worldspaces(&p.load_order)?;
     let ws = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(&a.world)).context("worldspace not found")?;
     let mut c = crate::dyndolod_build::Config::load(&p, &dir, &a.preset, false)?;
     c.ultra = !a.classic;
     let h = crate::dyndolod_build::header(&p, &c, ws, "", &a.profile.game_dir().join("Data"), "");
     let rows = crate::dyndolod_build::with_resolver(&p, &c, |r| -> Result<Vec<Row>> {
-        let copies = crate::child_copies::for_world(&p, &c, r, &worlds, ws, "Low");
+        let copies = crate::child_copies::for_world(&p, &c, r, &worlds, ws, crate::dyndolod_build::DEFAULT_CHILD_PARENT);
         let we = crate::dyndolod_build::export_world(&p, &c, r, ws, &[], &h, &copies)?;
         let s = &we.seasons[0];
         let world = lodforge_dyndolod::childworld::with_copies(ws, &copies);
-        Ok(rows(&p, &c, r, &world, &s.lines, &s.skipped, &a.profile.instance.join("mods"), &a.resources_mod, &HashMap::new()))
+        Ok(rows(&p, &c, r, &world, &s.lines, &s.skipped, &a.profile.mods_dir(), &crate::lod_sources::resources_mod(&a.profile, a.resources_mod.as_deref()), &HashMap::new()))
     })?;
     print!("{}", summary(&ws.editor_id, &rows));
     if let Some(o) = &a.out {

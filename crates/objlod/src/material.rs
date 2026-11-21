@@ -26,6 +26,8 @@ use lodforge_nif::{EffectShader, LightingShader, LightingExtra};
 use crate::atlas_map::AtlasRow;
 use crate::mesh::{MeshPart, ShaderSource};
 
+pub const SLSF1_ZBUFFER_TEST: u32 = 0x8000_0000;
+/// `ZBuffer_Test | Receive_Shadows | Cast_Shadows`.
 pub const SLSF1_STANDARD: u32 = 0x8000_0300;
 pub const SLSF1_SPECULAR: u32 = 0x1;
 pub const SLSF1_RECEIVE_SHADOWS: u32 = 0x100;
@@ -93,8 +95,6 @@ pub struct HdRules {
     pub exact: Vec<String>,
     /// DynDOLOD `IsHDTextureMask` entries (lower-case substrings of the texture path).
     pub is_hd: Vec<String>,
-    /// DynDOLOD `NotHDTextureMask` entries (recorded; not used by the settled rule).
-    pub not_hd: Vec<String>,
     /// DynDOLOD `IsHDMeshMask` entries (lower-case substrings of the LOD model path): with
     /// masks, only models matching one can be HD (`_lod_0` in the golden run); without masks
     /// (xLODGen) the snow / ash or LOD4-large-reference rule applies.
@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn names_flags_and_textures() {
-        let hd = HdRules { enabled: true, exact: vec!["textures\\landscape\\mountains\\mountainslab02.dds".into()], is_hd: vec![], not_hd: vec![], mesh_masks: vec![] };
+        let hd = HdRules { enabled: true, exact: vec!["textures\\landscape\\mountains\\mountainslab02.dds".into()], is_hd: vec![], mesh_masks: vec![] };
         let slab = "Textures\\Landscape\\Mountains\\MountainSlab02.dds";
         let ctx = |class: MaterialClass, large: bool, level: i32, passthru: bool| Context { class, large_ref: large, level, passthru, hd: &hd, model_hd: false };
         let p = part([slab, ""], true, false);

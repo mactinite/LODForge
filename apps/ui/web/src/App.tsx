@@ -3,14 +3,14 @@ import { ActionIcon, AppShell, Badge, Button, Group, Image, Modal, Stack, Tabs, 
 import { notifications } from "@mantine/notifications";
 import { IconAdjustments, IconChartBar, IconEye, IconFileSettings, IconMoon, IconRoute, IconSun } from "@tabler/icons-react";
 
-import { ProfileInfo, invoke, isTauri } from "./backend";
+import { COMMANDS, EVENTS, ProfileInfo, invoke, isTauri, listen } from "./backend";
 import { BuildPanel } from "./components/BuildPanel";
 import { DEFAULTS, LEVELS, Values, levelOf } from "./options";
 import { Advanced } from "./pages/Advanced";
 import { ConfigFiles } from "./pages/ConfigFiles";
 import { Guided } from "./pages/Guided";
 import { Reports } from "./pages/Reports";
-import { Output, Target, buildArgs, useBuild, useStored } from "./state";
+import { Output, Target, buildArgs, outputReady, useBuild, useStored } from "./state";
 
 export function App() {
   const [tab, setTab] = useState<string>("guided");
@@ -28,10 +28,22 @@ export function App() {
 
   // `lodforge-ui --instance <folder> [--profile <name>]` wins over the remembered instance.
   useEffect(() => {
-    invoke<{ instance?: string | null; profile?: string | null }>("launch_args").then((a) => {
+    invoke<{ instance?: string | null; profile?: string | null }>(COMMANDS.launchArgs).then((a) => {
       if (a?.instance) setTarget((t) => ({ ...t, instance: a.instance!, profile: a.profile ?? t.profile }));
     });
   }, [setTarget]);
+
+  // A scan belongs to the instance and profile it read: another one needs its own scan before
+  // anything is built from it or its config files are shown.
+  useEffect(() => setInfo(null), [target.instance, target.profile]);
+
+  // The viewer runs on its own; the backend reports when it ends with an error.
+  useEffect(() => {
+    const sub = listen(EVENTS.viewerError, (p) => notifications.show({ color: "red", title: "Viewer", message: String(p), autoClose: false }));
+    return () => {
+      sub.then((f) => f());
+    };
+  }, []);
 
   const command = useMemo(() => buildArgs(target, values, output), [target, values, output]);
   // Rough stage count for the progress bar.
@@ -45,7 +57,7 @@ export function App() {
   }, [values, target]);
 
   const startBuild = async () => {
-    if (output.enable && (await invoke<boolean>("mo2_running"))) {
+    if (output.enable && (await invoke<boolean>(COMMANDS.mo2Running))) {
       notifications.show({ color: "red", title: "Mod Organizer is open", message: "Close it before enabling the mod, or untick “Enable”." });
       return;
     }
@@ -58,6 +70,7 @@ export function App() {
   };
 
   const level = levelOf(values);
+  const canBuild = !!info && target.worlds.length > 0 && outputReady(output) && !build.state.running;
   return (
     <AppShell header={{ height: 64 }} padding="lg">
       <AppShell.Header>
@@ -117,13 +130,13 @@ export function App() {
           <Stack>
             <Advanced values={values} setValues={setValues} command={command} />
             <Group justify="flex-end">
-              <Button color="green" disabled={!info || !target.worlds.length || build.state.running} onClick={startBuild}>
+              <Button color="green" disabled={!canBuild} onClick={startBuild}>
                 Start build
               </Button>
             </Group>
           </Stack>
         )}
-        {tab === "config" && <ConfigFiles ready={!!info} />}
+        {tab === "config" && <ConfigFiles ready={!!info} instance={target.instance} />}
         {tab === "reports" && <Reports worlds={info?.worlds ?? target.worlds} output={output} instance={target.instance} />}
       </AppShell.Main>
       <Modal opened={showBuild} onClose={() => setShowBuild(false)} size="xl" title="Build" centered>
@@ -135,7 +148,7 @@ export function App() {
             </Button>
             <Button
               onClick={() =>
-                invoke("open_viewer", { req: { instance: target.instance, profile: target.profile, world: target.worlds[0] ?? "Tamriel", out: output.dest === "folder" ? output.folder : null, mo2_mod: output.dest === "mo2" ? output.modName : null } }).catch((e) =>
+                invoke(COMMANDS.openViewer, { req: { instance: target.instance, profile: target.profile, world: target.worlds[0] ?? "Tamriel", out: output.dest === "folder" ? output.folder : null, mo2_mod: output.dest === "mo2" ? output.modName : null } }).catch((e) =>
                   notifications.show({ color: "red", title: "Viewer", message: String(e) }),
                 )
               }

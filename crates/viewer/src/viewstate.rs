@@ -16,6 +16,7 @@ use crate::render::{
     DrawShape, Frame, GlobalsGpu, KIND_COLORS, LEVEL_COLORS, LineVertex, Shading, box_lines,
 };
 use crate::scene::Scene;
+use crate::tunables;
 use crate::world::{QuadId, WorldFiles};
 
 /// Which kinds of LOD are drawn.
@@ -66,14 +67,15 @@ impl Layers {
         match kind {
             ShapeKind::Terrain => self.terrain,
             ShapeKind::Water => self.water,
-            ShapeKind::Object | ShapeKind::Model => self.objects,
+            ShapeKind::Object => self.objects,
             ShapeKind::TreeBillboard => self.tree_billboards,
             ShapeKind::Grass => self.grass,
         }
     }
 
-    /// `terrain,objects,trees,...` (names of the fields; `all`).
-    pub fn parse(s: &str) -> Layers {
+    /// `terrain,objects,trees,...` (names of the fields; `all`). A name that is no layer is an
+    /// error: a misspelt layer would otherwise just not be drawn.
+    pub fn parse(s: &str) -> Result<Layers, String> {
         let mut l = Layers {
             terrain: false,
             water: false,
@@ -104,10 +106,10 @@ impl Layers {
                     l.statics = true;
                 }
                 "large_refs" | "large-refs" | "largerefs" => l.large_refs_only = true,
-                _ => {}
+                other => return Err(format!("unknown layer {other}: expected all, terrain, water, objects, tree_billboards, grass, trees, impostors, tree_meshes, statics, runtime or large_refs")),
             }
         }
-        l
+        Ok(l)
     }
 }
 
@@ -154,12 +156,12 @@ impl Default for ViewSettings {
             shading: Shading::Textured,
             normal_maps: true,
             alpha_override: None,
-            sun_azimuth: 225.0,
-            sun_elevation: 40.0,
-            ambient: 0.35,
+            sun_azimuth: tunables::SUN_AZIMUTH,
+            sun_elevation: tunables::SUN_ELEVATION,
+            ambient: tunables::AMBIENT,
             grid: false,
             bounds: true,
-            sky: [0.55, 0.68, 0.85],
+            sky: tunables::SKY_COLOR,
             snow: true,
             snow_materials: crate::snow::SnowMaterials::default(),
             atmosphere: true,
@@ -230,7 +232,7 @@ fn level_color(level: i32) -> [u8; 4] {
         (c[0] * 255.0) as u8,
         (c[1] * 255.0) as u8,
         (c[2] * 255.0) as u8,
-        220,
+        tunables::GRID_ALPHA,
     ]
 }
 
@@ -322,13 +324,14 @@ pub fn build_frame<'a>(
             }
         }
     }
+    // The distance slider scales the runtime's distances as it scales the level switches.
+    let mult = match s.mode {
+        LodMode::Game { distance_mult } => distance_mult,
+        LodMode::Single(_) => 1.0,
+    };
     let runtime_on = s.lod_source.runtime(scene.runtime.is_some());
     if let (true, Some(rt)) = (runtime_on, &scene.runtime) {
         let cam = view.eye;
-        let mult = match s.mode {
-            LodMode::Game { distance_mult } => distance_mult,
-            LodMode::Single(_) => 1.0,
-        };
         let mesh_tier = s.layers.tree_meshes && rt.tree_pack.is_some() && !view.ortho;
         if s.layers.impostors && !s.layers.large_refs_only {
             if let Some(t) = &rt.impostors {
@@ -345,8 +348,8 @@ pub fn build_frame<'a>(
             stats.triangles += f.triangles as usize;
             frame.packs.push(pack_draw(p, f));
         }
-        if let (true, false, Some(p)) = (s.layers.statics && s.layers.objects, s.layers.large_refs_only, &rt.static_pack) {
-            let f = crate::runtime::select_statics(&rt.statics, &p.meshes, cam, &planes, s.mode, &s.lod_distances, s.runtime.static_band);
+        if let (true, Some(p)) = (s.layers.statics && s.layers.objects, &rt.static_pack) {
+            let f = crate::runtime::select_statics(&rt.statics, &p.meshes, cam, &planes, s.mode, &s.lod_distances, s.runtime.static_band, s.layers.large_refs_only);
             stats.statics = f.instances.len() as u32;
             stats.triangles += f.triangles as usize;
             frame.packs.push(pack_draw(p, f));
@@ -369,11 +372,11 @@ pub fn build_frame<'a>(
                     box_lines(
                         sh.aabb.min,
                         sh.aabb.max,
-                        [255, 200, 40, 255],
+                        tunables::BOUNDS_COLOR,
                         &mut frame.overlay,
                     );
                     if let Some(mb) = q.data.shapes.get(sh.cpu).and_then(|c| c.multibound) {
-                        box_lines(mb.min, mb.max, [80, 200, 255, 255], &mut frame.overlay);
+                        box_lines(mb.min, mb.max, tunables::MULTIBOUND_COLOR, &mut frame.overlay);
                     }
                 }
             }
@@ -404,10 +407,7 @@ pub fn build_frame<'a>(
         atmo_on: [if s.atmosphere && !view.ortho { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         rt: s.runtime.gpu(
             &s.lod_distances,
-            match s.mode {
-                LodMode::Game { distance_mult } => distance_mult,
-                LodMode::Single(_) => 1.0,
-            },
+            mult,
             scene.runtime.as_ref().is_some_and(|r| r.tree_pack.is_some()),
             !view.ortho,
         ),
@@ -421,10 +421,11 @@ mod tests {
 
     #[test]
     fn layer_parsing() {
-        let l = Layers::parse("terrain, trees");
+        let l = Layers::parse("terrain, trees").unwrap();
         assert!(l.terrain && l.trees && !l.objects);
         assert!(l.shows(ShapeKind::Terrain, false) && !l.shows(ShapeKind::Object, false));
-        let l = Layers::parse("all,large_refs");
+        assert!(Layers::parse("terain").is_err());
+        let l = Layers::parse("all,large_refs").unwrap();
         assert!(
             l.large_refs_only
                 && l.shows(ShapeKind::Object, true)

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use half::f16;
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, write};
+use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::hash::{dequantize_rel, grass_hash, quantize_rel};
 use crate::{Error, Result};
 
@@ -248,6 +248,15 @@ impl GrassFile {
     }
 
     pub fn to_bytes(&self, opts: WriteOptions) -> Result<Vec<u8>> {
+        self.common.validate()?;
+        // Cells index `GTYP` with a `u16` and their own type list with a `u8`.
+        fits_u16(self.types.len(), "more than 65,535 grass types")?;
+        for t in &self.types {
+            fits_str(&t.model)?;
+        }
+        if self.cells.values().any(|c| c.types.len() > usize::from(u8::MAX)) {
+            return Err(Error::Invalid("more than 255 grass types in a cell"));
+        }
         let mut chunks = self.common.chunks();
         chunks.push(self.type_chunk());
         if !self.pack.is_empty() {

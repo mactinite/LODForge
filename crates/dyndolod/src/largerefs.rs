@@ -15,10 +15,10 @@ use lodforge_esp::{LoadOrder, Worldspace};
 use crate::bases::Base;
 
 /// REFR record flags.
-const INITIALLY_DISABLED: u32 = 0x800;
-const IS_FULL_LOD: u32 = 0x10000;
+const INITIALLY_DISABLED: u32 = lodforge_esp::record::FLAG_INITIALLY_DISABLED;
+pub(crate) const IS_FULL_LOD: u32 = 0x10000;
 /// STAT record flag "Is Marker".
-const BASE_IS_MARKER: u32 = 0x0080_0000;
+pub(crate) const BASE_IS_MARKER: u32 = 0x0080_0000;
 
 /// One `[Markers]` cell.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,13 +72,18 @@ pub fn marker_cells(lo: &LoadOrder, world: &Worldspace, bases: &HashMap<u32, Bas
 /// (Whiterun) or two more columns (Solitude) at the north/east edge.
 pub fn child_marker_cells(world: &Worldspace, bounds: (i32, i32, i32, i32), margin: i32, no_navmesh_cells: bool) -> Vec<MarkerCell> {
     let (x0, y0, x1, y1) = bounds;
+    // Large references per cell, counted once.
+    let mut large: HashMap<(i32, i32), usize> = HashMap::new();
+    for g in world.large_ref_cells.values() {
+        *large.entry(*g).or_default() += 1;
+    }
     let mut out = Vec::new();
     for x in x0 - margin..=x1 + margin {
         for y in y0 - margin..=y1 + margin {
             if no_navmesh_cells && world.navmesh_cells.contains(&(x, y)) {
                 continue;
             }
-            let count = world.large_ref_cells.values().filter(|g| **g == (x, y)).count() + 1;
+            let count = large.get(&(x, y)).copied().unwrap_or(0) + 1;
             out.push(MarkerCell { grid: (x, y), count, persistent: Vec::new() });
         }
     }

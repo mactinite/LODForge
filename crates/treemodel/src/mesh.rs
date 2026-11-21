@@ -41,6 +41,12 @@ impl PartMesh {
             }
             m.delete_vertices(&remove);
         }
+        // A position that is not finite (damaged data) cannot be placed: the vertex and its
+        // triangles go, so pruning, the cloud planes and the writer never meet a NaN.
+        if m.positions.iter().flatten().any(|c| !c.is_finite()) {
+            let remove: Vec<bool> = m.positions.iter().map(|p| p.iter().any(|c| !c.is_finite())).collect();
+            m.delete_vertices(&remove);
+        }
         m
     }
 

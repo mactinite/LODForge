@@ -47,8 +47,14 @@ use lodforge_nif::{LightingExtra, LightingShader, ObjectNet};
 
 use crate::atlas_map::AtlasMap;
 use crate::flat::FlatList;
-use crate::material::{self, Material, SLSF2_VERTEX_COLORS, SLSF2_ZBUFFER_WRITE};
-use crate::mesh::{MeshPart, ShaderSource};
+use crate::material::{self, Material, SLSF1_ZBUFFER_TEST, SLSF2_VERTEX_COLORS, SLSF2_ZBUFFER_WRITE};
+
+/// DynDOLOD's defaults of `GrassBrightnessTop/Bottom R, G, B` and of the `ComplexGrass...` pair
+/// (the export's header keys replace them).
+pub const DEFAULT_TOP: [f32; 3] = [0.4, 0.445, 0.45];
+pub const DEFAULT_BOTTOM: [f32; 3] = [0.2, 0.223, 0.225];
+pub const DEFAULT_COMPLEX_TOP: [f32; 3] = [0.7, 0.75, 0.75];
+pub const DEFAULT_COMPLEX_BOTTOM: [f32; 3] = [0.7, 0.75, 0.75];
 
 /// The shape name of grass LOD.
 pub const NAME: &str = "grasspassthru";
@@ -170,7 +176,7 @@ impl GrassInputs {
             let f = flat.get(billboard).map(|f| (f.width, f.height, f.shift_z));
             types.insert(c[0].trim().to_ascii_uppercase(), GrassType::new(billboard, sidecar.as_deref(), f));
         }
-        GrassInputs { cache_dir, world: world.to_string(), types, top: [0.4, 0.445, 0.45], bottom: [0.2, 0.223, 0.225], complex_top: [0.7, 0.75, 0.75], complex_bottom: [0.7, 0.75, 0.75], density: 100.0 }
+        GrassInputs { cache_dir, world: world.to_string(), types, top: DEFAULT_TOP, bottom: DEFAULT_BOTTOM, complex_top: DEFAULT_COMPLEX_TOP, complex_bottom: DEFAULT_COMPLEX_BOTTOM, density: 100.0 }
     }
 
     /// The cache file of a cell.
@@ -200,13 +206,16 @@ pub struct Instance {
     pub height_offset: f32,
 }
 
+/// The period cache positions are wrapped by (they are stored as halves around the group centre).
+const POSITION_WRAP: f32 = 49152.0;
+
 fn unwrap(v: f32, center: f32) -> f32 {
-    v + ((center - v) / 49152.0).round() * 49152.0
+    v + ((center - v) / POSITION_WRAP).round() * POSITION_WRAP
 }
 
 impl Instance {
     pub fn decode(h: &[u16; 16], center: [f32; 3]) -> Instance {
-        let f: Vec<f32> = h.iter().map(|&v| f16::from_bits(v).to_f32()).collect();
+        let f: [f32; 16] = h.map(|v| f16::from_bits(v).to_f32());
         let a = [f[4], f[5], f[6]];
         let b = [f[8], f[9], f[10]];
         // The stored third axis (halves 12, 7, 11) equals A x B on every instance of the studied
@@ -293,7 +302,7 @@ pub fn material(atlas: &AtlasMap, billboard: &str) -> Material {
     let lighting = LightingShader {
         shader_type: 0,
         net: ObjectNet::default(),
-        flags1: 0x8000_0000,
+        flags1: SLSF1_ZBUFFER_TEST,
         flags2: SLSF2_ZBUFFER_WRITE | SLSF2_VERTEX_COLORS,
         uv_offset: [0.0; 2],
         uv_scale: [1.0; 2],
@@ -313,9 +322,24 @@ pub fn material(atlas: &AtlasMap, billboard: &str) -> Material {
     Material::fixed(NAME.to_string(), written, lighting)
 }
 
-/// The quads of every instance of one grass type in a cell, one part per quad (so the shapes
-/// fill up to the vertex limit quad by quad, as the golden's do), in world space.
-pub fn build_type(inputs: &GrassInputs, atlas: &AtlasMap, t: &GrassType, instances: &[Instance]) -> Vec<MeshPart> {
+/// One billboard quad of a grass instance in world space: four vertices in the golden's order,
+/// one normal / tangent / bitangent for all four, triangles [`QUAD_TRIANGLES`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quad {
+    pub positions: [[f32; 3]; 4],
+    pub uvs: [[f32; 2]; 4],
+    pub normal: [f32; 3],
+    pub tangent: [f32; 3],
+    pub bitangent: [f32; 3],
+    pub colors: [[u8; 4]; 4],
+}
+
+/// The two triangles of a [`Quad`].
+pub const QUAD_TRIANGLES: [[u16; 3]; 2] = [[0, 1, 2], [0, 2, 3]];
+
+/// The quads of every instance of one grass type in a cell, handed to `f` one by one (so the
+/// shapes fill up to the vertex limit quad by quad, as the golden's do), in world space.
+pub fn for_each_quad(inputs: &GrassInputs, atlas: &AtlasMap, t: &GrassType, instances: &[Instance], mut f: impl FnMut(&Quad)) {
     let tile = |b: &str| -> [f32; 4] {
         match atlas.lookup(b, "", "", None) {
             Some(row) => {
@@ -332,11 +356,6 @@ pub fn build_type(inputs: &GrassInputs, atlas: &AtlasMap, t: &GrassType, instanc
     let colour = |c: [f32; 3]| [(c[0].clamp(0.0, 1.0) * 255.0).round() as u8, (c[1].clamp(0.0, 1.0) * 255.0).round() as u8, (c[2].clamp(0.0, 1.0) * 255.0).round() as u8, 255];
     let (top, bottom) = (colour(top), colour(bottom));
     let dims = [(t.width_1, t.height_1), (t.width_2, t.height_2)];
-    let shader = ShaderSource::Lighting(LightingShader::default());
-    let mut textures: [String; 9] = Default::default();
-    textures[0] = t.billboard_1.clone();
-    let new_part = || MeshPart { name: NAME.to_string(), index: 0, textures: textures.clone(), shader: shader.clone(), positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), bitangents: Vec::new(), colors: Some(Vec::new()), triangles: Vec::new(), source_normals: true, source_tangents: true, legacy: false, alpha: None };
-    let mut parts = Vec::with_capacity(instances.len() * planes.len());
     for inst in instances {
         let hf = 1.0 + inst.height_offset;
         for p in &planes {
@@ -344,9 +363,8 @@ pub fn build_type(inputs: &GrassInputs, atlas: &AtlasMap, t: &GrassType, instanc
             let uv = tiles[p.texture];
             // Template vertices -> world, in the golden's order: the template's vertices 0, 2,
             // 1, 3 (bottom -x, bottom +x, top +x, top -x), whatever the (mirrored) UVs.
-            let vs: Vec<([f32; 3], [f32; 2], bool)> = [0usize, 2, 1, 3]
-                .iter()
-                .map(|&i| &p.verts[i])
+            let vs: [([f32; 3], [f32; 2], bool); 4] = [0usize, 2, 1, 3]
+                .map(|i| &p.verts[i])
                 .map(|v| {
                     let (x, y) = p.lateral(t, w, v[0], v[1]);
                     let z = (v[2] * h + t.shift_z) * hf;
@@ -357,10 +375,7 @@ pub fn build_type(inputs: &GrassInputs, atlas: &AtlasMap, t: &GrassType, instanc
                     ];
                     let u = if p.rot180 { 1.0 - v[3] } else { v[3] };
                     (world, [uv[0] + u * (uv[2] - uv[0]), uv[1] + v[4] * (uv[3] - uv[1])], v[2] > 0.5)
-                })
-                .collect();
-            let mut part = new_part();
-            let base = 0u16;
+                });
             let axis = if p.normal_axis == 0 { inst.mx } else { inst.my };
             let normal = [axis[0] * p.normal_sign, axis[1] * p.normal_sign, axis[2] * p.normal_sign];
             let ts = if hf < 0.0 { 1.0 } else { -1.0 };
@@ -368,19 +383,9 @@ pub fn build_type(inputs: &GrassInputs, atlas: &AtlasMap, t: &GrassType, instanc
             let e = [vs[1].0[0] - vs[0].0[0], vs[1].0[1] - vs[0].0[1], vs[1].0[2] - vs[0].0[2]];
             let el = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt().max(1e-6);
             let bitangent = [e[0] / el, e[1] / el, e[2] / el];
-            for (world, uv, is_top) in &vs {
-                part.positions.push(*world);
-                part.uvs.push(*uv);
-                part.normals.push(normal);
-                part.tangents.push(tangent);
-                part.bitangents.push(bitangent);
-                part.colors.as_mut().unwrap().push(if *is_top { top } else { bottom });
-            }
-            part.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
-            parts.push(part);
+            f(&Quad { positions: vs.map(|v| v.0), uvs: vs.map(|v| v.1), normal, tangent, bitangent, colors: vs.map(|v| if v.2 { top } else { bottom }) });
         }
     }
-    parts
 }
 
 /// The instances of a cell's cache, per type (`None` when the cell has no cache file).
@@ -445,17 +450,21 @@ mod tests {
         };
         let mut inputs = GrassInputs::from_map(PathBuf::new(), "Tamriel", "", &FlatList::default(), &|_| None);
         inputs.types.insert("SHRUB_BERRY_GREEN_00000806.DDS".into(), t.clone());
-        let parts = build_type(&inputs, &AtlasMap::default(), &t, &[inst]);
-        assert_eq!(parts.len(), 4);
-        let mut p = parts[0].clone();
-        for q in &parts[1..] {
-            let base = p.positions.len() as u16;
-            p.positions.extend_from_slice(&q.positions);
-            p.uvs.extend_from_slice(&q.uvs);
-            p.colors.as_mut().unwrap().extend_from_slice(q.colors.as_ref().unwrap());
-            p.triangles.extend(q.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+        let mut quads: Vec<Quad> = Vec::new();
+        for_each_quad(&inputs, &AtlasMap::default(), &t, &[inst], |q| quads.push(q.clone()));
+        assert_eq!(quads.len(), 4);
+        struct Merged {
+            positions: Vec<[f32; 3]>,
+            uvs: Vec<[f32; 2]>,
+            colors: Option<Vec<[u8; 4]>>,
+            triangles: Vec<[u16; 3]>,
         }
-        let p = &p;
+        let p = &Merged {
+            positions: quads.iter().flat_map(|q| q.positions).collect(),
+            uvs: quads.iter().flat_map(|q| q.uvs).collect(),
+            colors: Some(quads.iter().flat_map(|q| q.colors).collect()),
+            triangles: (0..quads.len() as u16).flat_map(|k| QUAD_TRIANGLES.map(|t| t.map(|i| i + 4 * k))).collect(),
+        };
         assert_eq!(p.positions.len(), 16);
         assert_eq!(p.triangles.len(), 8);
         // Plane 1, bottom edge: v0 at +Mx, v1 at -Mx, both shifted -Adjust_1 along Mx.

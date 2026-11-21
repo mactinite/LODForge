@@ -1,8 +1,5 @@
 //! Bounding boxes, bounding spheres and multibound AABBs as observed in the golden terrain files
-//! (docs/re/terrain-lod-spec.md 1.4, 1.7, 1.8), plus the vertex-cache triangle ordering used by
-//! the object LOD builder.
-
-pub use crate::vcache::forsyth_order;
+//! (docs/re/terrain-lod-spec.md 1.4, 1.7, 1.8).
 
 /// Axis-aligned box; empty when `min > max`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,13 +40,14 @@ impl BBox {
         }
     }
 
-    /// Alias of [`BBox::add`].
-    pub fn grow(&mut self, p: [f32; 3]) {
-        self.add(p);
-    }
-
     pub fn is_empty(&self) -> bool {
         (0..3).any(|i| self.min[i] > self.max[i])
+    }
+
+    /// The box itself, or the point at the origin when it holds no point: the centre, radius
+    /// and AABB of an empty box are not numbers (inf - inf), and they would be written to a file.
+    pub fn or_origin(self) -> BBox {
+        if self.is_empty() { BBox { min: [0.0; 3], max: [0.0; 3] } } else { self }
     }
 
     /// Top of the box as the multibound rule sees it: max z, but never below 0.

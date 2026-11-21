@@ -37,6 +37,10 @@ impl Xf {
         Xf { r, s: self.s * parent.s, t: parent.point(self.t) }
     }
 
+    pub fn is_finite(&self) -> bool {
+        self.s.is_finite() && self.t.iter().all(|v| v.is_finite()) && self.r.iter().flatten().all(|v| v.is_finite())
+    }
+
     pub fn is_identity(&self) -> bool {
         *self == Xf::IDENTITY
     }

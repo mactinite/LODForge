@@ -23,8 +23,12 @@ use lodforge_nif::{AvObject, Block, Nif, Node, ObjectNet, Transform, TriShape};
 use crate::build::BuiltShape;
 use crate::grid::Quad;
 
-/// Assembles the NIF of one quad from its shapes (in the order given).
-pub fn assemble(q: &Quad, shapes: &[BuiltShape]) -> Nif {
+/// `NiAVObject` flags of every node and shape of a BTO.
+const AV_FLAGS: u32 = 14;
+
+/// Assembles the NIF of one quad from its shapes (in the order given); their vertex and
+/// triangle arrays move into the shape blocks.
+pub fn assemble(q: &Quad, shapes: Vec<BuiltShape>) -> Nif {
     let mut nif = Nif::new();
     let root = nif.add_block(Block::Node(Node { av: AvObject { net: ObjectNet::named("obj"), ..Default::default() }, ..Default::default() }));
     let origin = q.origin();
@@ -71,27 +75,27 @@ pub fn assemble(q: &Quad, shapes: &[BuiltShape]) -> Nif {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_shape(nif: &mut Nif, s: &BuiltShape, shape_index: u32, node: u32, extra: &[lodforge_nif::Ref], shader: u32, origin: [f32; 3], level: f32) {
+fn finish_shape(nif: &mut Nif, s: BuiltShape, shape_index: u32, node: u32, extra: &[lodforge_nif::Ref], shader: u32, origin: [f32; 3], level: f32) {
     let (min, max) = bounds(&s.positions);
     let center = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0, (min[2] + max[2]) / 2.0];
     let radius = ((max[0] - center[0]).powi(2) + (max[1] - center[1]).powi(2) + (max[2] - center[2]).powi(2)).sqrt();
     let mut shape = TriShape {
-        av: AvObject { net: ObjectNet { name: Some(s.material.name.clone()), extra_data: extra.to_vec(), controller: None }, flags: 14, transform: Transform { translation: origin, rotation: Transform::default().rotation, scale: level }, collision: None },
+        av: AvObject { net: ObjectNet { name: Some(s.material.name), extra_data: extra.to_vec(), controller: None }, flags: AV_FLAGS, transform: Transform { translation: origin, rotation: Transform::default().rotation, scale: level }, collision: None },
         bound_center: center,
         bound_radius: radius,
         skin: None,
         shader_property: Some(shader),
         alpha_property: None,
         vertex_desc: 0,
-        positions: s.positions.clone(),
-        uvs: s.uvs.clone(),
-        normals: s.normals.clone(),
-        tangents: s.tangents.clone(),
-        bitangents: s.bitangents.clone(),
-        colors: s.colors.clone().unwrap_or_default(),
-        triangles: s.triangles.clone(),
+        positions: s.positions,
+        uvs: s.uvs,
+        normals: s.normals,
+        tangents: s.tangents,
+        bitangents: s.bitangents,
+        colors: s.colors.unwrap_or_default(),
+        triangles: s.triangles,
         lod_sizes: None,
-        segments: Some(s.segments.clone()),
+        segments: Some(s.segments),
         legacy: false,
         colors_f32: Vec::new(),
     };
@@ -147,7 +151,7 @@ mod tests {
     #[test]
     fn layout_bounds_and_shared_texture_sets() {
         let q = Quad { level: 4, x: 0, y: -16 };
-        let nif = assemble(&q, &[shape("obj-LargeRef", true, "textures\\a.dds"), shape("obj", false, "textures\\a.dds"), shape("objSnow", false, "textures\\b.dds")]);
+        let nif = assemble(&q, vec![shape("obj-LargeRef", true, "textures\\a.dds"), shape("obj", false, "textures\\a.dds"), shape("objSnow", false, "textures\\b.dds")]);
         let types: Vec<&str> = (0..nif.blocks.len()).map(|i| nif.block_type(i)).collect();
         assert_eq!(
             types,

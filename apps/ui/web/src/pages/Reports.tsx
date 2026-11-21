@@ -3,7 +3,7 @@ import { Alert, Badge, Card, Group, ScrollArea, Select, SimpleGrid, Stack, Table
 import { BarChart, DonutChart } from "@mantine/charts";
 import { IconSearch } from "@tabler/icons-react";
 
-import { invoke } from "../backend";
+import { COMMANDS, invoke } from "../backend";
 import { Output } from "../state";
 
 interface TreeRow {
@@ -76,7 +76,7 @@ interface ReportProps {
 }
 
 function readReport(instance: string, output: Output, name: string) {
-  return invoke<string>("read_report", { instance, out: output.dest === "folder" ? output.folder : null, mo2_mod: output.dest === "mo2" ? output.modName : null, name });
+  return invoke<string>(COMMANDS.readReport, { instance, out: output.dest === "folder" ? output.folder : null, mo2_mod: output.dest === "mo2" ? output.modName : null, name });
 }
 
 /** What LOD every tree got. */

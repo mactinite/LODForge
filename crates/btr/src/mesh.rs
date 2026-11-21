@@ -25,9 +25,9 @@
 //! - water planes (3.9): one cell quad per cell whose water lies above its lowest height.
 
 use crate::greedy::Greedy;
-use crate::input::{CELL_STEPS, CELL_UNITS, HeightField, STEP_UNITS};
+use crate::input::{CELL_STEPS, CELL_UNITS, GRID, HeightField, STEP_UNITS};
 use crate::profile;
-use crate::settings::{Settings, skirt_depth};
+use crate::settings::{Settings, level_index_checked, skirt_depth};
 
 /// Options of one quad build.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +146,25 @@ impl ShoreStats {
 
 const SKIRT_RESERVE: u32 = 2000;
 
+/// Grid steps per land quadrant side (half a cell).
+const QUADRANT_STEPS: usize = CELL_STEPS as usize / 2;
+
+/// Optimize Unseen raises dry vertices by the delta over this (the observed offset, spec 3.7).
+const DRY_LIFT_DIVISOR: f32 = 100.0;
+
+/// Shoreline mode: local units dry ground stays above the water beyond `Quality`.
+const SHORE_CLEARANCE: f32 = 1.0;
+
+/// The CELL XCLC quadrant bit of a quadrant by its position in the cell.
+fn quadrant_bit(east: bool, north: bool) -> u8 {
+    match (north, east) {
+        (false, false) => 1,
+        (false, true) => 2,
+        (true, false) => 4,
+        (true, true) => 8,
+    }
+}
+
 /// Width of the shore band of [`ShoreStats`] in grid steps (128 game units each).
 pub const SHORE_BAND: usize = 4;
 
@@ -222,6 +241,9 @@ pub fn build_quad(
     covered: Coverage<'_>,
 ) -> Result<QuadMesh, String> {
     let level = opts.level;
+    if level_index_checked(level).is_none() {
+        return Err(format!("quad {level}.{qx}.{qy}: {level} is not a LOD level (4, 8, 16 or 32)"));
+    }
     let lvl = level as f32;
     let cells = level as usize;
     let n = cells * CELL_STEPS as usize + 1;
@@ -249,25 +271,52 @@ pub fn build_quad(
     let mut any_uncovered = false;
     for qj in 0..qn {
         for qi in 0..qn {
-            let bit = match (qj % 2 == 1, qi % 2 == 1) {
-                (false, false) => 1,
-                (false, true) => 2,
-                (true, false) => 4,
-                (true, true) => 8,
-            };
+            let bit = quadrant_bit(qi % 2 == 1, qj % 2 == 1);
             let c = covered(qx + (qi / 2) as i32, qy + (qj / 2) as i32, bit);
             quadrant_covered[qj * qn + qi] = c;
             any_uncovered |= !c;
         }
     }
+    // Where the coverage of a neighbouring quad changes along this quad's border (one of the
+    // two quadrants across the border covered, the other not), the neighbour pre-inserts that
+    // border point as the end of its hole. This quad pre-inserts it too: then both sides hand
+    // the same fixed points to the border profile and select the same border vertices where both
+    // have land. Per side (west, east, south, north) and quadrant line `k` (grid point k * 16).
+    let quadrant_at = |qi: i64, qj: i64| -> bool {
+        let bit = quadrant_bit(qi.rem_euclid(2) == 1, qj.rem_euclid(2) == 1);
+        covered(qx + qi.div_euclid(2) as i32, qy + qj.div_euclid(2) as i32, bit)
+    };
+    let mut neighbour_break = vec![false; 4 * (qn + 1)];
+    let mut any_break = false;
+    for k in 1..qn {
+        let (a, b, far) = (k as i64 - 1, k as i64, qn as i64);
+        let sides = [
+            quadrant_at(-1, a) != quadrant_at(-1, b),
+            quadrant_at(far, a) != quadrant_at(far, b),
+            quadrant_at(a, -1) != quadrant_at(b, -1),
+            quadrant_at(a, far) != quadrant_at(b, far),
+        ];
+        for (side, &changes) in sides.iter().enumerate() {
+            neighbour_break[side * (qn + 1) + k] = changes;
+            any_break |= changes;
+        }
+    }
+    let on_neighbour_break = |i: usize, j: usize| -> bool {
+        if !any_break {
+            return false;
+        }
+        let (last, per) = (n - 1, qn + 1);
+        (j % QUADRANT_STEPS == 0 && ((i == 0 && neighbour_break[j / QUADRANT_STEPS]) || (i == last && neighbour_break[per + j / QUADRANT_STEPS])))
+            || (i % QUADRANT_STEPS == 0 && ((j == 0 && neighbour_break[2 * per + i / QUADRANT_STEPS]) || (j == last && neighbour_break[3 * per + i / QUADRANT_STEPS])))
+    };
     // Per grid point: 0 covered interior, 1 on the boundary of an uncovered region, 2 inside it.
     let point_region = |i: usize, j: usize| -> u8 {
         if !any_uncovered {
             return 0;
         }
         let touching = |v: usize| -> (usize, usize) {
-            let q = v / 16;
-            let lo = if v % 16 == 0 && q > 0 { q - 1 } else { q };
+            let q = v / QUADRANT_STEPS;
+            let lo = if v % QUADRANT_STEPS == 0 && q > 0 { q - 1 } else { q };
             let hi = q.min(qn - 1);
             (lo, hi)
         };
@@ -307,13 +356,13 @@ pub fn build_quad(
                 continue;
             }
             if z[i] >= w {
-                zmod[i] = z[i] + d / 100.0;
+                zmod[i] = z[i] + d / DRY_LIFT_DIVISOR;
                 // Shoreline mode: dry ground stays at least `Quality` + 1 local units above the
                 // water. The greedy keeps the surface within `Quality` of these heights, so every
                 // dry point stays at least one unit above the water plane: no drowned shore (the
                 // map's LOD32 outline) and no beach sharing the water plane's depth.
                 if floor.is_some() {
-                    zmod[i] = zmod[i].max(w + opts.quality.max(0.0) + 1.0);
+                    zmod[i] = zmod[i].max(w + opts.quality.max(0.0) + SHORE_CLEARANCE);
                 }
             } else if let Some(f) = floor {
                 zmod[i] = z[i].min(w - d).max(w - f);
@@ -328,12 +377,12 @@ pub fn build_quad(
     let per_cell = level == 4 && opts.protect_cell_borders;
     let problems: Vec<(usize, usize, usize)> = if per_cell {
         (0..cells)
-            .flat_map(|dy| (0..cells).map(move |dx| (dx * 32, dy * 32, 33)))
+            .flat_map(|dy| (0..cells).map(move |dx| (dx * CELL_STEPS as usize, dy * CELL_STEPS as usize, GRID)))
             .collect()
     } else {
         vec![(0, 0, n)]
     };
-    let lattice = if level >= 8 { 2 * cells } else { 32 };
+    let lattice = if level >= 8 { 2 * cells } else { CELL_STEPS as usize };
     let budget = (opts.max_verts.saturating_sub(SKIRT_RESERVE) as usize).max(16) / problems.len();
 
     // Vertex ids per grid point (shared by neighbouring cell problems).
@@ -366,7 +415,7 @@ pub fn build_quad(
                 let (gx, gy) = (x0 + i, y0 + j);
                 let region = point_region(gx, gy);
                 let on_lattice = gx % lattice == 0 && gy % lattice == 0;
-                if region == 1 || (on_lattice && region == 0) {
+                if region == 1 || (region == 0 && (on_lattice || on_neighbour_break(gx, gy))) {
                     g.select(i, j);
                 }
             }
@@ -435,8 +484,8 @@ pub fn build_quad(
                     sy + grid_points[v as usize].1,
                 )
             });
-            let qi = ((sx as f64 / 3.0) / 16.0).floor() as usize;
-            let qj = ((sy as f64 / 3.0) / 16.0).floor() as usize;
+            let qi = ((sx as f64 / 3.0) / QUADRANT_STEPS as f64).floor() as usize;
+            let qj = ((sy as f64 / 3.0) / QUADRANT_STEPS as f64).floor() as usize;
             quadrant_covered[qj.min(qn - 1) * qn + qi.min(qn - 1)]
         });
         // Drop the vertices only the removed triangles used.
@@ -704,6 +753,44 @@ mod tests {
                 assert!(has(&a, k as f32 * 256.0, l as f32 * 256.0));
             }
         }
+    }
+
+    #[test]
+    fn a_hole_in_the_neighbouring_quad_keeps_the_shared_border() {
+        // Two LOD16 quads side by side; the south-west quadrant of cell (16, 5), the first cell
+        // of the eastern quad, is hidden. The hole runs along the shared border over grid rows
+        // 160..176; row 176 is not on the 32-step lattice, so only the hole fixes it.
+        let cells = (0..16)
+            .flat_map(|y| (0..32).map(move |x| bumpy(x, y)))
+            .collect();
+        let w = world(cells);
+        let f = w.sampler();
+        let opts = QuadOptions::for_level(&Settings::default(), 16);
+        let hole = |x: i32, y: i32, bit: u8| !(x == 16 && y == 5 && bit & 1 != 0);
+        let a = build_quad(&f, &opts, 0, 0, &hole).unwrap();
+        let b = build_quad(&f, &opts, 16, 0, &hole).unwrap();
+        let (lo, hi) = (160.0 * 8.0, 176.0 * 8.0);
+        let border = |m: &QuadMesh, x: f32| -> std::collections::BTreeSet<(u32, u32)> {
+            m.land.positions[..m.land.grid_vertices]
+                .iter()
+                .filter(|p| p[0] == x && !(p[1] > lo && p[1] < hi))
+                .map(|p| (p[1].to_bits(), p[2].to_bits()))
+                .collect()
+        };
+        let (east, west) = (border(&a, 4096.0), border(&b, 0.0));
+        assert_eq!(east, west);
+        // Both ends of the hole are vertices of the quad that has no hole of its own.
+        for y in [lo, hi] {
+            assert!(east.iter().any(|&(yb, _)| f32::from_bits(yb) == y), "hole end {y} missing");
+        }
+        // The eastern quad has no vertex inside its hole's stretch of the border.
+        assert!(!b.land.positions[..b.land.grid_vertices].iter().any(|p| p[0] == 0.0 && p[1] > lo && p[1] < hi));
+        // A quad whose neighbours hide nothing along its border is built exactly as before: a
+        // hole one cell further east changes nothing in the western quad.
+        let far = |x: i32, y: i32, bit: u8| !(x == 17 && y == 5 && bit & 1 != 0);
+        assert_eq!(build_quad(&f, &opts, 0, 0, &far).unwrap(), build_quad(&f, &opts, 0, 0, &full_coverage).unwrap());
+        // No level outside the four LOD levels.
+        assert!(build_quad(&f, &QuadOptions { level: 0, ..opts.clone() }, 0, 0, &full_coverage).is_err());
     }
 
     #[test]

@@ -130,6 +130,7 @@ pub fn dds_diff(a: &Path, b: &Path, block: u32) -> Result<()> {
         let info = lodforge_dds::parse(&bytes)?;
         Ok(lodforge_dds::decode(&bytes, &info, 0)?)
     };
+    anyhow::ensure!(block > 0, "--block must be at least 1");
     let (x, y) = (load(a)?, load(b)?);
     if (x.width, x.height) != (y.width, y.height) {
         anyhow::bail!("sizes differ: {}x{} vs {}x{}", x.width, x.height, y.width, y.height);

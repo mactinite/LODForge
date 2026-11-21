@@ -121,8 +121,10 @@ pub const LEVELS: [LevelParams; 3] = [
 /// limit when a pass repeats the last one (the goal stopped it below the limit), instead of
 /// giving up with the silhouette still failing. 9: the triangle cap gives way to the checks
 /// (`checked_cap`), the shading check ([`shade`], tolerance 0.15 at levels 0 and 1) and glow shapes kept
-/// (`keep_glow`).
-pub const GENERATOR_VERSION: u32 = 9;
+/// (`keep_glow`). 10: the root is written as the BSFadeNode it was meant to be, a mesh beyond
+/// 65,535 vertices or triangles goes on in a further shape instead of losing triangles, equal
+/// largest parts are told apart by id, and triangles with a non-finite vertex are left out.
+pub const GENERATOR_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
@@ -256,10 +258,10 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
     if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { v }
 }
 
-/// BSLightingShaderProperty flags1: decal, dynamic decal.
-const SLSF1_DECAL: u32 = 0x0400_0000;
-const SLSF1_DYNAMIC_DECAL: u32 = 0x0800_0000;
-const SLSF2_GLOW_MAP: u32 = 0x0000_0040;
+use lodforge_nif::flags::{ALPHA_BLEND, ALPHA_TEST, AV_HIDDEN, SLSF1_DECAL, SLSF1_DYNAMIC_DECAL, SLSF2_GLOW_MAP};
+
+/// BSLightingShaderProperty shader type of glow shaders.
+const SHADER_TYPE_GLOW: u32 = 2;
 
 fn is_marker(name: Option<&str>) -> bool {
     name.is_some_and(|n| n.to_ascii_lowercase().contains("editormarker"))
@@ -268,17 +270,24 @@ fn is_marker(name: Option<&str>) -> bool {
 /// Shapes under node `idx`, each with the node transforms above it applied. `own` is false for
 /// the root: its transform is the reference's in the engine, not the file's. `pose` replaces the
 /// transforms of the nodes and shapes it names.
-fn collect(nif: &Nif, idx: usize, parent: Xf, own: bool, pose: Option<&Pose>, meshes: &mut Vec<Mesh>, keys: &mut HashMap<String, usize>, st: &mut Stats) {
+#[allow(clippy::too_many_arguments)]
+fn collect(nif: &Nif, idx: usize, parent: Xf, own: bool, pose: Option<&Pose>, meshes: &mut Vec<Mesh>, keys: &mut HashMap<String, usize>, st: &mut Stats, path: &mut Vec<usize>) {
+    // `path`: the nodes from the root down to this one. A node already on it is a cycle of
+    // child references (a damaged file), which would recurse without end.
+    if path.len() > lodforge_nif::MAX_NODE_DEPTH || path.contains(&idx) {
+        return;
+    }
     let Some(Block::Node(node)) = nif.blocks.get(idx) else { return };
-    if node.av.flags & 1 != 0 || is_marker(node.av.net.name.as_deref()) {
+    if node.av.flags & AV_HIDDEN != 0 || is_marker(node.av.net.name.as_deref()) {
         return;
     }
     let xf = if own { Xf::of(&posed(&node.av.transform, node.av.net.name.as_deref(), pose)).then(&parent) } else { parent };
     let switch = nif.block_type(idx) == "NiSwitchNode";
+    path.push(idx);
     for c in node.children.iter().flatten().take(if switch { 1 } else { usize::MAX }) {
         let ci = *c as usize;
         match nif.blocks.get(ci) {
-            Some(Block::Node(_)) => collect(nif, ci, xf, true, pose, meshes, keys, st),
+            Some(Block::Node(_)) => collect(nif, ci, xf, true, pose, meshes, keys, st, path),
             Some(Block::TriShape(s)) => {
                 st.source_shapes += 1;
                 st.source_triangles += s.triangles.len();
@@ -289,10 +298,11 @@ fn collect(nif: &Nif, idx: usize, parent: Xf, own: bool, pose: Option<&Pose>, me
             _ => {}
         }
     }
+    path.pop();
 }
 
 fn add_shape(nif: &Nif, s: &TriShape, parent: &Xf, own: bool, pose: Option<&Pose>, meshes: &mut Vec<Mesh>, keys: &mut HashMap<String, usize>) -> bool {
-    if s.skin.is_some() || s.av.flags & 1 != 0 || s.triangles.is_empty() || s.positions.is_empty() || is_marker(s.av.net.name.as_deref()) {
+    if s.skin.is_some() || s.av.flags & AV_HIDDEN != 0 || s.triangles.is_empty() || s.positions.is_empty() || is_marker(s.av.net.name.as_deref()) {
         return false;
     }
     let Some(Block::LightingShader(sh)) = s.shader_property.and_then(|r| nif.blocks.get(r as usize)) else { return false };
@@ -301,8 +311,8 @@ fn add_shape(nif: &Nif, s: &TriShape, parent: &Xf, own: bool, pose: Option<&Pose
     }
     let alpha = match s.alpha_property.and_then(|r| nif.blocks.get(r as usize)) {
         Some(Block::Alpha { flags, threshold, .. }) => {
-            let blend = flags & 1 != 0;
-            let test = flags & 0x200 != 0;
+            let blend = flags & ALPHA_BLEND != 0;
+            let test = flags & ALPHA_TEST != 0;
             if blend && !test {
                 return false;
             }
@@ -322,7 +332,7 @@ fn add_shape(nif: &Nif, s: &TriShape, parent: &Xf, own: bool, pose: Option<&Pose
     shader.texture_set = None;
     let n = s.positions.len();
     let has = [true, s.uvs.len() == n, s.normals.len() == n, s.tangents.len() == n, s.colors.len() == n];
-    let glow = sh.shader_type == 2 || sh.flags2 & SLSF2_GLOW_MAP != 0;
+    let glow = sh.shader_type == SHADER_TYPE_GLOW || sh.flags2 & SLSF2_GLOW_MAP != 0;
     let key = format!("{shader:?}|{textures:?}|{alpha:?}|{has:?}");
     let mi = *keys.entry(key).or_insert_with(|| {
         meshes.push(Mesh { shader: Some(shader), textures, alpha, has, glow, source_name: s.av.net.name.clone(), ..Default::default() });
@@ -331,7 +341,12 @@ fn add_shape(nif: &Nif, s: &TriShape, parent: &Xf, own: bool, pose: Option<&Pose
     let m = &mut meshes[mi];
     let xf = if own { Xf::of(&posed(&s.av.transform, s.av.net.name.as_deref(), pose)).then(parent) } else { *parent };
     let base = m.positions.len() as u32;
-    m.positions.extend(s.positions.iter().map(|&p| xf.point(p)));
+    // A position that is not finite (damaged data, or a transform that is not) cannot be
+    // placed: its triangles are left out below, and the vertex itself is parked at the origin
+    // so no later step meets a NaN.
+    let placed: Vec<[f32; 3]> = s.positions.iter().map(|&p| xf.point(p)).collect();
+    let finite: Vec<bool> = placed.iter().map(|p| p.iter().all(|c| c.is_finite())).collect();
+    m.positions.extend(placed.iter().zip(&finite).map(|(&p, &ok)| if ok { p } else { [0.0; 3] }));
     let rot = |v: [f32; 3]| normalize(xf.rot(v));
     if has[2] {
         m.normals.extend(s.normals.iter().map(|&v| rot(v)));
@@ -358,7 +373,7 @@ fn add_shape(nif: &Nif, s: &TriShape, parent: &Xf, own: bool, pose: Option<&Pose
     m.triangles.extend(
         s.triangles
             .iter()
-            .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2] && t.iter().all(|&i| (i as usize) < n))
+            .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2] && t.iter().all(|&i| (i as usize) < n && finite[i as usize]))
             .map(|t| [base + u32::from(t[0]), base + u32::from(t[1]), base + u32::from(t[2])]),
     );
     true
@@ -375,20 +390,30 @@ pub fn repair_uvs(uvs: &mut [[f32; 2]], triangles: &[[u16; 3]]) -> usize {
     if broken.is_empty() {
         return 0;
     }
-    let mut fixed = Vec::with_capacity(broken.len());
-    for &i in &broken {
-        let (mut sum, mut n) = ([0.0f32; 2], 0u32);
-        for t in triangles.iter().filter(|t| t.iter().any(|&v| usize::from(v) == i)) {
+    // One pass over the triangles: each adds its valid corners to the sums of its broken ones.
+    let mut slot = vec![usize::MAX; uvs.len()];
+    for (k, &i) in broken.iter().enumerate() {
+        slot[i] = k;
+    }
+    let mut sums = vec![([0.0f32; 2], 0u32); broken.len()];
+    for t in triangles {
+        for (c, &b) in t.iter().enumerate() {
+            let i = usize::from(b);
+            // A broken corner, once per triangle.
+            let Some(&k) = slot.get(i).filter(|&&k| k != usize::MAX) else { continue };
+            if t[..c].contains(&b) {
+                continue;
+            }
             for &v in t {
                 let uv = uvs.get(usize::from(v)).copied().unwrap_or([f32::NAN; 2]);
                 if usize::from(v) != i && !bad(&uv) {
-                    sum = [sum[0] + uv[0], sum[1] + uv[1]];
-                    n += 1;
+                    sums[k].0 = [sums[k].0[0] + uv[0], sums[k].0[1] + uv[1]];
+                    sums[k].1 += 1;
                 }
             }
         }
-        fixed.push(if n > 0 { [sum[0] / n as f32, sum[1] / n as f32] } else { [0.0; 2] });
     }
+    let fixed: Vec<[f32; 2]> = sums.iter().map(|&(sum, n)| if n > 0 { [sum[0] / n as f32, sum[1] / n as f32] } else { [0.0; 2] }).collect();
     for (&i, uv) in broken.iter().zip(fixed) {
         uvs[i] = uv;
     }
@@ -895,10 +920,13 @@ fn groups(positions: &[[f32; 3]], indices: &[u32], max_error: f32, check: bool, 
     out
 }
 
+/// Weld grid of the part tests: positions within 1 / this of a game unit are one point.
+const WELD_PER_UNIT: f64 = 100.0;
+
 /// Connected parts (triangles joined through shared or coincident positions, 0.01-unit grid):
 /// the part id of each vertex, u32::MAX for one no triangle uses.
 fn connected_parts(positions: &[[f32; 3]], indices: &[u32]) -> Vec<u32> {
-    let key = |p: &[f32; 3]| p.map(|v| (f64::from(v) * 100.0).round() as i64);
+    let key = |p: &[f32; 3]| p.map(|v| (f64::from(v) * WELD_PER_UNIT).round() as i64);
     let mut weld: HashMap<[i64; 3], u32> = HashMap::new();
     let id: Vec<u32> = positions
         .iter()
@@ -1100,6 +1128,9 @@ fn weld_duplicates(m: &Mesh) -> Vec<u32> {
         .collect()
 }
 
+/// Largest share of the model's area [`drop_small_parts`] removes.
+const MAX_DROPPED_AREA: f64 = 0.2;
+
 /// Removes connected parts (triangles joined through shared or coincident vertices) whose
 /// bounding box diagonal is below `min_size`: they are too small to see at the level's distance.
 /// The largest part always stays, and so does what many small parts add up to: they go smallest
@@ -1109,7 +1140,7 @@ fn drop_small_parts(positions: &[[f32; 3]], indices: &[u32], min_size: f32) -> V
     // Weld coincident positions (0.01-unit grid) so parts split only by UV or normal seams or
     // material borders count as one.
     let mut weld: HashMap<[i64; 3], u32> = HashMap::new();
-    let key = |p: &[f32; 3]| p.map(|v| (f64::from(v) * 100.0).round() as i64);
+    let key = |p: &[f32; 3]| p.map(|v| (f64::from(v) * WELD_PER_UNIT).round() as i64);
     let id: Vec<u32> = positions
         .iter()
         .map(|p| {
@@ -1156,7 +1187,9 @@ fn drop_small_parts(positions: &[[f32; 3]], indices: &[u32], min_size: f32) -> V
         total += s;
     }
     let diag = |b: &([f32; 3], [f32; 3])| ((b.1[0] - b.0[0]).powi(2) + (b.1[1] - b.0[1]).powi(2) + (b.1[2] - b.0[2]).powi(2)).sqrt();
-    let largest = boxes.iter().max_by(|a, b| diag(a.1).total_cmp(&diag(b.1))).map(|(r, _)| *r);
+    // Equal diagonals (mirrored parts): the lowest part id, so the choice does not follow the
+    // map's iteration order.
+    let largest = boxes.iter().max_by(|a, b| diag(a.1).total_cmp(&diag(b.1)).then(b.0.cmp(a.0))).map(|(r, _)| *r);
     let mut small: Vec<(f32, u32)> = boxes.iter().filter(|(r, b)| Some(**r) != largest && diag(b) < min_size).map(|(r, b)| (diag(b), *r)).collect();
     small.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     // The model's own box must survive: a part at an end of a deck or a fence goes only when
@@ -1164,12 +1197,34 @@ fn drop_small_parts(positions: &[[f32; 3]], indices: &[u32], min_size: f32) -> V
     let model = boxes.values().fold(([f32::MAX; 3], [f32::MIN; 3]), |m, b| ([m.0[0].min(b.0[0]), m.0[1].min(b.0[1]), m.0[2].min(b.0[2])], [m.1[0].max(b.1[0]), m.1[1].max(b.1[1]), m.1[2].max(b.1[2])]));
     let mut dropped: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut gone = 0.0f64;
+    // The box of what stays without one more part, per side: the parts ordered by how far they
+    // reach on that side (lowest minimum / highest maximum first), with a cursor that moves past
+    // the dropped ones, so each query looks at the first part or two instead of at every part.
+    let sides: Vec<Vec<u32>> = (0..6)
+        .map(|side| {
+            let (k, high) = (side / 2, side % 2 == 1);
+            let reach = |r: &u32| if high { boxes[r].1[k] } else { boxes[r].0[k] };
+            let mut ids: Vec<u32> = boxes.keys().copied().collect();
+            ids.sort_by(|a, b| if high { reach(b).total_cmp(&reach(a)) } else { reach(a).total_cmp(&reach(b)) }.then(a.cmp(b)));
+            ids
+        })
+        .collect();
+    let mut cursor = [0usize; 6];
     for (_, r) in small {
         let a = area.get(&r).copied().unwrap_or(0.0);
-        if gone + a > 0.2 * total {
+        if gone + a > MAX_DROPPED_AREA * total {
             break;
         }
-        let rest = boxes.iter().filter(|(k, _)| **k != r && !dropped.contains(k)).fold(([f32::MAX; 3], [f32::MIN; 3]), |m, (_, b)| ([m.0[0].min(b.0[0]), m.0[1].min(b.0[1]), m.0[2].min(b.0[2])], [m.1[0].max(b.1[0]), m.1[1].max(b.1[1]), m.1[2].max(b.1[2])]));
+        let mut rest = ([f32::MAX; 3], [f32::MIN; 3]);
+        for (side, ids) in sides.iter().enumerate() {
+            let (k, high) = (side / 2, side % 2 == 1);
+            while cursor[side] < ids.len() && dropped.contains(&ids[cursor[side]]) {
+                cursor[side] += 1;
+            }
+            if let Some(first) = ids[cursor[side]..].iter().find(|id| **id != r && !dropped.contains(id)) {
+                if high { rest.1[k] = boxes[first].1[k] } else { rest.0[k] = boxes[first].0[k] }
+            }
+        }
         if (0..3).any(|k| rest.0[k] - model.0[k] > 0.5 * min_size || model.1[k] - rest.1[k] > 0.5 * min_size) {
             continue;
         }
@@ -1187,7 +1242,7 @@ fn drop_small_parts(positions: &[[f32; 3]], indices: &[u32], min_size: f32) -> V
 /// away: a plank's top face onto its bottom face costs its thickness in quadric error, the
 /// degenerate box then has no border edges, and the rest goes for nothing.
 fn extent_locks(positions: &[[f32; 3]], indices: &[u32], thin: f32) -> Vec<bool> {
-    let key = |p: &[f32; 3]| p.map(|v| (f64::from(v) * 100.0).round() as i64);
+    let key = |p: &[f32; 3]| p.map(|v| (f64::from(v) * WELD_PER_UNIT).round() as i64);
     let mut weld: HashMap<[i64; 3], u32> = HashMap::new();
     let id: Vec<u32> = positions
         .iter()
@@ -1288,6 +1343,39 @@ fn bounds(points: &[[f32; 3]]) -> ([f32; 3], f32) {
     (c, r)
 }
 
+/// Most vertices and most triangles one BSTriShape holds (both are stored as u16).
+const SHAPE_LIMIT: usize = u16::MAX as usize;
+
+/// Cuts a triangle list (`idx`, three mesh vertex indices each) into shapes of at most `limit`
+/// vertices and `limit` triangles: per shape the mesh vertices it uses, in first-use order, and
+/// its triangles over them. One shape, in the list's own order, when everything fits.
+fn split_shapes(idx: &[u32], limit: usize) -> Vec<(Vec<usize>, Vec<[u16; 3]>)> {
+    let mut out = Vec::new();
+    let mut remap: HashMap<u32, u16> = HashMap::new();
+    let mut order: Vec<usize> = Vec::new();
+    let mut tris: Vec<[u16; 3]> = Vec::new();
+    for t in idx.chunks_exact(3) {
+        // A triangle adds at most three vertices.
+        if !tris.is_empty() && (order.len() + 3 > limit || tris.len() >= limit) {
+            out.push((std::mem::take(&mut order), std::mem::take(&mut tris)));
+            remap.clear();
+        }
+        let mut tri = [0u16; 3];
+        for (k, &v) in t.iter().enumerate() {
+            let next = order.len() as u16;
+            tri[k] = *remap.entry(v).or_insert_with(|| {
+                order.push(v as usize);
+                next
+            });
+        }
+        tris.push(tri);
+    }
+    if !tris.is_empty() {
+        out.push((order, tris));
+    }
+    out
+}
+
 /// Builds a LOD model from a full model's bytes.
 /// [generate], but every output shape keeps the name of the first source shape merged into it
 /// (so per-reference side files keyed by shape name, such as DynDOLOD's AltTextures, apply to
@@ -1321,7 +1409,7 @@ fn generate_impl(nif: &Nif, p: &LevelParams, name: &str, keep_names: bool, pose:
     let mut keys = HashMap::new();
     let root = nif.roots.first().copied().flatten().unwrap_or(0) as usize;
     match nif.blocks.get(root) {
-        Some(Block::Node(_)) => collect(nif, root, Xf::IDENTITY, false, pose, &mut meshes, &mut keys, &mut st),
+        Some(Block::Node(_)) => collect(nif, root, Xf::IDENTITY, false, pose, &mut meshes, &mut keys, &mut st, &mut Vec::new()),
         Some(Block::TriShape(s)) => {
             st.source_shapes += 1;
             st.source_triangles += s.triangles.len();
@@ -1354,53 +1442,39 @@ fn generate_impl(nif: &Nif, p: &LevelParams, name: &str, keep_names: bool, pose:
         if idx.is_empty() {
             continue;
         }
-        // Compact the vertices this mesh still uses (u16 indices: split never needed at LOD
-        // densities, extra triangles are dropped if a mesh ever exceeds 65535 vertices).
-        let mut remap: HashMap<u32, u16> = HashMap::new();
-        let mut order: Vec<usize> = Vec::new();
-        let mut tris: Vec<[u16; 3]> = Vec::with_capacity(idx.len() / 3);
-        for t in idx.chunks_exact(3) {
-            if order.len() + 3 > 65535 {
-                break;
-            }
-            let mut tri = [0u16; 3];
-            for (k, &v) in t.iter().enumerate() {
-                let next = order.len() as u16;
-                tri[k] = *remap.entry(v).or_insert_with(|| {
-                    order.push(v as usize);
-                    next
-                });
-            }
-            tris.push(tri);
+        // Compact the vertices this mesh still uses. A BSTriShape indexes its vertices and counts
+        // its triangles in 16 bits, so a mesh beyond either limit goes on in a further shape
+        // with the same material.
+        for (order, tris) in split_shapes(&idx, SHAPE_LIMIT) {
+            let pick3 = |src: &Vec<[f32; 3]>| -> Vec<[f32; 3]> { order.iter().map(|&i| src[i]).collect() };
+            let positions = pick3(moved);
+            let (center, radius) = bounds(&positions);
+            let ts = out.add_block(Block::TextureSet(m.textures.clone()));
+            let mut sh = m.shader.clone().unwrap_or_default();
+            sh.texture_set = Some(ts);
+            let si = out.add_block(Block::LightingShader(sh));
+            let ai = m.alpha.map(|(flags, threshold)| out.add_block(Block::Alpha { net: ObjectNet::default(), flags, threshold }));
+            let shape_name = if keep_names { m.source_name.clone().unwrap_or_else(|| name.to_string()) } else { name.to_string() };
+            let shape = TriShape {
+                av: AvObject { net: ObjectNet::named(&shape_name), ..Default::default() },
+                bound_center: center,
+                bound_radius: radius,
+                shader_property: Some(si),
+                alpha_property: ai,
+                vertex_desc: VertexDesc::with_attributes(true, m.has[1], m.has[2], m.has[3], m.has[4]).0,
+                uvs: if m.has[1] { order.iter().map(|&i| m.uvs[i]).collect() } else { Vec::new() },
+                normals: if m.has[2] { pick3(&m.normals) } else { Vec::new() },
+                tangents: if m.has[3] { pick3(&m.tangents) } else { Vec::new() },
+                bitangents: if m.has[3] { pick3(&m.bitangents) } else { Vec::new() },
+                colors: if m.has[4] { order.iter().map(|&i| m.colors[i]).collect() } else { Vec::new() },
+                positions,
+                triangles: tris,
+                ..Default::default()
+            };
+            st.triangles += shape.triangles.len();
+            st.shapes += 1;
+            children.push(Some(out.add_block(Block::TriShape(shape))));
         }
-        let pick3 = |src: &Vec<[f32; 3]>| -> Vec<[f32; 3]> { order.iter().map(|&i| src[i]).collect() };
-        let positions = pick3(moved);
-        let (center, radius) = bounds(&positions);
-        let ts = out.add_block(Block::TextureSet(m.textures.clone()));
-        let mut sh = m.shader.clone().unwrap_or_default();
-        sh.texture_set = Some(ts);
-        let si = out.add_block(Block::LightingShader(sh));
-        let ai = m.alpha.map(|(flags, threshold)| out.add_block(Block::Alpha { net: ObjectNet::default(), flags, threshold }));
-        let shape_name = if keep_names { m.source_name.clone().unwrap_or_else(|| name.to_string()) } else { name.to_string() };
-        let shape = TriShape {
-            av: AvObject { net: ObjectNet::named(&shape_name), ..Default::default() },
-            bound_center: center,
-            bound_radius: radius,
-            shader_property: Some(si),
-            alpha_property: ai,
-            vertex_desc: VertexDesc::with_attributes(true, m.has[1], m.has[2], m.has[3], m.has[4]).0,
-            uvs: if m.has[1] { order.iter().map(|&i| m.uvs[i]).collect() } else { Vec::new() },
-            normals: if m.has[2] { pick3(&m.normals) } else { Vec::new() },
-            tangents: if m.has[3] { pick3(&m.tangents) } else { Vec::new() },
-            bitangents: if m.has[3] { pick3(&m.bitangents) } else { Vec::new() },
-            colors: if m.has[4] { order.iter().map(|&i| m.colors[i]).collect() } else { Vec::new() },
-            positions,
-            triangles: tris,
-            ..Default::default()
-        };
-        st.triangles += shape.triangles.len();
-        st.shapes += 1;
-        children.push(Some(out.add_block(Block::TriShape(shape))));
     }
     if children.is_empty() {
         return Err(Skip::NoGeometry);
@@ -1895,6 +1969,103 @@ mod tests {
             // The checks hold a rope thinner than a block to most of its triangles (`checked_cap`
             // lets the cap follow the lowered error limit); before version 9 the cap cut it to 35.
             assert!(st.triangles <= 100, "level {k}: {st:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// A fan of `n` separate triangles as one shape under a root node.
+    fn model(n: usize) -> Nif {
+        let mut s = TriShape::default();
+        for i in 0..n {
+            let x = i as f32 * 300.0;
+            s.positions.extend([[x, 0.0, 0.0], [x + 200.0, 0.0, 0.0], [x, 0.0, 200.0]]);
+            s.uvs.extend([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+            s.normals.extend([[0.0, -1.0, 0.0]; 3]);
+            let b = (i * 3) as u16;
+            s.triangles.push([b, b + 1, b + 2]);
+        }
+        let mut nif = Nif::new();
+        nif.add_block(Block::Node(Node { children: vec![Some(3)], ..Default::default() }));
+        let ts = nif.add_block(Block::TextureSet(vec![r"textures\a.dds".into()]));
+        let sh = nif.add_block(Block::LightingShader(LightingShader { texture_set: Some(ts), ..Default::default() }));
+        s.shader_property = Some(sh);
+        nif.add_block(Block::TriShape(s));
+        nif
+    }
+
+    #[test]
+    fn the_root_is_written_as_a_fade_node() {
+        let (out, _) = generate_nif(&model(4), &LEVELS[0], "m").unwrap();
+        let back = lodforge_nif::parse(&out.to_bytes().unwrap()).unwrap();
+        assert_eq!(back.block_type(0), "BSFadeNode");
+        assert!(back.blocks.iter().any(|b| matches!(b, Block::TriShape(_))));
+    }
+
+    /// Past the vertex or triangle limit the mesh goes on in a further shape: no triangle is lost
+    /// and every shape stays within the limit.
+    #[test]
+    fn meshes_over_the_limit_split_into_further_shapes() {
+        // 10 triangles over 12 shared vertices, limit 6: three vertices at a time.
+        let idx: Vec<u32> = (0..10u32).flat_map(|t| [t, t + 1, t + 2]).collect();
+        let whole = split_shapes(&idx, SHAPE_LIMIT);
+        assert_eq!(whole.len(), 1);
+        assert_eq!((whole[0].0.len(), whole[0].1.len()), (12, 10));
+        assert_eq!(whole[0].1[1], [1, 2, 3]);
+        let parts = split_shapes(&idx, 6);
+        assert!(parts.len() > 1);
+        let mut seen = Vec::new();
+        for (order, tris) in &parts {
+            assert!(order.len() <= 6 && tris.len() <= 6 && !tris.is_empty());
+            for t in tris {
+                seen.extend(t.map(|v| order[usize::from(v)] as u32));
+            }
+        }
+        assert_eq!(seen, idx, "every triangle, in order, with its own vertices");
+        // The triangle count alone splits too.
+        let fan: Vec<u32> = (0..8).flat_map(|_| [0u32, 1, 2]).collect();
+        assert_eq!(split_shapes(&fan, 6).iter().map(|p| p.1.len()).collect::<Vec<_>>(), [6, 2]);
+        assert!(split_shapes(&[], 6).is_empty());
+    }
+
+    #[test]
+    fn cyclic_nodes_and_broken_positions_do_not_stop_generation() {
+        // The root's child list names the root again and a block that does not exist.
+        let mut nif = model(4);
+        if let Block::Node(r) = &mut nif.blocks[0] {
+            r.children = vec![Some(0), Some(3), Some(77)];
+        }
+        // One vertex is not a number: its triangle goes, the rest stays.
+        if let Block::TriShape(s) = &mut nif.blocks[3] {
+            s.positions[0][0] = f32::NAN;
+        }
+        let p = LevelParams { max_error: 1.0, min_error: 1.0, max_ratio: 1.0, ..LEVELS[0] };
+        let (out, st) = generate_nif(&nif, &p, "m").unwrap();
+        assert_eq!(st.triangles, 3);
+        for b in &out.blocks {
+            if let Block::TriShape(s) = b {
+                assert!(s.positions.iter().flatten().all(|c| c.is_finite()));
+            }
+        }
+    }
+
+    /// Two mirrored parts of exactly the same size: the same one is dropped on every run (the
+    /// choice used to follow a hash map's iteration order).
+    #[test]
+    fn equal_parts_are_told_apart_by_id() {
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        for i in 0..6u32 {
+            let x = i as f32 * 1000.0;
+            positions.extend([[x, 0.0, 0.0], [x + 8.0, 0.0, 0.0], [x, 0.0, 8.0]]);
+            indices.extend([i * 3, i * 3 + 1, i * 3 + 2]);
+        }
+        let first = drop_small_parts(&positions, &indices, 64.0);
+        for _ in 0..20 {
+            assert_eq!(drop_small_parts(&positions, &indices, 64.0), first);
         }
     }
 }

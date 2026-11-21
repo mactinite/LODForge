@@ -56,16 +56,16 @@ pub struct Args {
     #[arg(long)]
     pub texgen: bool,
     /// DynDOLOD folder for the TexGen stage (`_static` replacements, overrides, trunk models);
-    /// defaults to `<instance>	oolsDynDOLOD`. Read only.
+    /// defaults to `<instance>\tools\DynDOLOD`. Read only.
     #[arg(long)]
     pub dyndolod: Option<PathBuf>,
     /// Print one JSON line per finished stage.
     #[arg(long)]
     pub json: bool,
     /// Accepted so existing command lines and the UI keep working: `dyndolod` (object LOD by
-    /// DynDOLOD's rules, with dynamic LOD plugins and occlusion) is the only mode.
+    /// DynDOLOD's rules, with dynamic LOD plugins and occlusion) is the only mode. (Not hidden:
+    /// the UI passes it and accepts only the flags `build --help` lists.)
     #[arg(long, value_enum, default_value = "dyndolod")]
-    #[allow(dead_code)]
     pub mode: Mode,
     #[command(flatten)]
     pub dyn_opts: crate::dyndolod_build::Opts,
@@ -229,31 +229,46 @@ fn ensure_mo2_mod(a: &Args, name: &str) -> Result<PathBuf> {
         if running {
             bail!("MO2 is running; close it before --enable (it rewrites modlist.txt on exit)");
         }
-        let ml = a.profile.instance.join("profiles").join(&a.profile.profile).join("modlist.txt");
-        let text = std::fs::read_to_string(&ml).unwrap_or_default();
-        let line = format!("+{name}");
-        if !text.lines().any(|l| l.trim_end() == line) {
-            let mut out = String::new();
-            let mut done = false;
-            for l in text.lines() {
-                if !done && !l.starts_with('#') && l.trim_end() != format!("-{name}") {
-                    out.push_str(&line);
-                    out.push_str("\r\n");
-                    done = true;
-                }
-                if l.trim_end() != format!("-{name}") {
-                    out.push_str(l);
-                    out.push_str("\r\n");
-                }
-            }
-            if !done {
-                out.push_str(&line);
-                out.push_str("\r\n");
-            }
-            std::fs::write(&ml, out)?;
+        let ml = a.profile.profile_dir().join("modlist.txt");
+        // A list that cannot be read is never rewritten: an empty one would drop every mod.
+        let bytes = std::fs::read(&ml).with_context(|| format!("reading {} for --enable", ml.display()))?;
+        let text = String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{} is not UTF-8; not rewritten (enable the mod in MO2 instead of --enable)", ml.display()))?;
+        if let Some(out) = modlist_with_enabled(&text, name) {
+            // The previous list stays beside it, and the new one replaces it in one step.
+            std::fs::write(ml.with_extension("txt.lodforge-bak"), &text).with_context(|| format!("backing up {}", ml.display()))?;
+            let tmp = ml.with_extension("txt.lodforge-tmp");
+            std::fs::write(&tmp, out).with_context(|| format!("writing {}", tmp.display()))?;
+            std::fs::rename(&tmp, &ml).with_context(|| format!("replacing {}", ml.display()))?;
         }
     }
     Ok(dir)
+}
+
+/// `modlist.txt` with mod `name` enabled at the top (highest priority), or `None` when it is
+/// already enabled. Every other line is kept as it is; a `-name` line is replaced.
+fn modlist_with_enabled(text: &str, name: &str) -> Option<String> {
+    let line = format!("+{name}");
+    if text.lines().any(|l| l.trim_end() == line) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut done = false;
+    for l in text.lines() {
+        if !done && !l.starts_with('#') && l.trim_end() != format!("-{name}") {
+            out.push_str(&line);
+            out.push_str("\r\n");
+            done = true;
+        }
+        if l.trim_end() != format!("-{name}") {
+            out.push_str(l);
+            out.push_str("\r\n");
+        }
+    }
+    if !done {
+        out.push_str(&line);
+        out.push_str("\r\n");
+    }
+    Some(out)
 }
 
 pub fn run(a: &Args) -> Result<()> {
@@ -265,6 +280,58 @@ pub fn run(a: &Args) -> Result<()> {
         (None, Some(name)) => ensure_mo2_mod(a, name)?,
         (None, None) => bail!("pass --out <Data folder> or --mo2-mod <name>"),
     };
+    let Mode::Dyndolod = a.mode;
+    // Next to the output (same volume, so grass cache files can be hard-linked); beside MO2's
+    // `mods` folder, not inside it, when the output is a mod.
+    let work = a.dyn_opts.work_dir.clone().unwrap_or_else(|| scratch_parent(a, &out).join(format!(".lodforge-work-{}", std::process::id())));
+    let mut failed = Vec::new();
+    // An error outside a stage ends the build like a failed stage: it is listed, the work
+    // folder is removed and the `done` event is still sent. (An error before this point, such as
+    // an unreadable modlist.txt with --enable, ends the process without a `done` event.)
+    if let Err(e) = run_stages(a, &out, &work, &mut failed) {
+        eprintln!("build: {e:#}");
+        failed.push(format!("build: {e}"));
+    }
+    if a.dyn_opts.work_dir.is_none() {
+        std::fs::remove_dir_all(&work).ok();
+    }
+    timing_log(&format!("{{\"event\":\"done\",\"ms\":{},\"failed\":{}}}", total.elapsed().as_millis(), failed.len()));
+    if a.json {
+        println!("{{\"event\":\"done\",\"ms\":{},\"failed\":{}}}", total.elapsed().as_millis(), failed.len());
+        if let Some(p) = &timing_path {
+            println!("{{\"event\":\"timing-log\",\"path\":\"{}\"}}", p.display().to_string().replace('\\', "\\\\"));
+        }
+    } else {
+        if let Some(p) = &timing_path {
+            println!("stage timings: {}", p.display());
+        }
+        println!("LODForge build finished in {:.1} s; {} failed stage(s)", total.elapsed().as_secs_f64(), failed.len());
+        for f in &failed {
+            println!("  {f}");
+        }
+    }
+    if !failed.is_empty() {
+        bail!("{} stage(s) failed", failed.len());
+    }
+    Ok(())
+}
+
+/// The folder scratch files go next to: the output's parent, or the MO2 instance when the output
+/// is a mod (MO2 lists every folder under `mods` as a mod).
+fn scratch_parent(a: &Args, out: &std::path::Path) -> PathBuf {
+    if a.mo2_mod.is_some() { a.profile.instance.clone() } else { out.parent().unwrap_or(out).to_path_buf() }
+}
+
+/// The cache of generated LOD models: `--lod-model-cache`, else
+/// `%LOCALAPPDATA%\LODForge\cache\lod-models` (entries are keyed by source model and settings,
+/// so every output shares it).
+fn lod_model_cache(a: &Args) -> PathBuf {
+    a.dyn_opts.lod_model_cache.clone().unwrap_or_else(|| crate::profile::default_cache_dir("lod-models"))
+}
+
+/// Every stage of the build; stage failures go to `failed`, an error ends the build.
+fn run_stages(a: &Args, out: &std::path::Path, work: &std::path::Path, failed: &mut Vec<String>) -> Result<()> {
+    let (out, work) = (out.to_path_buf(), work.to_path_buf());
     // Stages write into the output from the start (the tree report of the object stage comes
     // before any LOD file when the terrain stage is off).
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
@@ -303,14 +370,17 @@ pub fn run(a: &Args) -> Result<()> {
             println!(r"materials: standard (non-PBR; plain textures, textures\pbr\ sources ignored)");
         }
     }
-    let mut failed = Vec::new();
     // Runtime: LOD model -> full model of the instanced statics (for the detail bake).
     let full_models: std::sync::Arc<std::sync::Mutex<crate::detail_bake::FullModels>> = Default::default();
-    // Next to the output (same volume, so grass cache files can be hard-linked).
-    let work = a.dyn_opts.work_dir.clone().unwrap_or_else(|| out.parent().unwrap_or(&out).join(format!(".lodforge-work-{}", std::process::id())));
+    // The run token of the runtime files, settled before the terrain lane starts: the lane
+    // stamps it into the heightfields, and whoever asks first decides it.
+    if a.rt.on() {
+        crate::instances::init_build_token(&out);
+    }
     // Terrain meshes and textures of every worldspace and season run on their own thread from
-    // here on; the object stages below wait per worldspace for its meshes.
-    let lane = (!a.no_terrain).then(|| crate::terrain_lane::TerrainLane::start(crate::terrain_lane::LaneArgs { profile: a.profile.clone(), out: out.clone(), worlds: worlds.clone(), seasons: a.seasons.clone(), mips: a.terrain_mips, filter: a.terrain_filter, lod32: a.lod32, pbr_scale: a.terrain_pbr_scale, json: a.json, lod_fill: !a.no_lod_fill, heightfield: a.rt.on() }));
+    // here on; the object stages below wait per worldspace for its meshes. The lane reads the
+    // same input as every other stage (`prof`: without earlier LOD output).
+    let lane = (!a.no_terrain).then(|| crate::terrain_lane::TerrainLane::start(crate::terrain_lane::LaneArgs { profile: prof.clone(), out: out.clone(), worlds: worlds.clone(), seasons: a.seasons.clone(), mips: a.terrain_mips, filter: a.terrain_filter, lod32: a.lod32, pbr_scale: a.terrain_pbr_scale, json: a.json, lod_fill: !a.no_lod_fill, heightfield: a.rt.on() }));
     if a.texgen {
         let t = Instant::now();
         begin(a.json, "all", "texgen", None);
@@ -325,7 +395,7 @@ pub fn run(a: &Args) -> Result<()> {
         // textures by the TexGen rules), so no installed TexGen output is needed.
         let t = Instant::now();
         begin(a.json, "all", "texgen-stitched", None);
-        let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
+        let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.dyndolod_dir());
         let reuv = work.join("DynDOLOD_SSE_re-uv-miniatlas.txt");
         match lodforge_gpu::Gpu::shared().map_err(anyhow::Error::from).and_then(|gpu| crate::texgen_stitched::stitch_into(&p, gpu, &dyndolod, &out, Some(&reuv), a.materials.pbr(), a.lod_texture_tone == LodTextureTone::Dyndolod)) {
             Ok(m) => {
@@ -370,10 +440,13 @@ pub fn run(a: &Args) -> Result<()> {
     let mut undersides: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut mini_rows: Vec<lodforge_texgen::stitch::MiniAtlasRow> = Vec::new();
     let mut tree_billboards: Vec<String> = Vec::new();
+    // The mod the tree report lists as "resources": the profile's DynDOLOD Resources, whatever
+    // its folder is called.
+    let resources_mod = crate::lod_sources::resources_mod(&a.profile, None);
     if !a.no_objects {
         let t = Instant::now();
         begin(a.json, "all", "dyndolod-config", None);
-        let dir = a.dyn_opts.dyndolod_config.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD\Edit Scripts\DynDOLOD"));
+        let dir = a.dyn_opts.dyndolod_config.clone().unwrap_or_else(|| a.profile.dyndolod_config_dir());
         match crate::dyndolod_build::Config::load(&p, &dir, &a.dyn_opts.preset, a.dyn_opts.static_lod) {
             Ok(mut c) => {
                 c.windows = a.dyn_opts.windows;
@@ -403,7 +476,7 @@ pub fn run(a: &Args) -> Result<()> {
                     let selected: Vec<&lodforge_esp::Worldspace> = dyn_worlds.iter().filter(|w| worlds.iter().any(|n| n.eq_ignore_ascii_case(&w.editor_id))).collect();
                     let min_size = crate::lod_models::min_size(a.dyn_opts.lod_model_min_size.as_deref(), c.keep_levels);
                     let items = crate::lod_models::plan(&p, &c, &selected, &crate::lod_models::Policy { min_size, all: false });
-                    let cache = a.dyn_opts.lod_model_cache.clone().unwrap_or_else(|| out.parent().unwrap_or(&out).join(".lodforge-cache"));
+                    let cache = lod_model_cache(a);
                     let rep = crate::lod_models::generate(&p, &items, &out, Some(&cache), &lodforge_lodmodel::LEVELS);
                     // Discovery and the object LOD stage read them through the VFS.
                     own_output(&mut p, &out, &before)?;
@@ -441,12 +514,12 @@ pub fn run(a: &Args) -> Result<()> {
                         }
                     }
                 }
-                let flat = crate::dyndolod_build::with_resolver(&p, &c, |r| crate::dyndolod_build::flat_textures(&p, &c, r));
+                let flat = crate::dyndolod_build::with_resolver(&p, &c, |r| crate::dyndolod_build::flat_textures(&c, r));
                 tree_billboards = flat.iter().filter_map(|l| l.split('\t').next()).map(str::to_string).collect();
                 std::fs::create_dir_all(&work)?;
                 std::fs::write(work.join("LODGen_SSE_FlatTextures.txt"), flat.iter().map(|l| format!("{l}\r\n")).collect::<String>())?;
                 // TexGen's mini atlases (installed, or made by --texgen above) for the atlas maps.
-                let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
+                let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.dyndolod_dir());
                 // (LODFORGE_NO_MINIATLAS=1: left out, for A/B comparisons.)
                 if std::env::var_os("LODFORGE_NO_MINIATLAS").is_none() {
                     mini_rows = crate::texgen_stitched::miniatlas_rows(&p, &dyndolod, a.materials.pbr());
@@ -465,13 +538,10 @@ pub fn run(a: &Args) -> Result<()> {
     }
     // `--runtime lodforge`: load-order form ids -> plugin names for the instance files.
     let form_names = a.rt.on().then(|| std::sync::Arc::new(crate::instances::FormNames::new(&p)));
-    if a.rt.on() {
-        crate::instances::init_build_token(&out);
-    }
     // Runtime mode: the DynDOLOD.esm reference ids of the child-world copies, settled before the
     // object LOD stage writes the statics (the plugin stage below keeps them).
     let writes_plugins = !a.dyn_opts.no_plugins && !a.dyn_opts.static_lod && !(a.rt.on() && a.rt.runtime_no_dyndolod_plugins);
-    let mut copy_ids = (a.rt.on() && !a.no_objects).then(|| crate::dyndolod_build::child_copy_ids(&a.dyn_opts, writes_plugins, &out));
+    let mut copy_ids = (a.rt.on() && !a.no_objects).then(|| crate::dyndolod_build::child_copy_ids(&a.dyn_opts, writes_plugins, &out)).transpose()?;
     // Runtime mode: per worldspace, the export's large references -> `.bto` levels with a column.
     let mut large_columns: std::collections::HashMap<String, std::collections::HashMap<u32, u16>> = std::collections::HashMap::new();
     // Runtime mode: per worldspace, its export lines inside the bounds of a child worldspace that
@@ -514,13 +584,21 @@ pub fn run(a: &Args) -> Result<()> {
         };
         // Impostors without the runtime files: TexGen's tree candidates. (Runtime mode bakes them
         // after the export, for every tree the runtime draws; see `runtime-trees` below.)
-        let impostor_dir = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
+        let impostor_dir = a.dyndolod.clone().unwrap_or_else(|| a.profile.dyndolod_dir());
         if a.impostors && !a.rt.on() {
             step("impostors", None, &mut || crate::impostors::build_stage(&p, &impostor_dir, &out, world, &a.seasons, &a.impostor_opts, &std::collections::HashSet::new()).map(|_| ()));
         }
-        if !a.no_objects {
-            let Some(c) = &dyn_cfg else { continue };
-            let Some(ws) = dyn_worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(world)) else { continue };
+        // Leaving this block early (no DynDOLOD configuration, no such worldspace, a failed
+        // export) skips the object LOD of this worldspace only: the underside below is still
+        // made. Tree LOD is not (`objects_missing`): which trees it leaves out comes from the
+        // export, and an earlier build's object LOD may still be in the output.
+        let mut objects_missing = !a.no_objects;
+        'objects: {
+            if a.no_objects {
+                break 'objects;
+            }
+            let Some(c) = &dyn_cfg else { break 'objects };
+            let Some(ws) = dyn_worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(world)) else { break 'objects };
             let parent = ws.parent.and_then(|pid| dyn_worlds.iter().find(|w| w.form_id == pid));
             let seasons: Vec<lodforge_seasons::Season> = a.seasons.iter().filter_map(|s| crate::object_export::season_from_code(s)).collect();
             let export_dir = work.join(world);
@@ -552,7 +630,7 @@ pub fn run(a: &Args) -> Result<()> {
                         rt_bases = crate::instances::runtime_bases(c, &with, &we.seasons);
                     }
                     let s = &we.seasons[0];
-                    let rows = crate::tree_report::rows(&p, c, r, &with, &s.lines, &s.skipped, &a.profile.instance.join("mods"), "DynDOLOD Resources SE 3", &std::collections::HashMap::new());
+                    let rows = crate::tree_report::rows(&p, c, r, &with, &s.lines, &s.skipped, &a.profile.mods_dir(), &resources_mod, &std::collections::HashMap::new());
                     Ok((we, rows, floating.len()))
                 })?;
                 if a.rt.on() {
@@ -598,7 +676,7 @@ pub fn run(a: &Args) -> Result<()> {
                 let requests = crate::dyndolod_build::add_side_files(&p, c, &mut we);
                 linear.extend(we.seasons.iter().flat_map(|s| crate::pbr_linear::names_in(&s.alt_textures)));
                 if !mini_rows.is_empty() {
-                    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
+                    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.dyndolod_dir());
                     let has_row: std::collections::HashSet<String> = mini_rows.iter().map(|r| r.source.to_lowercase()).collect();
                     let per_season: Vec<Vec<lodforge_texgen::stitch::Atlas>> = requests.iter().map(|q| crate::texgen_stitched::mini_atlas_export(&p, &dyndolod, q, |t| has_row.contains(t))).collect();
                     std::fs::create_dir_all(&export_dir)?;
@@ -689,7 +767,7 @@ pub fn run(a: &Args) -> Result<()> {
                 let mut far_written: Vec<String> = Vec::new();
                 step("far-lod-models", None, &mut || {
                     let Some(we) = pending.as_mut() else { return Ok(()) };
-                    let cache = a.dyn_opts.lod_model_cache.clone().unwrap_or_else(|| out.parent().unwrap_or(&out).join(".lodforge-cache"));
+                    let cache = lod_model_cache(a);
                     let rep = crate::lod_models::far_from_lod0(&p, we, &out, Some(&cache));
                     if !a.json {
                         println!("  far LOD models from the LOD4 model: {} models, {} reference lines; {} failed", rep.written.len(), rep.lines, rep.failed.len());
@@ -731,6 +809,11 @@ pub fn run(a: &Args) -> Result<()> {
                 if !a.json {
                     println!("  {} reference lines, {} dynamic LOD references, atlas {} textures on {} page(s)", we.seasons[0].lines.len(), we.dynamic.len(), atlas.entries.len(), atlas.pages.len());
                 }
+                // References the export left out because their placement is not a number.
+                let non_finite = we.seasons[0].skipped.values().filter(|s| matches!(s, lodforge_dyndolod::export::Skip::NonFinite)).count();
+                if non_finite > 0 {
+                    eprintln!("  warning: {world}: {non_finite} references with a NaN or infinite position, rotation or scale got no LOD");
+                }
                 let skipped = we.seasons[0].skipped.iter().filter(|(_, s)| matches!(s, lodforge_dyndolod::export::Skip::ReferenceRule)).map(|(id, _)| *id);
                 // Tree LOD leaves out what the export keeps in object or dynamic LOD (tilted, large, child-world bounds).
                 if a.rt.on() {
@@ -752,20 +835,32 @@ pub fn run(a: &Args) -> Result<()> {
                 layout = Some(atlas);
                 Ok(())
             });
-            let Some(paths) = exports else { continue };
+            // (A failed export or atlas: no object LOD for this worldspace; its underside below
+            // is still made.)
+            let Some(paths) = exports else { break 'objects };
+            objects_missing = false;
             // The `...linear.dds` copies of the PBR diffuses the AltTextures name (shared by every
             // worldspace; each is written once).
             linear.retain(|n| !linear_done.contains(n));
             if a.materials.pbr() && !linear.is_empty() {
+                // One texture that cannot be made (a missing source) fails the stage but not the
+                // textures after it; what was tried is not tried again for the next worldspace.
+                let mut tried = false;
                 step("pbr-linear", None, &mut || {
                     let gpu = lodforge_gpu::Gpu::shared()?;
-                    let n = crate::pbr_linear::write(&p.vfs, &gpu, &linear, &out)?;
+                    let (written, not_written) = crate::pbr_linear::write_each(&p.vfs, &gpu, &linear, &out);
+                    tried = true;
                     if !a.json {
-                        println!("  {n} of {} PBR linear textures written", linear.len());
+                        println!("  {} of {} PBR linear textures written", written.len(), linear.len());
                     }
-                    Ok(())
+                    for (_, e) in not_written.iter().take(10) {
+                        eprintln!("  pbr-linear: {e}");
+                    }
+                    crate::pbr_linear::failures(&not_written)
                 });
-                linear_done.append(&mut linear);
+                if tried {
+                    linear_done.append(&mut linear);
+                }
             }
             if let Some(atlas) = &layout
                 && !atlas.pages.is_empty()
@@ -817,7 +912,9 @@ pub fn run(a: &Args) -> Result<()> {
             let dyndolod = dyn_cfg.as_ref().map(|c| c.dir.clone());
             let exclude = tree_exclude.remove(world).unwrap_or_default();
             let args = crate::tree_lod::Args { profile: a.profile.clone(), world: world.clone(), seasons: a.seasons.clone(), out: out.clone(), placeholder_billboards: None, golden: None, list_missing: false, dyndolod, exclude };
-            if dyn_cfg.as_ref().is_some_and(|c| c.ultra) {
+            if objects_missing {
+                step("trees", None, &mut || Err(anyhow::anyhow!("not made: this worldspace has no object LOD export, which says the trees to leave out")));
+            } else if dyn_cfg.as_ref().is_some_and(|c| c.ultra) {
                 // Ultra: the trees are in object LOD; empty lists switch the game's tree LOD off.
                 step("trees", None, &mut || crate::tree_lod::write_empty_lists(&p, &args));
             } else {
@@ -959,7 +1056,7 @@ pub fn run(a: &Args) -> Result<()> {
     }
     // Everything after this reads the terrain LOD through the VFS: the lane must be done.
     if let Some(l) = lane {
-        l.finish(&mut failed);
+        l.finish(failed);
     }
     if let Some(c) = &dyn_cfg {
         // The DynDOLOD stages read the build's own terrain LOD and plugins.
@@ -981,7 +1078,12 @@ pub fn run(a: &Args) -> Result<()> {
                     if a.materials.pbr() && !used.is_empty() {
                         let written = (|| -> Result<usize> {
                             let gpu = lodforge_gpu::Gpu::shared()?;
-                            crate::pbr_linear::write(&p.vfs, &gpu, &used, &out)
+                            let (written, not_written) = crate::pbr_linear::write_each(&p.vfs, &gpu, &used, &out);
+                            for (_, e) in not_written.iter().take(10) {
+                                eprintln!("  plugins: linear textures: {e}");
+                            }
+                            crate::pbr_linear::failures(&not_written)?;
+                            Ok(written.len())
                         })();
                         match written {
                             Ok(k) => {
@@ -1023,27 +1125,6 @@ pub fn run(a: &Args) -> Result<()> {
             }
         }
     }
-    if a.dyn_opts.work_dir.is_none() {
-        std::fs::remove_dir_all(&work).ok();
-    }
-    timing_log(&format!("{{\"event\":\"done\",\"ms\":{},\"failed\":{}}}", total.elapsed().as_millis(), failed.len()));
-    if a.json {
-        println!("{{\"event\":\"done\",\"ms\":{},\"failed\":{}}}", total.elapsed().as_millis(), failed.len());
-        if let Some(p) = &timing_path {
-            println!("{{\"event\":\"timing-log\",\"path\":\"{}\"}}", p.display().to_string().replace('\\', "\\\\"));
-        }
-    } else {
-        if let Some(p) = &timing_path {
-            println!("stage timings: {}", p.display());
-        }
-        println!("LODForge build finished in {:.1} s; {} failed stage(s)", total.elapsed().as_secs_f64(), failed.len());
-        for f in &failed {
-            println!("  {f}");
-        }
-    }
-    if !failed.is_empty() {
-        bail!("{} stage(s) failed", failed.len());
-    }
     Ok(())
 }
 
@@ -1061,7 +1142,7 @@ fn texgen_stage(a: &Args, p: &Profile, out: &std::path::Path) -> Result<()> {
     use crate::texgen_billboards as tg;
     let gpu = lodforge_gpu::Gpu::shared()?;
     let renderer = lodforge_texgen::Renderer::new(&gpu);
-    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
+    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.dyndolod_dir());
     let lo = &p.load_order;
     let bases = lodforge_dyndolod::bases::read_bases(lo)?;
     let max_scale = tg::max_ref_scales(lo)?;
@@ -1108,5 +1189,21 @@ fn object_lod_args(a: &Args, out: &std::path::Path, export: Vec<PathBuf>, flavor
         grass_flat: None,
         grass_density: None,
         runtime: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::modlist_with_enabled;
+
+    #[test]
+    fn enabling_a_mod_keeps_the_rest_of_the_list() {
+        let list = "# This file was automatically generated by Mod Organizer.\r\n+Top Mod\r\n-LODForge Output\r\n-Other\r\n*DLC: Dawnguard\r\n";
+        // On top (highest priority), the disabled line replaced, every other line kept.
+        assert_eq!(modlist_with_enabled(list, "LODForge Output").as_deref(), Some("# This file was automatically generated by Mod Organizer.\r\n+LODForge Output\r\n+Top Mod\r\n-Other\r\n*DLC: Dawnguard\r\n"));
+        // Already enabled: nothing to write.
+        assert_eq!(modlist_with_enabled("+LODForge Output\r\n+Top Mod\r\n", "LODForge Output"), None);
+        // A list of comments only gets the line at the end.
+        assert_eq!(modlist_with_enabled("# comment\r\n", "X").as_deref(), Some("# comment\r\n+X\r\n"));
     }
 }

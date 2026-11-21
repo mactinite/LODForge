@@ -101,6 +101,16 @@ impl Entry {
     }
 }
 
+/// A count that is stored in a `u16` (or that a `u16` indexes) must fit: `what` names it.
+pub(crate) fn fits_u16(n: usize, what: &'static str) -> Result<()> {
+    if n > usize::from(u16::MAX) { Err(Error::Invalid(what)) } else { Ok(()) }
+}
+
+/// A `str` field holds at most 65,535 bytes ([`Buf::str`] would cut a longer one short).
+pub(crate) fn fits_str(s: &str) -> Result<()> {
+    fits_u16(s.len(), "string longer than 65,535 bytes")
+}
+
 /// Little-endian byte writer.
 #[derive(Default)]
 pub struct Buf(pub Vec<u8>);
@@ -199,6 +209,20 @@ pub struct Common {
 }
 
 impl Common {
+    /// Checks what [`Common::chunks`] stores in 16 bits: the string lengths and the size of
+    /// `PLUG` (records index it with a `u16`, and 0xFFFF means "no plugin"). Every file's
+    /// `to_bytes` calls this, so a file that does not fit is an error and not a file whose
+    /// records name the wrong plugin.
+    pub fn validate(&self) -> Result<()> {
+        if self.plugins.len() >= usize::from(u16::MAX) {
+            return Err(Error::Invalid("more than 65,534 plugins in PLUG"));
+        }
+        for s in [&self.world, &self.season, &self.generator, &self.params, &self.token].into_iter().chain(&self.plugins) {
+            fits_str(s)?;
+        }
+        Ok(())
+    }
+
     pub fn chunks(&self) -> Vec<Chunk> {
         let mut w = Buf::default();
         w.str(&self.world);
@@ -283,6 +307,10 @@ pub fn write(kind: Kind, chunks: &[Chunk], mut sections: Vec<RawSection>, opts: 
         if (w[0].level, w[0].y, w[0].x) == (w[1].level, w[1].y, w[1].x) {
             return Err(Error::Invalid("two sections with the same key"));
         }
+    }
+    // Chunk and section sizes and the section count are stored in 32 bits.
+    if chunks.iter().any(|c| u32::try_from(c.data.len()).is_err()) || sections.iter().any(|s| u32::try_from(s.data.len()).is_err()) || u32::try_from(sections.len()).is_err() {
+        return Err(Error::Invalid("a chunk or section is larger than 4 GB"));
     }
     let mut out = Buf(vec![0u8; HEADER_SIZE]);
     let meta_offset = out.0.len() as u64;

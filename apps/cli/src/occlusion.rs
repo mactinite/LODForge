@@ -22,6 +22,9 @@ pub struct Args {
     pub instance: PathBuf,
     #[arg(long, default_value = "LODForge-DynDOLOD")]
     pub profile: String,
+    /// Game folder (contains Data\ and Skyrim.ccc). Defaults to `<instance>\Stock Game`.
+    #[arg(long)]
+    pub game: Option<PathBuf>,
     /// The worldspace DynDOLOD runs for; its child worldspaces follow unless --no-child-worlds.
     #[arg(long, default_value = "Tamriel")]
     pub world: String,
@@ -202,22 +205,28 @@ pub fn extend_load_order(p: &crate::profile::Profile, extra_plugins: &[PathBuf])
     Ok(LoadOrder::open(&names, |n| extra.get(n).cloned().or_else(|| p.vfs.loose_path(n).map(|q| q.to_owned())))?)
 }
 
-/// Localized strings of the load order's plugins (`strings\<plugin>_english.strings`), read
+/// Localized strings of the load order's plugins (`strings\<plugin>_<language>.strings`, the
+/// game's `sLanguage`; the English table where a plugin ships none for that language), read
 /// through the VFS once per plugin.
 pub struct Strings<'a> {
     read: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    language: String,
     tables: RefCell<HashMap<String, Option<Vec<u8>>>>,
 }
 
 impl<'a> Strings<'a> {
-    pub fn new(read: &'a dyn Fn(&str) -> Option<Vec<u8>>) -> Strings<'a> {
-        Strings { read, tables: RefCell::new(HashMap::new()) }
+    /// `language`: the game's language (`Profile::language`), any case.
+    pub fn new(read: &'a dyn Fn(&str) -> Option<Vec<u8>>, language: &str) -> Strings<'a> {
+        Strings { read, language: language.to_ascii_lowercase(), tables: RefCell::new(HashMap::new()) }
     }
 
     pub fn lookup(&self, plugin: &str, id: u32) -> Option<String> {
         let stem = plugin.rsplit_once('.').map_or(plugin, |s| s.0).to_ascii_lowercase();
         let mut tables = self.tables.borrow_mut();
-        let table = tables.entry(stem.clone()).or_insert_with(|| (self.read)(&format!("strings\\{stem}_english.strings")));
+        let table = tables.entry(stem.clone()).or_insert_with(|| {
+            let table = |language: &str| (self.read)(&format!("strings\\{stem}_{language}.strings"));
+            table(&self.language).or_else(|| (self.language != crate::profile::DEFAULT_LANGUAGE).then(|| table(crate::profile::DEFAULT_LANGUAGE)).flatten())
+        });
         occlusion::strings_lookup(table.as_deref()?, id)
     }
 }
@@ -306,10 +315,11 @@ fn select(lo: &LoadOrder, world: &lodforge_esp::Worldspace, setup: &occlusion::W
 /// Adds computed worldspaces to `pb` with the load order the plugin is written against: the
 /// cells are selected again from its winning records (a cell the computed set lacks is computed
 /// here, one it no longer selects is left out), so the result is the same as computing with `lo`.
-pub fn add_worlds(lo: &LoadOrder, read: &dyn Fn(&str) -> Option<Vec<u8>>, computed: &[ComputedWorld], params: Params, pb: &mut PluginBuilder) -> Result<Vec<(String, usize)>> {
+/// `language`: the game's language, for the names copied from localized plugins ([`Strings`]).
+pub fn add_worlds(lo: &LoadOrder, read: &dyn Fn(&str) -> Option<Vec<u8>>, language: &str, computed: &[ComputedWorld], params: Params, pb: &mut PluginBuilder) -> Result<Vec<(String, usize)>> {
     let worlds = lodforge_esp::scan_worldspaces(lo)?;
     let border = occlusion::border_regions(lo)?;
-    let strings = Strings::new(read);
+    let strings = Strings::new(read, language);
     let text = |p: &str, id: u32| strings.lookup(p, id);
     let model = model_for(params);
     let mut done = Vec::new();
@@ -390,7 +400,8 @@ fn show_map(c: (i32, i32), diff: usize, ours: &Tvdt, gold: &Tvdt, grid: &Grid) {
 }
 
 pub fn run(a: &Args) -> Result<()> {
-    let p = crate::profile::open(&a.instance, &a.profile, &a.instance.join("Stock Game"))?;
+    let game = a.game.clone().unwrap_or_else(|| a.instance.join("Stock Game"));
+    let p = crate::profile::open(&a.instance, &a.profile, &game)?;
     let extended;
     let lo = if a.extra_plugin.is_empty() {
         &p.load_order
@@ -412,7 +423,7 @@ pub fn run(a: &Args) -> Result<()> {
         None => Vec::new(),
     };
     let main_grid = occlusion::lod_settings(&read, &main.editor_id).unwrap_or(Grid::TAMRIEL);
-    let strings = Strings::new(&read);
+    let strings = Strings::new(&read, &p.language);
     let text = |pl: &str, id: u32| strings.lookup(pl, id);
     let params = Params { quality: a.quality, radius: a.radius, height: a.height };
     let model = model_for(params);
@@ -440,7 +451,7 @@ pub fn run(a: &Args) -> Result<()> {
         if is_main && let Some(b) = &a.terrain_bin {
             let g = read_terrain_bin(&std::fs::read(b).context("reading the terrain .bin")?);
             let gm: HashMap<(i32, i32), &LandCell> = g.iter().map(|c| ((c.x, c.y), c)).collect();
-            let same = setup.lands.iter().filter(|c| gm.get(&(c.x, c.y)).is_some_and(|g| g.water.to_bits() == c.water.to_bits() && g.vhgt[..4 + 33 * 33] == c.vhgt[..4 + 33 * 33])).count();
+            let same = setup.lands.iter().filter(|c| gm.get(&(c.x, c.y)).is_some_and(|g| g.water.to_bits() == c.water.to_bits() && g.vhgt.get(..4 + 33 * 33).is_some_and(|v| Some(v) == c.vhgt.get(..4 + 33 * 33)))).count();
             println!("terrain from the load order: {} cells, {same} identical to the golden .bin's {}", setup.lands.len(), g.len());
         }
         let golden = match &a.golden {
@@ -608,6 +619,10 @@ pub fn run(a: &Args) -> Result<()> {
                 continue;
             }
             let Some(m) = setup.map.mhdt(c.0, c.1) else { continue };
+            // A golden MHDT shorter than its offset is not comparable.
+            if g.len() < 4 || m.len() < 4 {
+                continue;
+            }
             n += 1;
             same += usize::from(&m == g);
             if m[..4] == g[..4] {
@@ -651,4 +666,37 @@ pub fn run(a: &Args) -> Result<()> {
         println!("wrote {} ({} bytes, {} worldspaces), masters {:?}", out.display(), bytes.len(), pb.worlds.len(), pl.header.masters);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `.strings` table with one string, id 7.
+    fn table(text: &str) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&(text.len() as u32 + 1).to_le_bytes());
+        t.extend_from_slice(&7u32.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(text.as_bytes());
+        t.push(0);
+        t
+    }
+
+    #[test]
+    fn strings_follow_the_game_language() {
+        let read = |path: &str| match path {
+            r"strings\skyrim_german.strings" => Some(table("Himmelsrand")),
+            r"strings\skyrim_english.strings" => Some(table("Skyrim")),
+            r"strings\dawnguard_english.strings" => Some(table("Dawnguard")),
+            _ => None,
+        };
+        let german = Strings::new(&read, "GERMAN");
+        assert_eq!(german.lookup("Skyrim.esm", 7).as_deref(), Some("Himmelsrand"));
+        // No table in that language: the English one.
+        assert_eq!(german.lookup("Dawnguard.esm", 7).as_deref(), Some("Dawnguard"));
+        assert_eq!(german.lookup("Other.esp", 7), None);
+        assert_eq!(Strings::new(&read, "english").lookup("Skyrim.esm", 7).as_deref(), Some("Skyrim"));
+    }
 }

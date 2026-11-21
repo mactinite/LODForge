@@ -1,19 +1,22 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Alert, Badge, Button, Card, Checkbox, Chip, Group, Radio, Select, SimpleGrid, Stack, Stepper, Switch, Text, TextInput, Title } from "@mantine/core";
 import { IconFolder, IconInfoCircle, IconRefresh } from "@tabler/icons-react";
 
-import { ProfileInfo, invoke } from "../backend";
+import { COMMANDS, ProfileInfo, invoke } from "../backend";
 import { Features } from "../components/Features";
 import { ImpactCard } from "../components/Impact";
 import { OptionControl } from "../components/OptionControl";
 import { LEVELS, Values, isRuntime, levelOf, optionByKey } from "../options";
-import { Output, Target } from "../state";
+import { Output, Target, outputReady } from "../state";
+
+/** How long the instance folder field rests before its profiles are listed (ms). */
+const PROFILES_DEBOUNCE_MS = 300;
 
 const SEASONS: Record<string, string> = { SPR: "Spring", SUM: "Summer", AUT: "Autumn", WIN: "Winter" };
 
 interface Props {
   target: Target;
-  setTarget: (t: Target) => void;
+  setTarget: (t: Target | ((p: Target) => Target)) => void;
   info: ProfileInfo | null;
   setInfo: (i: ProfileInfo | null) => void;
   values: Values;
@@ -33,33 +36,56 @@ export function Guided(p: Props) {
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState("");
 
-  const loadProfiles = async (instance: string) => {
-    if (!instance.trim()) return setProfiles([]);
-    try {
-      const list = await invoke<string[]>("list_profiles", { instance });
-      setProfiles(list);
-      if (!list.includes(target.profile) && list.length) p.setTarget({ ...target, instance, profile: list.includes("Default") ? "Default" : list[0] });
-      setError("");
-    } catch (e) {
-      setProfiles([]);
-      setError(String(e));
-    }
-  };
+  // The target as of the last render, for answers that arrive after it changed.
+  const latest = useRef(target);
+  latest.current = target;
+
+  // Lists the profiles once the folder field rests; an answer for a folder that is no longer
+  // the one in the field is dropped.
   useEffect(() => {
-    loadProfiles(target.instance);
+    const instance = target.instance;
+    if (!instance.trim()) return setProfiles([]);
+    let stale = false;
+    const timer = setTimeout(async () => {
+      try {
+        const list = await invoke<string[]>(COMMANDS.listProfiles, { instance });
+        if (stale) return;
+        setProfiles(list);
+        p.setTarget((t) => (t.instance === instance && list.length && !list.includes(t.profile) ? { ...t, profile: list.includes("Default") ? "Default" : list[0] } : t));
+        setError("");
+      } catch (e) {
+        if (stale) return;
+        setProfiles([]);
+        setError(String(e));
+      }
+    }, PROFILES_DEBOUNCE_MS);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target.instance]);
 
   const scan = async () => {
+    const { instance, profile } = target;
+    // The answer counts only while the fields still name what was scanned.
+    const current = () => latest.current.instance === instance && latest.current.profile === profile;
     setScanning(true);
     try {
-      const i = await invoke<ProfileInfo>("profile_info", { instance: target.instance, profile: target.profile });
-      p.setInfo(i);
-      p.setTarget({ ...target, worlds: target.worlds.filter((w) => i.worlds.includes(w)).length ? target.worlds.filter((w) => i.worlds.includes(w)) : i.worlds, seasons: target.seasons.filter((s) => i.seasons.includes(s)) });
-      setError("");
+      const i = await invoke<ProfileInfo>(COMMANDS.profileInfo, { instance, profile });
+      if (current()) {
+        p.setInfo(i);
+        p.setTarget((t) => {
+          const worlds = t.worlds.filter((w) => i.worlds.includes(w));
+          return { ...t, worlds: worlds.length ? worlds : i.worlds, seasons: t.seasons.filter((s) => i.seasons.includes(s)) };
+        });
+        setError("");
+      }
     } catch (e) {
-      p.setInfo(null);
-      setError(String(e));
+      if (current()) {
+        p.setInfo(null);
+        setError(String(e));
+      }
     }
     setScanning(false);
   };
@@ -70,7 +96,7 @@ export function Guided(p: Props) {
     const o = optionByKey(key);
     return o && (!o.when || o.when(values)) ? <OptionControl key={key} option={o} values={values} onChange={set} /> : null;
   };
-  const canNext = [!!info, target.worlds.length > 0, true, output.dest === "mo2" ? !!output.modName.trim() : !!output.folder.trim()];
+  const canNext = [!!info, target.worlds.length > 0, true, outputReady(output)];
 
   return (
     <Stack>

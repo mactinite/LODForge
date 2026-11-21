@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rayon::prelude::*;
 
-use lodforge_objlod::atlas_build::{AtlasEntry, AtlasLayout};
+use lodforge_objlod::atlas_build::AtlasLayout;
 use lodforge_objlod::atlas_map::AtlasMap;
 use lodforge_objlod::export::texture_key;
 use lodforge_objlod::material::SLSF2_GLOW_MAP;
@@ -77,7 +77,6 @@ pub struct PlanStats {
 
 struct KeyInfo {
     diffuse: String,
-    normal: String,
     glow: String,
     alpha: Option<u8>,
     usable: bool,
@@ -112,12 +111,11 @@ pub fn shape_key(textures: &[String], glow_map: bool, alpha: Option<(u16, u8)>) 
     if let Some(a) = suffix {
         key.push_str(&format!("={a}"));
     }
-    Some((key, KeyParts { diffuse: d, normal: n, glow: g, alpha: suffix }))
+    Some((key, KeyParts { diffuse: d, glow: g, alpha: suffix }))
 }
 
 pub struct KeyParts {
     pub diffuse: String,
-    pub normal: String,
     pub glow: String,
     pub alpha: Option<u8>,
 }
@@ -198,15 +196,15 @@ pub fn plan(p: &Profile, exports: &WorldExport, input: &PlanInput<'_>) -> (Atlas
                     if let Some(r) = sh.repeats.filter(|_| parts.glow.is_empty()) {
                         if r == (1, 1) {
                             // Inside one repeat once shifted: the ordinary tile.
-                            keys.entry(key).or_insert(KeyInfo { diffuse: parts.diffuse, normal: parts.normal, glow: String::new(), alpha: parts.alpha, usable: false, repeats: None }).usable = true;
+                            keys.entry(key).or_insert(KeyInfo { diffuse: parts.diffuse, glow: String::new(), alpha: parts.alpha, usable: false, repeats: None }).usable = true;
                         } else {
                             // One repeat tile per texture, holding the most repeats any shape needs.
-                            let e = repeat_max.entry(key).or_insert((KeyInfo { diffuse: parts.diffuse, normal: parts.normal, glow: String::new(), alpha: parts.alpha, usable: true, repeats: None }, (1, 1)));
+                            let e = repeat_max.entry(key).or_insert((KeyInfo { diffuse: parts.diffuse, glow: String::new(), alpha: parts.alpha, usable: true, repeats: None }, (1, 1)));
                             e.1 = (e.1.0.max(r.0), e.1.1.max(r.1));
                         }
                         continue;
                     }
-                    let e = keys.entry(key).or_insert(KeyInfo { diffuse: parts.diffuse, normal: parts.normal, glow: parts.glow, alpha: parts.alpha, usable: false, repeats: None });
+                    let e = keys.entry(key).or_insert(KeyInfo { diffuse: parts.diffuse, glow: parts.glow, alpha: parts.alpha, usable: false, repeats: None });
                     e.usable |= sh.fits;
                 }
             }
@@ -226,7 +224,7 @@ pub fn plan(p: &Profile, exports: &WorldExport, input: &PlanInput<'_>) -> (Atlas
         }
         if let Some(dest) = mini_sources.get(&k.diffuse) {
             let stem = dest.trim_end_matches(".dds");
-            chained.entry(format!("{dest},{stem}_n.dds")).or_insert(KeyInfo { diffuse: dest.clone(), normal: format!("{stem}_n.dds"), glow: String::new(), alpha: None, usable: true, repeats: None });
+            chained.entry(format!("{dest},{stem}_n.dds")).or_insert(KeyInfo { diffuse: dest.clone(), glow: String::new(), alpha: None, usable: true, repeats: None });
         }
     }
     keys.extend(chained);
@@ -280,7 +278,6 @@ pub fn plan(p: &Profile, exports: &WorldExport, input: &PlanInput<'_>) -> (Atlas
         } else {
             main.push((key.clone(), tw, th));
         }
-        let _ = &k.normal;
     }
     for b in input.billboards {
         let d = texture_key(b);
@@ -313,7 +310,6 @@ pub fn plan(p: &Profile, exports: &WorldExport, input: &PlanInput<'_>) -> (Atlas
         layout.tones = far_lod_tones(p, exports, &alts, |m| loaded.get(m).map(|shapes| shapes.iter().map(|s| (s.index, s.name.clone(), s.textures.clone(), s.vc)).collect()), out, strength);
         stats.matched = layout.tones.len();
     }
-    let _ = AtlasEntry { texture: String::new(), width: 0, height: 0, x: 0, y: 0, page: 0 };
     (layout, stats)
 }
 
@@ -418,7 +414,7 @@ fn mean_color(p: &Profile, path: &str) -> Option<[f32; 3]> {
     let img = lodforge_dds::decode(&bytes, &info, level).ok()?;
     let (mut sum, mut n) = ([0f64; 3], 0f64);
     for px in img.rgba.chunks_exact(4) {
-        if px[3] < 128 {
+        if px[3] < crate::object_atlas::ALPHA_THRESHOLD {
             continue;
         }
         for c in 0..3 {

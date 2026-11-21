@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use lodforge_esp::record::{FLAG_COMPRESSED, Sig};
+use lodforge_esp::record::FLAG_COMPRESSED;
 use lodforge_esp::{Entries, Entry, LoadOrder, RecordRef, fields};
 
 /// A subrecord whose data holds form ids at the given positions.
@@ -25,7 +25,8 @@ fn schema(record: &[u8; 4], field: &[u8; 4]) -> Option<Ids> {
     match (record, field) {
         (b"CELL", b"XCLR") => Some(Ids::List),
         (b"CELL", b"XCWT" | b"XOWN" | b"LTMP" | b"XLCN" | b"XEZN" | b"XCMO" | b"XCIM" | b"XCAS" | b"XCCM" | b"XILL") => Some(Ids::One),
-        (b"WRLD", b"XLCN" | b"WNAM" | b"CNAM" | b"NAM2" | b"NAM3" | b"ZNAM" | b"XEZN" | b"INAM" | b"XLTW") => Some(Ids::One),
+        // LTMP: the worldspace's interior lighting template (xEdit `wbFormIDCk(LTMP, 'Interior Lighting', [LGTM])`).
+        (b"WRLD", b"XLCN" | b"WNAM" | b"CNAM" | b"NAM2" | b"NAM3" | b"ZNAM" | b"XEZN" | b"INAM" | b"XLTW" | b"LTMP") => Some(Ids::One),
         (b"WRLD", b"RNAM") => Some(Ids::Rnam),
         (b"REFR", b"NAME" | b"XLRL" | b"XEMI" | b"XOWN" | b"XLCN" | b"XLIB" | b"XEZN" | b"XMBR" | b"XLTW" | b"INAM" | b"XCZC" | b"XATR") => Some(Ids::One),
         (b"REFR", b"XESP" | b"XTEL" | b"XNDP" | b"XPWR") => Some(Ids::At(0)),
@@ -73,6 +74,42 @@ pub const NEW: u32 = 0xFF00_0000;
 /// Marker for form ids of records the companion master defines ([`PluginBuilder::companion`],
 /// DynDOLOD.esm for DynDOLOD.esp): `COMPANION | object id`.
 pub const COMPANION: u32 = 0xFD00_0000;
+
+// The markers live in the form id's load-order byte, so they must not be a byte a loaded plugin
+// can have: full plugins take 0x00 up to `MAX_FULL_PLUGINS - 1` and light plugins share 0xFE.
+// That is why `lodforge_esp::LoadOrder` stops one full plugin short of the game's 254: byte 0xFD
+// is `COMPANION` here (and `childworld::COPY_ID_BASE`, a different id space that never reaches a
+// record). Lifting the cap needs form ids that carry their kind out of band.
+const _: () = {
+    let full_bytes = lodforge_esp::load_order::MAX_FULL_PLUGINS;
+    assert!(COMPANION >> 24 >= full_bytes && COMPANION >> 24 != LIGHT_BYTE);
+    assert!(NEW >> 24 >= full_bytes && NEW >> 24 != LIGHT_BYTE);
+    assert!(NEW != COMPANION);
+};
+
+/// Load-order byte of every light plugin's form ids (`FE LLL OOO`).
+pub const LIGHT_BYTE: u32 = 0xFE;
+/// Object id of a full plugin's form id.
+pub const FULL_OBJECT_MASK: u32 = 0x00FF_FFFF;
+/// Object id of a light plugin's form id.
+pub const LIGHT_OBJECT_MASK: u32 = 0x0000_0FFF;
+
+/// The object id of a load-order form id inside its defining plugin: 12 bits for a light
+/// plugin's record, 24 bits otherwise.
+pub fn local_id(form_id: u32) -> u32 {
+    if form_id >> 24 == LIGHT_BYTE { form_id & LIGHT_OBJECT_MASK } else { form_id & FULL_OBJECT_MASK }
+}
+
+/// The exterior cell of a world position.
+pub fn cell_of(position: [f32; 3]) -> (i32, i32) {
+    ((position[0] / 4096.0).floor() as i32, (position[1] / 4096.0).floor() as i32)
+}
+
+/// A plugin file name as DynDOLOD's EditorIDs spell it: lower case, letters and digits only
+/// (`JKs Skyrim.esp` -> `jksskyrimesp`).
+pub fn plugin_tag(plugin: &str) -> String {
+    plugin.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
 
 impl Rec {
     pub fn new(sig: &[u8; 4], flags: u32, form_id: u32) -> Rec {
@@ -205,7 +242,26 @@ pub struct Previous {
 type PrevRecord = ([u8; 4], u32, String, String);
 
 impl Previous {
+    /// Reads what it can: a group or record the file cuts short, or a record that does not
+    /// decompress, ends or skips that part without a word. Use [`Previous::read_checked`] where
+    /// a partial id map must not pass for a whole one.
     pub fn read(bytes: &[u8]) -> Option<Previous> {
+        Previous::read_with_damage(bytes).map(|(prev, _)| prev)
+    }
+
+    /// As [`Previous::read`], but a damaged plugin is an error (what is wrong and where), not a
+    /// shorter id map: records behind the damage would otherwise get new form ids on the next
+    /// build, which rolling updates exist to prevent.
+    pub fn read_checked(bytes: &[u8]) -> Result<Previous, String> {
+        match Previous::read_with_damage(bytes) {
+            None => Err("not a plugin (no TES4 header)".into()),
+            Some((_, Some(damage))) => Err(damage),
+            Some((prev, None)) => Ok(prev),
+        }
+    }
+
+    /// The records that could be read and the first damage found, if any.
+    fn read_with_damage(bytes: &[u8]) -> Option<(Previous, Option<String>)> {
         if bytes.len() < 24 || &bytes[..4] != b"TES4" {
             return None;
         }
@@ -221,12 +277,25 @@ impl Previous {
                 _ => {}
             }
         }
-        fn walk(es: Entries<'_>, masters: u32, out: &mut Vec<PrevRecord>) {
-            for e in es.flatten() {
+        fn walk(es: Entries<'_>, masters: u32, out: &mut Vec<PrevRecord>, damage: &mut Option<String>) {
+            for e in es {
+                let e = match e {
+                    Ok(e) => e,
+                    Err(err) => {
+                        damage.get_or_insert_with(|| err.to_string());
+                        continue;
+                    }
+                };
                 match e {
-                    Entry::Group(g) => walk(g.entries(), masters, out),
+                    Entry::Group(g) => walk(g.entries(), masters, out, damage),
                     Entry::Record(r) if r.form_id >> 24 == masters => {
-                        let Ok(data) = r.data() else { continue };
+                        let data = match r.data() {
+                            Ok(data) => data,
+                            Err(err) => {
+                                damage.get_or_insert_with(|| err.to_string());
+                                continue;
+                            }
+                        };
                         let (mut edid, mut modl) = (String::new(), String::new());
                         for f in fields(&data) {
                             match &f.sig.0 {
@@ -235,14 +304,15 @@ impl Previous {
                                 _ => {}
                             }
                         }
-                        out.push((r.sig.0, r.form_id & 0x00FF_FFFF, edid, modl));
+                        out.push((r.sig.0, r.form_id & FULL_OBJECT_MASK, edid, modl));
                     }
                     Entry::Record(_) => {}
                 }
             }
         }
         let mut recs = Vec::new();
-        walk(Entries::new(body, 24 + size), masters, &mut recs);
+        let mut damage = None;
+        walk(Entries::new(body, 24 + size), masters, &mut recs, &mut damage);
         for (sig, id, edid, modl) in &recs {
             if sig == b"KYWD" && *id == 0x910 {
                 prev.token = Some(edid.clone()).filter(|t| !t.is_empty());
@@ -256,7 +326,7 @@ impl Previous {
             prev.ids.entry(record_key(sig, edid, model)).or_default().push_back(*id);
             prev.records += 1;
         }
-        Some(prev)
+        Some((prev, damage))
     }
 }
 
@@ -324,7 +394,7 @@ impl PluginBuilder {
         let masters: Vec<usize> = needed.into_iter().collect();
         let companion = self.companion.as_deref().filter(|_| uses_companion);
         // The companion master goes after the master-flagged plugins, as it loads.
-        let companion_pos = masters.iter().take_while(|&&i| lo.plugins[i].plugin.header.flags & 1 != 0).count() as u32;
+        let companion_pos = masters.iter().take_while(|&&i| lo.plugins[i].plugin.header.is_master_flagged()).count() as u32;
         let self_index = masters.len() as u32 + u32::from(companion.is_some());
         let pos: HashMap<usize, u32> = masters.iter().enumerate().map(|(k, &i)| (i, k as u32 + u32::from(companion.is_some() && k as u32 >= companion_pos))).collect();
         let local = |id: u32| -> u32 {
@@ -339,7 +409,7 @@ impl PluginBuilder {
             }
             let Some(&i) = owners.get(&owner_key(id)) else { return 0 };
             let m = pos[&i];
-            if id >> 24 == 0xFE { (m << 24) | (id & 0xFFF) } else { (m << 24) | (id & 0x00FF_FFFF) }
+            (m << 24) | local_id(id)
         };
         let rec_bytes = |r: &Rec| -> Vec<u8> {
             let mut data = Vec::new();
@@ -426,7 +496,7 @@ impl PluginBuilder {
                 }
                 top.extend(group_bytes(wid.to_le_bytes(), 1, &children));
                 count += 1;
-                fix_ofst(&mut top[world_start..]);
+                fix_ofst(&mut top, world_start);
             }
             body.extend(group_bytes(*b"WRLD", 0, &top));
             count += 1;
@@ -479,20 +549,59 @@ impl PluginBuilder {
 
 /// Rewrites a WRLD record's OFST (offset data) for this file, as xEdit does when saving: one u32
 /// per cell of the NAM0..NAM9 rectangle (row-major from the south-west cell), the offset of that
-/// cell's CELL record from the start of the WRLD record, 0 for cells not in the file. `bytes`
-/// starts with the (uncompressed) WRLD record, followed by its children group.
-fn fix_ofst(bytes: &mut [u8]) {
-    let rd = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-    let size = rd(bytes, 4) as usize;
+/// cell's CELL record from the start of the WRLD record, 0 for cells not in the file. The WRLD
+/// record starts at `top[start]` and its children group runs to the end of `top`.
+///
+/// The WRLD record may be compressed (a copied override keeps its source's flag) and its OFST may
+/// be longer than 65,535 bytes (written behind an `XXXX` size): the field is read and patched in
+/// the record's uncompressed data either way. For a compressed record the offsets depend on the
+/// record's own compressed length, which depends on the offsets: the record is compressed again
+/// until its length settles.
+///
+/// The table written is always the one computed for the record length written. Should the
+/// length not settle within [`OFST_ROUNDS`] (not seen; lengths could in principle alternate), the
+/// WRLD record is written uncompressed with its compressed flag cleared: an uncompressed record's
+/// length does not depend on the table, and the game reads either form of a record (the flag is
+/// per record, and uncompressed WRLD overrides are what most plugins hold).
+fn fix_ofst(top: &mut Vec<u8>, start: usize) {
+    fix_ofst_rounds(top, start, OFST_ROUNDS)
+}
+
+/// [`fix_ofst`] with the number of compression rounds to try (0: straight to the uncompressed
+/// fallback; for tests).
+fn fix_ofst_rounds(top: &mut Vec<u8>, start: usize, rounds: usize) {
+    let rd =|b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let size = rd(top, start + 4) as usize;
+    let compressed = rd(top, start + 8) & FLAG_COMPRESSED != 0;
+    let body = start + HEADER_LEN;
+    let mut data = if compressed {
+        let mut d = Vec::new();
+        if size < 4 || std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&top[body + 4..body + size]), &mut d).is_err() {
+            return;
+        }
+        d
+    } else {
+        top[body..body + size].to_vec()
+    };
     let (mut nam0, mut nam9, mut ofst) = (None, None, None);
-    let mut o = 24;
-    while o + 6 <= 24 + size {
-        let sig = &bytes[o..o + 4];
-        let n = u16::from_le_bytes([bytes[o + 4], bytes[o + 5]]) as usize;
+    let mut o = 0;
+    let mut long_size = None;
+    while o + 6 <= data.len() {
+        let sig = &data[o..o + 4];
+        let short = u16::from_le_bytes([data[o + 4], data[o + 5]]) as usize;
+        if sig == b"XXXX" && short == 4 && o + 10 <= data.len() {
+            long_size = Some(rd(&data, o + 6) as usize);
+            o += 10;
+            continue;
+        }
+        let n = long_size.take().unwrap_or(short);
+        if o + 6 + n > data.len() {
+            break;
+        }
         let f32_at = |b: &[u8], k: usize| f32::from_le_bytes(b[k..k + 4].try_into().unwrap());
         match sig {
-            b"NAM0" if n >= 8 => nam0 = Some(((f32_at(bytes, o + 6) / 4096.0).round() as i32, (f32_at(bytes, o + 10) / 4096.0).round() as i32)),
-            b"NAM9" if n >= 8 => nam9 = Some(((f32_at(bytes, o + 6) / 4096.0).round() as i32, (f32_at(bytes, o + 10) / 4096.0).round() as i32)),
+            b"NAM0" if n >= 8 => nam0 = Some(((f32_at(&data, o + 6) / CELL_UNITS).round() as i32, (f32_at(&data, o + 10) / CELL_UNITS).round() as i32)),
+            b"NAM9" if n >= 8 => nam9 = Some(((f32_at(&data, o + 6) / CELL_UNITS).round() as i32, (f32_at(&data, o + 10) / CELL_UNITS).round() as i32)),
             b"OFST" => ofst = Some((o + 6, n)),
             _ => {}
         }
@@ -500,6 +609,7 @@ fn fix_ofst(bytes: &mut [u8]) {
     }
     let (Some((x0, y0)), Some((x1, _)), Some((at, len))) = (nam0, nam9, ofst) else { return };
     let width = (x1 - x0 + 1).max(0) as usize;
+    // CELL records with their offset from the end of the WRLD record.
     let mut cells: Vec<((i32, i32), usize)> = Vec::new();
     fn walk(b: &[u8], mut o: usize, end: usize, out: &mut Vec<((i32, i32), usize)>) {
         while o + 24 <= end {
@@ -515,7 +625,7 @@ fn fix_ofst(bytes: &mut [u8]) {
                 let unpacked;
                 let data = if flags & FLAG_COMPRESSED != 0 {
                     let mut d = Vec::new();
-                    std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&raw[4..]), &mut d).ok();
+                    std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(raw.get(4..).unwrap_or_default()), &mut d).ok();
                     unpacked = d;
                     &unpacked[..]
                 } else {
@@ -535,18 +645,57 @@ fn fix_ofst(bytes: &mut [u8]) {
             o += 24 + size;
         }
     }
-    walk(bytes, 24 + size, bytes.len(), &mut cells);
-    bytes[at..at + len].fill(0);
-    for ((x, y), pos) in cells {
-        if x < x0 || y < y0 || x > x1 {
-            continue;
-        }
-        let k = ((y - y0) as usize * width + (x - x0) as usize) * 4;
-        if k + 4 <= len {
-            bytes[at + k..at + k + 4].copy_from_slice(&(pos as u32).to_le_bytes());
-        }
+    let children = body + size;
+    walk(top, children, top.len(), &mut cells);
+    for c in &mut cells {
+        c.1 -= children;
     }
+    // Writes the table for a WRLD record of `record_len` bytes (header included).
+    let fill = |data: &mut [u8], record_len: usize| {
+        data[at..at + len].fill(0);
+        for &((x, y), rel) in &cells {
+            if x < x0 || y < y0 || x > x1 {
+                continue;
+            }
+            let k = ((y - y0) as usize * width + (x - x0) as usize) * 4;
+            if k + 4 <= len {
+                data[at + k..at + k + 4].copy_from_slice(&((record_len + rel) as u32).to_le_bytes());
+            }
+        }
+    };
+    if !compressed {
+        fill(&mut data, HEADER_LEN + size);
+        top[body..children].copy_from_slice(&data);
+        return;
+    }
+    let mut packed_len = size;
+    for _ in 0..rounds {
+        fill(&mut data, HEADER_LEN + packed_len);
+        let packed = compress_record(&data);
+        if packed.len() == packed_len {
+            // The table inside `packed` was computed for exactly this length.
+            top[start + 4..start + 8].copy_from_slice(&(packed.len() as u32).to_le_bytes());
+            top.splice(body..children, packed);
+            return;
+        }
+        packed_len = packed.len();
+    }
+    // Not settled: uncompressed, with the table for the uncompressed length.
+    let plain_len = HEADER_LEN + data.len();
+    fill(&mut data, plain_len);
+    let flags = rd(top, start + 8) & !FLAG_COMPRESSED;
+    top[start + 8..start + 12].copy_from_slice(&flags.to_le_bytes());
+    top[start + 4..start + 8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    top.splice(body..children, data);
 }
+
+/// Record and group header size.
+const HEADER_LEN: usize = lodforge_esp::record::HEADER_LEN;
+/// Game units of a cell side.
+const CELL_UNITS: f32 = 4096.0;
+/// Most compression rounds [`fix_ofst`] spends on a compressed WRLD record before it writes the
+/// record uncompressed (two or three settle it in practice).
+const OFST_ROUNDS: usize = 16;
 
 fn zstring(s: &str) -> Vec<u8> {
     let mut v: Vec<u8> = s.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
@@ -618,14 +767,107 @@ fn group_bytes(label: [u8; 4], group_type: i32, body: &[u8]) -> Vec<u8> {
     v
 }
 
-/// `Sig` helper for callers.
-pub fn sig(s: &[u8; 4]) -> Sig {
-    Sig(*s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OFST of a written WRLD record names the CELL records of the file, whether the record is
+    /// compressed or not and whether the field needs an `XXXX` size or not.
+    #[test]
+    fn ofst_points_at_the_cells_as_written() {
+        let empty = LoadOrder::open(&[], |_| None).unwrap();
+        for compressed in [false, true] {
+            for (x1, y1) in [(1i32, 1i32), (127, 128)] {
+                let corner = |x: i32, y: i32| [(x as f32 * 4096.0).to_le_bytes(), (y as f32 * 4096.0).to_le_bytes()].concat();
+                let width = (x1 + 1) as usize;
+                let ofst_len = width * (y1 + 1) as usize * 4;
+                // Stale offsets, as a record copied from another plugin carries them.
+                let world = Rec::new(b"WRLD", if compressed { FLAG_COMPRESSED } else { 0 }, NEW | 0x801)
+                    .field(b"EDID", b"TestWorld\0".to_vec())
+                    .field(b"NAM0", corner(0, 0))
+                    .field(b"NAM9", corner(x1, y1))
+                    .field(b"OFST", vec![0xAB; ofst_len]);
+                let cell = |id: u32, x: i32, y: i32| CellContent {
+                    grid: (x, y),
+                    cell: Rec::new(b"CELL", if compressed { FLAG_COMPRESSED } else { 0 }, NEW | id).field(b"XCLC", [x.to_le_bytes(), y.to_le_bytes(), [0u8; 4]].concat()),
+                    temporary: Vec::new(),
+                };
+                let mut pb = PluginBuilder::new(0x900);
+                pb.worlds.push(WorldContent { world, persistent_cell: None, persistent: Vec::new(), cells: vec![cell(0x802, 1, 0), cell(0x803, 0, 1)] });
+                let bytes = pb.write(&empty);
+                let header_len = 24 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+                let Some(Ok(Entry::Group(top))) = Entries::new(&bytes[header_len..], header_len).next() else { panic!("no WRLD group") };
+                let Some(Ok(Entry::Record(w))) = top.entries().next() else { panic!("no WRLD record") };
+                assert_eq!(w.is_compressed(), compressed);
+                let data = w.data().unwrap();
+                let ofst = fields(&data).find(|f| &f.sig.0 == b"OFST").unwrap().data.to_vec();
+                assert_eq!(ofst.len(), ofst_len, "compressed {compressed}, {x1} x {y1}");
+                let at = |x: usize, y: usize| u32::from_le_bytes(ofst[(y * width + x) * 4..][..4].try_into().unwrap()) as usize;
+                for (x, y, id) in [(1usize, 0usize, 0x802u32), (0, 1, 0x803)] {
+                    let o = w.offset + at(x, y);
+                    assert_eq!(&bytes[o..o + 4], b"CELL", "compressed {compressed}, {x1} x {y1}, cell {x},{y}");
+                    assert_eq!(u32::from_le_bytes(bytes[o + 12..o + 16].try_into().unwrap()) & 0x00FF_FFFF, id);
+                }
+                assert_eq!(at(0, 0), 0, "a cell that is not in the file");
+                assert_eq!(ofst.iter().filter(|&&b| b != 0).count() > 0, true);
+            }
+        }
+    }
+
+    /// A compressed WRLD whose length does not settle is written uncompressed, and its table is
+    /// the one for that length (forced here with zero compression rounds).
+    #[test]
+    fn ofst_falls_back_to_an_uncompressed_record_with_a_consistent_table() {
+        let empty = LoadOrder::open(&[], |_| None).unwrap();
+        let corner = |x: i32, y: i32| [(x as f32 * 4096.0).to_le_bytes(), (y as f32 * 4096.0).to_le_bytes()].concat();
+        let world = Rec::new(b"WRLD", FLAG_COMPRESSED, NEW | 0x801).field(b"EDID", b"TestWorld\0".to_vec()).field(b"NAM0", corner(0, 0)).field(b"NAM9", corner(1, 1)).field(b"OFST", vec![0xAB; 16]);
+        let cell = |id: u32, x: i32, y: i32| CellContent { grid: (x, y), cell: Rec::new(b"CELL", FLAG_COMPRESSED, NEW | id).field(b"XCLC", [x.to_le_bytes(), y.to_le_bytes(), [0u8; 4]].concat()), temporary: Vec::new() };
+        let mut pb = PluginBuilder::new(0x900);
+        pb.worlds.push(WorldContent { world, persistent_cell: None, persistent: Vec::new(), cells: vec![cell(0x802, 1, 0), cell(0x803, 0, 1)] });
+        let bytes = pb.write(&empty);
+        // The body of the top WRLD group: the WRLD record, then its children group.
+        let header_len = 24 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let mut top = bytes[header_len + 24..].to_vec();
+        fix_ofst_rounds(&mut top, 0, 0);
+        let Some(Ok(Entry::Record(w))) = Entries::new(&top, 0).next() else { panic!("no WRLD record") };
+        assert!(!w.is_compressed());
+        let data = w.data().unwrap();
+        let ofst = fields(&data).find(|f| &f.sig.0 == b"OFST").unwrap().data.to_vec();
+        let at = |x: usize, y: usize| u32::from_le_bytes(ofst[(y * 2 + x) * 4..][..4].try_into().unwrap()) as usize;
+        for (x, y, id) in [(1usize, 0usize, 0x802u32), (0, 1, 0x803)] {
+            let o = at(x, y);
+            assert_eq!(&top[o..o + 4], b"CELL");
+            assert_eq!(u32::from_le_bytes(top[o + 12..o + 16].try_into().unwrap()) & 0x00FF_FFFF, id);
+        }
+        assert_eq!((at(0, 0), at(1, 1)), (0, 0));
+        // The records behind the WRLD still parse: the children group follows it directly.
+        assert_eq!(Entries::new(&top, 0).filter(|e| e.is_ok()).count(), 2);
+    }
+
+    #[test]
+    fn a_damaged_earlier_plugin_is_reported_not_shortened() {
+        let empty = LoadOrder::open(&[], |_| None).unwrap();
+        let mut pb = PluginBuilder::new(0x900);
+        for n in 0..4u32 {
+            pb.add(Rec::new(b"STAT", 0, NEW | (0x800 + n)).field(b"EDID", format!("Rock{n}\0").into_bytes()));
+        }
+        let bytes = pb.write(&empty);
+        let whole = Previous::read_checked(&bytes).unwrap();
+        assert_eq!(whole.records, 4);
+        // The last record cut short: the lenient reader keeps what is in front of it.
+        let cut = &bytes[..bytes.len() - 5];
+        assert!(Previous::read(cut).is_some());
+        assert!(Previous::read_checked(cut).is_err());
+        assert!(Previous::read_checked(b"not a plugin").is_err());
+    }
+
+    #[test]
+    fn form_id_helpers() {
+        assert_eq!(local_id(0x0501_2345), 0x01_2345);
+        assert_eq!(local_id(0xFE03_EA5F), 0xA5F);
+        assert_eq!(cell_of([-1.0, 4096.0, 7.0]), (-1, 1));
+        assert_eq!(plugin_tag("JKs Skyrim.esp"), "jksskyrimesp");
+    }
 
     #[test]
     fn esm_onam_registers_only_temporary_overrides_in_master_id_space() {

@@ -54,9 +54,39 @@ pub fn is_landscape(stem: &str) -> bool {
 
 /// Writes every requested `...linear.dds` from its `....dds` source into `out`.
 /// Missing or invalid requested sources are errors, not successful partial output.
+#[cfg(test)]
 pub fn write(vfs: &Vfs, gpu: &Gpu, names: &BTreeSet<String>, out: &Path) -> Result<usize> {
-    let mut n = 0;
+    let (written, failed) = write_each(vfs, gpu, names, out);
+    failures(&failed)?;
+    Ok(written.len())
+}
+
+/// The error for the textures [`write_each`] could not write (`Ok` without any).
+pub fn failures(failed: &[(String, String)]) -> Result<()> {
+    match failed.first() {
+        None => Ok(()),
+        Some((_, first)) => anyhow::bail!("{} linear texture(s) not written; first: {first}", failed.len()),
+    }
+}
+
+/// [`write`] texture by texture: one that cannot be made does not stop the others. Returns the
+/// names written and, for the rest, (name, error).
+pub fn write_each(vfs: &Vfs, gpu: &Gpu, names: &BTreeSet<String>, out: &Path) -> (BTreeSet<String>, Vec<(String, String)>) {
+    let mut written = BTreeSet::new();
+    let mut failed = Vec::new();
     for name in names {
+        match write_one(vfs, gpu, name, out) {
+            Ok(()) => {
+                written.insert(name.clone());
+            }
+            Err(e) => failed.push((name.clone(), format!("{e:#}"))),
+        }
+    }
+    (written, failed)
+}
+
+fn write_one(vfs: &Vfs, gpu: &Gpu, name: &str, out: &Path) -> Result<()> {
+    {
         let stem = name
             .strip_suffix("linear.dds")
             .with_context(|| format!("invalid linear texture name: {name}"))?;
@@ -88,9 +118,8 @@ pub fn write(vfs: &Vfs, gpu: &Gpu, names: &BTreeSet<String>, out: &Path) -> Resu
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(&path, dds)?;
-        n += 1;
     }
-    Ok(n)
+    Ok(())
 }
 
 /// The `...linear.dds` textures named in AltTextures text.
@@ -119,6 +148,13 @@ mod tests {
             names.into_iter().collect::<Vec<_>>(),
             vec!["textures\\pbr\\a\\blinear.dds".to_string()]
         );
+    }
+
+    #[test]
+    fn failures_are_listed_not_swallowed() {
+        assert!(failures(&[]).is_ok());
+        let e = failures(&[("a".into(), "missing source a".into()), ("b".into(), "x".into())]).unwrap_err().to_string();
+        assert!(e.contains("2 linear texture(s)") && e.contains("missing source a"), "{e}");
     }
 
     #[test]

@@ -6,16 +6,19 @@
 //! and `LodGrid.cs`), adapted to a south-west cell without a stride (the xLODGen export carries
 //! only `CellSW`; then the inside test has no north-east bound, as in the xEdit writer).
 
-/// Object LOD levels: the block edge length in cells.
-pub const LEVELS: [i32; 4] = [4, 8, 16, 32];
+/// Object LOD levels: the block edge length in cells (the terrain LOD levels, one definition).
+pub use lodforge_btr::settings::LEVELS;
+/// Index of a level in [`LEVELS`], `None` for any other value.
+pub use lodforge_btr::settings::level_index_checked;
 
-/// Index of a level in [`LEVELS`] (4 -> 0, 8 -> 1, 16 -> 2, 32 -> 3); other values map to 0.
+/// Index of a level in [`LEVELS`] (4 -> 0, 8 -> 1, 16 -> 2, 32 -> 3); other values map to 0
+/// (see [`level_index_checked`]).
 pub fn level_index(level: i32) -> usize {
-    LEVELS.iter().position(|&l| l == level).unwrap_or(0)
+    level_index_checked(level).unwrap_or(0)
 }
 
 /// One cell is 4096 game units.
-pub const CELL_UNITS: f32 = 4096.0;
+pub use lodforge_btr::input::CELL_UNITS;
 
 /// Cell of a world position (floor division, so negative coordinates land in the right cell).
 pub fn cell_of(x: f32, y: f32) -> (i32, i32) {

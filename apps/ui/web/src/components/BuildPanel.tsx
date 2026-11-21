@@ -1,21 +1,34 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Alert, Badge, Box, Button, Card, Group, Loader, Progress, ScrollArea, SegmentedControl, Stack, Table, Tabs, Text, Title } from "@mantine/core";
 import { BarChart } from "@mantine/charts";
 import { IconAlertTriangle, IconCheck, IconPlayerStop } from "@tabler/icons-react";
 
-import { BuildState } from "../state";
+import { BuildState, buildOk } from "../state";
 import { LogLine, STAGE_LABELS, stageLabel } from "../stages";
+
+/** How often the elapsed time of a running build is redrawn (ms). */
+const ELAPSED_TICK_MS = 1000;
 
 const fmt = (ms: number) => (ms >= 90000 ? `${(ms / 60000).toFixed(1)} min` : `${(ms / 1000).toFixed(1)} s`);
 
 /** Progress, stage table, a per-stage timing chart and the log of a running or finished build. */
 export function BuildPanel({ state, expected, onCancel }: { state: BuildState; expected: number; onCancel: () => void }) {
   const [logFilter, setLogFilter] = useState<"all" | "problems">("all");
+  // The elapsed time moves on while a stage prints nothing for minutes.
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!state.running) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), ELAPSED_TICK_MS);
+    return () => clearInterval(timer);
+  }, [state.running]);
   const done = state.stages.filter((s) => s.state === "done").length;
   const failed = state.stages.filter((s) => s.state === "failed");
-  const elapsed = (state.finishedAt ?? Date.now()) - state.startedAt;
+  const elapsed = (state.finishedAt ?? Math.max(now, state.startedAt)) - state.startedAt;
   const pct = state.running ? Math.min(98, (100 * done) / Math.max(1, expected)) : 100;
-  const ok = !state.running && state.exitCode === 0 && failed.length === 0;
+  // The exit code and the CLI's count of failed stages decide; the rows only show where.
+  const ok = buildOk(state);
+  const title = state.running ? "Building…" : ok ? "Build complete" : state.cancelled ? "Build cancelled" : "Finished with errors";
   // Slowest stages first, as a bar chart (minutes).
   const chart = useMemo(
     () =>
@@ -35,7 +48,7 @@ export function BuildPanel({ state, expected, onCancel }: { state: BuildState; e
       <Group justify="space-between">
         <Group>
           {state.running ? <Loader size="sm" /> : ok ? <IconCheck color="var(--mantine-color-green-6)" /> : <IconAlertTriangle color="var(--mantine-color-red-6)" />}
-          <Title order={3}>{state.running ? "Building…" : ok ? "Build complete" : "Finished with errors"}</Title>
+          <Title order={3}>{title}</Title>
         </Group>
         <Group>
           <Text c="dimmed" size="sm">
@@ -59,7 +72,7 @@ export function BuildPanel({ state, expected, onCancel }: { state: BuildState; e
           LODForge Runtime stages so far: {fmt(runtimeMs)}
         </Text>
       )}
-      {failed.length > 0 && !state.running && (
+      {failed.length > 0 && !state.running && !ok && !state.cancelled && (
         <Alert color="red" title="Stages that did not finish" icon={<IconAlertTriangle />}>
           {failed.map((f) => `${f.world} ${stageLabel(f.stage)}${f.season ? ` [${f.season}]` : ""}`).join(", ")}. The errors are in the log.
         </Alert>

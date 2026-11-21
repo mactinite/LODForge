@@ -1,7 +1,7 @@
 //! `lodforge lod-sources`: where the LOD models of a DynDOLOD-mode build come from. Builds the
 //! worldspace's DynDOLOD export and dynamic LOD selection the way `build` does and
 //! classifies every LOD model (and the textures of the models a given mod provides) by origin:
-//! the "resources" mod (default `DynDOLOD Resources SE 3`), vanilla archives, other mods' loose
+//! the "resources" mod (default: the profile's DynDOLOD Resources), vanilla archives, other mods' loose
 //! files or archives. Used to size the work of replacing DynDOLOD Resources with generated models
 //! (docs/re/own-lod-resources.md).
 
@@ -26,12 +26,31 @@ pub struct Args {
     pub dyndolod_config: Option<PathBuf>,
     #[arg(long, default_value = "Medium")]
     pub preset: String,
-    /// The mod whose files count as "resources".
-    #[arg(long, default_value = "DynDOLOD Resources SE 3")]
-    pub resources_mod: String,
+    /// DynDOLOD's "Child > parent" setting, as `build --child-parent` (default Low, as the build).
+    #[arg(long, default_value = crate::dyndolod_build::DEFAULT_CHILD_PARENT)]
+    pub child_parent: String,
+    /// The mod whose files count as "resources" (default: the enabled mod that is DynDOLOD
+    /// Resources, else `DynDOLOD Resources SE 3`).
+    #[arg(long)]
+    pub resources_mod: Option<String>,
     /// Write every LOD model with its origin, uses and triangle count as JSON.
     #[arg(long)]
     pub json: Option<PathBuf>,
+}
+
+/// The resources mod's folder name when the profile has none that is recognised.
+pub const DEFAULT_RESOURCES_MOD: &str = "DynDOLOD Resources SE 3";
+
+/// The mod whose files count as "resources": `given`, else the profile's DynDOLOD Resources
+/// ([`dyndolod_resources_mod`]), else [`DEFAULT_RESOURCES_MOD`].
+pub fn resources_mod(profile: &ProfileArgs, given: Option<&str>) -> String {
+    given.map(str::to_string).or_else(|| dyndolod_resources_mod(profile)).unwrap_or_else(|| DEFAULT_RESOURCES_MOD.to_string())
+}
+
+/// The enabled mod that is DynDOLOD Resources (`dyndolod_build::is_dyndolod_resources`), if any.
+fn dyndolod_resources_mod(profile: &ProfileArgs) -> Option<String> {
+    let layout = lodforge_archive::Mo2Layout::portable(&profile.instance, &profile.profile, std::path::Path::new(""));
+    layout.enabled_mods().ok()?.into_iter().find(|m| crate::dyndolod_build::is_dyndolod_resources(&layout.mods_dir.join(m)))
 }
 
 /// Where a file comes from.
@@ -50,18 +69,13 @@ pub struct Source {
     pub from: String,
 }
 
-/// Vanilla archives: the game's own BSAs (base game, DLC, Creation Club).
-fn vanilla_archive(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.starts_with("skyrim - ") || n.starts_with("cc") || ["update.bsa", "dawnguard.bsa", "hearthfires.bsa", "dragonborn.bsa", "_resourcepack.bsa"].contains(&n.as_str())
-}
-
 pub fn source(p: &Profile, mods_dir: &std::path::Path, resources_mod: &str, path: &str) -> Source {
     match p.vfs.origin(path) {
         None => Source { group: Group::Missing, from: String::new() },
         Some(Origin::Archive(a)) => {
             let name = a.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Source { group: if vanilla_archive(&name) { Group::Vanilla } else { Group::Mod }, from: name }
+            // The game's own archives (base game, DLC, Creation Club), by the build's test.
+            Source { group: if crate::dyndolod_build::is_base_game_archive(a) { Group::Vanilla } else { Group::Mod }, from: name }
         }
         Some(Origin::Loose(l)) => match l.strip_prefix(mods_dir).ok().and_then(|r| r.components().next()) {
             Some(m) => {
@@ -121,15 +135,17 @@ pub struct ModelUse {
 
 pub fn run(a: &Args) -> Result<()> {
     let p = a.profile.open()?;
-    let mods_dir = a.profile.instance.join("mods");
-    let dir = a.dyndolod_config.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD\Edit Scripts\DynDOLOD"));
+    let mods_dir = a.profile.mods_dir();
+    let resources_mod = resources_mod(&a.profile, a.resources_mod.as_deref());
+    let dir = a.dyndolod_config.clone().unwrap_or_else(|| a.profile.dyndolod_config_dir());
     let c = crate::dyndolod_build::Config::load(&p, &dir, &a.preset, false)?;
     let worlds = lodforge_esp::scan_worldspaces(&p.load_order)?;
     let ws = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(&a.world)).with_context(|| format!("no worldspace {}", a.world))?;
     let h = crate::dyndolod_build::header(&p, &c, ws, "x\\", &a.profile.game_dir().join("Data"), "y\\");
     let (we, base_levels) = crate::dyndolod_build::with_resolver(&p, &c, |r| -> Result<_> {
-        // Same child worldspace copies as the build, so the counts match its export.
-        let copies = crate::child_copies::for_world(&p, &c, r, &worlds, ws, &a.preset);
+        // The child worldspace copies of a build with the same `--child-parent`, so the counts
+        // match its export.
+        let copies = crate::child_copies::for_world(&p, &c, r, &worlds, ws, &a.child_parent);
         let we = crate::dyndolod_build::export_world(&p, &c, r, ws, &[], &h, &copies)?;
         // Discovered level sets of the bases the export uses.
         let mut used: HashSet<u32> = we.seasons[0].lines.iter().filter_map(|l| ws.refs.get(&l.ref_id).map(|q| q.base)).collect();
@@ -174,7 +190,7 @@ pub fn run(a: &Args) -> Result<()> {
     let stats: Vec<(String, Source, usize, Vec<String>)> = paths
         .par_iter()
         .map(|path| {
-            let s = source(&p, &mods_dir, &a.resources_mod, path);
+            let s = source(&p, &mods_dir, &resources_mod, path);
             let (tris, tex) = p.vfs.read(path).ok().flatten().map(|b| nif_stats(&b)).unwrap_or_default();
             (path.clone(), s, tris, tex)
         })
@@ -243,7 +259,7 @@ pub fn run(a: &Args) -> Result<()> {
     let tex: HashSet<&String> = uses.values().filter(from_res).flat_map(|u| u.textures.iter()).collect();
     let mut tex_groups: BTreeMap<Group, usize> = BTreeMap::new();
     for t in &tex {
-        *tex_groups.entry(source(&p, &mods_dir, &a.resources_mod, t).group).or_default() += 1;
+        *tex_groups.entry(source(&p, &mods_dir, &resources_mod, t).group).or_default() += 1;
     }
     println!("\ntextures of resources models: {} distinct; by origin {:?}", tex.len(), tex_groups);
     // Mod/other origins, biggest first.
@@ -274,7 +290,7 @@ pub fn run(a: &Args) -> Result<()> {
             .filter_map(|(id, levels)| {
                 let b = c.bases.get(id)?;
                 let model = lodforge_dyndolod::bases::model_path(&b.model);
-                let s = source(&p, &mods_dir, &a.resources_mod, &model);
+                let s = source(&p, &mods_dir, &resources_mod, &model);
                 let tris = p.vfs.read(&model).ok().flatten().map(|b| nif_stats(&b).0).unwrap_or(0);
                 Some(serde_json::json!({
                     "form_id": format!("{id:08X}"), "editor_id": b.editor_id, "signature": String::from_utf8_lossy(&b.signature),

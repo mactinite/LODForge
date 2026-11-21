@@ -28,7 +28,6 @@ pub mod heightmap;
 pub mod atlas_map;
 pub mod bto;
 pub mod build;
-pub mod delaunay;
 pub mod export;
 pub mod flat;
 pub mod grid;

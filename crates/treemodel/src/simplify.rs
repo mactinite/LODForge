@@ -78,7 +78,7 @@ impl Eq for Cand {}
 impl Ord for Cand {
     fn cmp(&self, o: &Self) -> Ordering {
         // Min-heap on cost, then (from, to).
-        o.cost.partial_cmp(&self.cost).unwrap_or(Ordering::Equal).then_with(|| o.from.cmp(&self.from)).then_with(|| o.to.cmp(&self.to))
+        o.cost.total_cmp(&self.cost).then_with(|| o.from.cmp(&self.from)).then_with(|| o.to.cmp(&self.to))
     }
 }
 
@@ -227,7 +227,7 @@ pub fn simplify(m: &mut PartMesh, target: usize) -> usize {
                 if let Some(&best) = targets.iter().min_by(|&&a, &&b| {
                     let da = (m.uvs[a as usize][0] - uv[0]).powi(2) + (m.uvs[a as usize][1] - uv[1]).powi(2);
                     let db = (m.uvs[b as usize][0] - uv[0]).powi(2) + (m.uvs[b as usize][1] - uv[1]).powi(2);
-                    da.partial_cmp(&db).unwrap_or(Ordering::Equal)
+                    da.total_cmp(&db)
                 }) {
                     corners[f][k] = best;
                 }

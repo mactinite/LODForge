@@ -28,28 +28,6 @@ impl Image {
         self.px[(y * self.width + x) as usize]
     }
 
-    /// Box-filter downsample by an integer factor.
-    pub fn downsample(&self, factor: u32) -> Image {
-        let (w, h) = ((self.width / factor).max(1), (self.height / factor).max(1));
-        let mut out = Image::new(w, h);
-        let n = (factor * factor) as f32;
-        for y in 0..h {
-            for x in 0..w {
-                let mut acc = [0.0f32; 4];
-                for dy in 0..factor {
-                    for dx in 0..factor {
-                        let p = self.get((x * factor + dx).min(self.width - 1), (y * factor + dy).min(self.height - 1));
-                        for c in 0..4 {
-                            acc[c] += p[c];
-                        }
-                    }
-                }
-                out.px[(y * w + x) as usize] = acc.map(|a| a / n);
-            }
-        }
-        out
-    }
-
     pub fn write_png(&self, path: &Path) -> std::io::Result<()> {
         let file = std::io::BufWriter::new(std::fs::File::create(path)?);
         let mut enc = png::Encoder::new(file, self.width, self.height);
@@ -152,7 +130,8 @@ impl Image {
         self.quantize8_with(false);
     }
 
-    /// TEMPORARY: quantise with rounding (`true`) or truncation.
+    /// Quantises with rounding (`true`: the diffuse pipeline's Lanczos downscales) or truncation
+    /// (`false`: stored intermediates and normal maps); both matched against the golden output.
     pub fn quantize8_with(&mut self, round: bool) {
         for p in &mut self.px {
             for c in p.iter_mut() {
@@ -172,22 +151,6 @@ impl Image {
         }
         out
     }
-}
-
-/// Side-by-side image: `a` left, `b` right (same size).
-pub fn side_by_side(a: &Image, b: &Image) -> Image {
-    let mut out = Image::new(a.width + b.width, a.height.max(b.height));
-    for y in 0..a.height {
-        for x in 0..a.width {
-            out.px[(y * out.width + x) as usize] = a.get(x, y);
-        }
-    }
-    for y in 0..b.height {
-        for x in 0..b.width {
-            out.px[(y * out.width + a.width + x) as usize] = b.get(x, y);
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Copy)]

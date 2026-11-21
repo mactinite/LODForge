@@ -171,7 +171,7 @@ pub fn plan(src: &Nif, shapes: &[SourceShape], crown: &[&LevelPart], p: &CloudPa
             let o = if fnormal[2].abs() >= p.horizontal_min {
                 horizontal
             } else {
-                (0..horizontal).max_by(|&i, &j| dot(fnormal, fr[i].2).abs().partial_cmp(&dot(fnormal, fr[j].2).abs()).unwrap()).unwrap_or(horizontal)
+                (0..horizontal).max_by(|&i, &j| dot(fnormal, fr[i].2).abs().total_cmp(&dot(fnormal, fr[j].2).abs())).unwrap_or(horizontal)
             };
             let centroid = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
             if lp.kind == crate::split::Kind::Trunk {
@@ -180,7 +180,7 @@ pub fn plan(src: &Nif, shapes: &[SourceShape], crown: &[&LevelPart], p: &CloudPa
                 // The two vertical orientations it faces most; each slice then holds the faces
                 // within 45 degrees, so a branch reads whole without four ghost copies.
                 let mut by: Vec<usize> = (0..horizontal).collect();
-                by.sort_by(|&i, &j| dot(fnormal, fr[j].2).abs().partial_cmp(&dot(fnormal, fr[i].2).abs()).unwrap());
+                by.sort_by(|&i, &j| dot(fnormal, fr[j].2).abs().total_cmp(&dot(fnormal, fr[i].2).abs()));
                 for &vo in by.iter().take(2) {
                     per[vo].push(Leaf { part: pi, tri: ti, dist: dot(centroid, fr[vo].2) });
                 }

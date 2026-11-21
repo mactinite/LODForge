@@ -116,14 +116,7 @@ fn read_ini(text: &str) -> HashMap<String, f32> {
 
 /// CRC-32 (IEEE), xEdit's `TwbHash.CRC32`.
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c ^= u32::from(b);
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-        }
-    }
-    !c
+    crc32fast::hash(data)
 }
 
 /// One BTT reference (32 bytes).
@@ -177,6 +170,10 @@ pub struct TreeLod {
     pub never_enabled: usize,
     /// Tree types left out to stay within [MAX_TREE_TYPES], and their references.
     pub over_limit: (usize, usize),
+    /// The billboards did not fit an atlas of the largest size allowed: there is no atlas, no
+    /// slot and no type, although the billboards exist (`missing_billboards` does not explain
+    /// it).
+    pub atlas_overflow: bool,
 }
 
 /// Tree types one `<World>.lst` can hold: the game reads a BTT type index through its low byte
@@ -190,6 +187,13 @@ pub trait Files {
     /// Width and height of a DDS.
     fn dds_size(&self, bytes: &[u8]) -> Option<(u32, u32)>;
 }
+
+/// Side of the atlas page the packing starts with (xEdit: 512), doubled until everything fits.
+const FIRST_ATLAS_SIDE: u32 = 512;
+
+/// Side of an exterior cell in game units, and the cells along one side of a LOD4 block.
+const CELL_UNITS: f32 = 4096.0;
+const BLOCK_CELLS: i32 = 4;
 
 /// Gap between billboards on the atlas, as xLODGen 4.1.5o lays it out (golden: 512-px blocks 528 apart).
 const ATLAS_PADDING: u32 = 16;
@@ -246,6 +250,11 @@ pub fn build(world: &Worldspace, bases: &HashMap<u32, TreeBase>, south_west: (i3
 pub fn build_with(world: &Worldspace, bases: &HashMap<u32, TreeBase>, south_west: (i32, i32), swaps: &HashMap<u32, u32>, files: &dyn Files, max_atlas: u32, rules: &Rules) -> TreeLod {
     let mut out = TreeLod { world: world.editor_id.clone(), ..Default::default() };
     out.blocks.extend(rules.blocks.iter().map(|&cell| Block { cell, types: Vec::new() }));
+    // Block index by cell (the first block of a cell, as a scan of the list would find).
+    let mut block_of: HashMap<(i32, i32), usize> = HashMap::new();
+    for (i, b) in out.blocks.iter().enumerate() {
+        block_of.entry(b.cell).or_insert(i);
+    }
     let mut tree_of: HashMap<u32, usize> = HashMap::new();
     let mut seen_objects: HashSet<u32> = HashSet::new();
     let mut ids: Vec<u32> = world.refs.keys().copied().collect();
@@ -254,19 +263,16 @@ pub fn build_with(world: &Worldspace, bases: &HashMap<u32, TreeBase>, south_west
         let p = &world.refs[&id];
         let base_id = swaps.get(&p.base).copied().unwrap_or(p.base);
         let Some(b) = bases.get(&base_id) else { continue };
-        let cell = ((p.position[0] / 4096.0).floor() as i32, (p.position[1] / 4096.0).floor() as i32);
-        let block = (south_west.0 + (cell.0 - south_west.0) / 4 * 4, south_west.1 + (cell.1 - south_west.1) / 4 * 4);
+        let cell = ((p.position[0] / CELL_UNITS).floor() as i32, (p.position[1] / CELL_UNITS).floor() as i32);
+        let block = (south_west.0 + (cell.0 - south_west.0) / BLOCK_CELLS * BLOCK_CELLS, south_west.1 + (cell.1 - south_west.1) / BLOCK_CELLS * BLOCK_CELLS);
         if block.0 < south_west.0 || block.1 < south_west.1 {
             continue;
         }
         // Blocks exist for every cell with tree references, so empty blocks override vanilla ones.
-        let bi = match out.blocks.iter().position(|bl| bl.cell == block) {
-            Some(i) => i,
-            None => {
-                out.blocks.push(Block { cell: block, types: Vec::new() });
-                out.blocks.len() - 1
-            }
-        };
+        let bi = *block_of.entry(block).or_insert_with(|| {
+            out.blocks.push(Block { cell: block, types: Vec::new() });
+            out.blocks.len() - 1
+        });
         // xLODGen 4.1.5o leaves out references defined in light plugins (FExxxyyy): golden Tamriel
         // has none of the 14 tree refs from four CC .esl files. Not in the public source.
         // DynDOLOD too ("Ignored tree reference for tree LOD added by ESL"); it keeps trees with
@@ -421,7 +427,12 @@ fn pack_atlas(out: &mut TreeLod, max_atlas: u32) {
     if blocks.is_empty() {
         return;
     }
-    let (mut w, mut h) = (512u32.min(max_atlas), 512u32.min(max_atlas));
+    // A page of no size holds nothing (and doubling it would never end).
+    if max_atlas == 0 {
+        out.atlas_overflow = true;
+        return;
+    }
+    let (mut w, mut h) = (FIRST_ATLAS_SIDE.min(max_atlas), FIRST_ATLAS_SIDE.min(max_atlas));
     let placed = loop {
         if let Some(p) = pack(&blocks, w, h, ATLAS_PADDING) {
             break p;
@@ -432,6 +443,7 @@ fn pack_atlas(out: &mut TreeLod, max_atlas: u32) {
             h *= 2;
         }
         if w > max_atlas || h > max_atlas {
+            out.atlas_overflow = true;
             return;
         }
     };
@@ -589,6 +601,21 @@ mod tests {
     fn names_and_crc() {
         assert_eq!(billboard_name("Skyrim.esm", "Landscape\\Trees\\TreePineForest01.nif", 0x0006_E6FB), "Textures\\Terrain\\LODGen\\Skyrim.esm\\TreePineForest01_0006E6FB.dds");
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        // The table-driven CRC gives what the bit-by-bit one this replaced gave.
+        let bitwise = |data: &[u8]| {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        let long: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for data in [&b""[..], b"a", b"DDS |   ", &long[..], &long[..4097]] {
+            assert_eq!(crc32(data), bitwise(data), "{} bytes", data.len());
+        }
         let p = pack(&[(1, 256, 512), (2, 256, 256), (3, 256, 256)], 512, 512, 2);
         assert!(p.is_none());
         let p = pack(&[(1, 256, 512), (2, 128, 128)], 512, 512, 2).unwrap();
@@ -647,4 +674,33 @@ mod tests {
 fn round6(v: f32) -> f32 {
     let f = f64::from(10f32.powi(-6));
     ((f64::from(v) / f).round_ties_even() * f) as f32
+}
+
+#[cfg(test)]
+mod atlas_tests {
+    use super::*;
+
+    fn lod(sizes: &[(u32, u32)]) -> TreeLod {
+        let trees = sizes.iter().enumerate().map(|(i, &image)| Tree { index: i as i32, form_id: i as u32, billboard: String::new(), crc: i as u32 + 1, width: 1.0, height: 1.0, shift: [0.0; 3], scale: 1.0, image }).collect();
+        TreeLod { trees, ..Default::default() }
+    }
+
+    /// Billboards that do not fit the largest atlas are reported as such (not as missing
+    /// billboards), and an atlas limit of 0 ends instead of doubling a page of no size forever.
+    #[test]
+    fn an_atlas_that_cannot_hold_the_billboards_is_reported() {
+        let mut fits = lod(&[(256, 256), (256, 512)]);
+        pack_atlas(&mut fits, 4096);
+        assert!(!fits.atlas_overflow && fits.types.len() == 2 && fits.atlas != (0, 0));
+        let mut over = lod(&[(1024, 1024), (1024, 1024), (1024, 1024)]);
+        pack_atlas(&mut over, 1024);
+        assert!(over.atlas_overflow && over.types.is_empty() && over.atlas == (0, 0));
+        let mut none = lod(&[(64, 64)]);
+        pack_atlas(&mut none, 0);
+        assert!(none.atlas_overflow && none.types.is_empty());
+        // No billboards at all is not an overflow.
+        let mut empty = lod(&[]);
+        pack_atlas(&mut empty, 0);
+        assert!(!empty.atlas_overflow);
+    }
 }

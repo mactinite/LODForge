@@ -22,7 +22,9 @@ use lodforge_texgen::{Basis, Job, Light, Pass, Renderer, Scene, TexData, View};
 use crate::{dilation, hemioct};
 
 /// Bumped whenever the baked pixels or the manifest's meaning change (part of the cache key).
-pub const BAKER_VERSION: u32 = 2;
+/// 3: the mip levels of a page are filtered frame by frame ([`crate::atlas::type_mips`]); the
+/// bake itself is unchanged, but pages are kept by these keys and must be composed again.
+pub const BAKER_VERSION: u32 = 3;
 
 /// Unlit albedo: the texture colour times the vertex colour, no light terms.
 pub const ALBEDO_LIGHT: Light = Light { direct: 0.0, ambient: 1.0, dir: [0.0, 0.0, 1.0], pbr_scale: 1.0, normal_pull: 0.0 };
@@ -124,11 +126,6 @@ impl Baked {
         let n = (self.albedo.len() / 4).max(1);
         self.albedo.chunks_exact(4).map(|p| f32::from(p[3])).sum::<f32>() / (255.0 * n as f32)
     }
-}
-
-/// The capture view of frame (i, j): `frame_px` square, centred on the bounding sphere.
-pub fn frame_view(fit: &Fit, i: u32, j: u32, grid: u32, frame_px: u32) -> View {
-    sphere_view(fit, hemioct::frame_to_direction(i, j, grid), frame_px, 0.0)
 }
 
 /// The orthographic view of the bounding sphere from direction `dir` (toward the camera), in
@@ -346,7 +343,7 @@ mod tests {
         let tex = TexData { width: 4, height: 4, mips: vec![px], bc: None };
         let mut textures = HashMap::new();
         textures.insert(m.diffuse.clone(), tex);
-        (Scene { meshes: vec![m], opts: Default::default() }, textures)
+        (Scene { meshes: vec![m] }, textures)
     }
 
     #[test]
@@ -368,7 +365,7 @@ mod tests {
         let fit = Fit { min: Vec3::new(-10.0, -10.0, 0.0), max: Vec3::new(10.0, 10.0, 100.0), center: Vec3::new(0.0, 0.0, 50.0), radius: 52.0 };
         for j in 0..12 {
             for i in 0..12 {
-                let v = frame_view(&fit, i, j, 12, 64);
+                let v = sphere_view(&fit, hemioct::frame_to_direction(i, j, 12), 64, 0.0);
                 let b = v.basis.unwrap();
                 let (r, u, t) = (Vec3::from(b.right), Vec3::from(b.up), Vec3::from(b.toward));
                 assert!((r.cross(u) - t).length() < 1e-4);

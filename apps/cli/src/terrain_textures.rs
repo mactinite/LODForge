@@ -203,8 +203,8 @@ fn tile_name(world: &str, level: i32, t: (i32, i32), season: Option<&str>, kind:
 fn mip_chain(size: u32, rgba: &[u8]) -> Vec<(u32, Vec<u8>)> {
     let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut n = size as usize;
-    let mut src = rgba.to_vec();
     while n > 1 {
+        let src: &[u8] = out.last().map_or(rgba, |(_, d)| d.as_slice());
         let m = n / 2;
         let mut dst = vec![0u8; m * m * 4];
         for y in 0..m {
@@ -217,8 +217,7 @@ fn mip_chain(size: u32, rgba: &[u8]) -> Vec<(u32, Vec<u8>)> {
                 }
             }
         }
-        out.push((m as u32, dst.clone()));
-        src = dst;
+        out.push((m as u32, dst));
         n = m;
     }
     out
@@ -277,15 +276,33 @@ fn encode_dds(gpu: &Gpu, images: &[(u32, &[u8])], mips: bool, kind: Kind, filter
     // 1.00x), so `high` keeps it on the GPU; normal maps go through the multi-mode encoder.
     let fast_diffuse = kind == Kind::Diffuse && gpu.bc7_quality() == lodforge_gpu::Bc7Quality::High;
     let mut encoded = if fast_diffuse { gpu.encode_bc7_mode6(&flat)? } else { gpu.encode_bc7(&flat)? }.into_iter();
-    let files: Vec<Vec<u8>> = unique
+    let mut files: Vec<Option<Vec<u8>>> = unique
         .iter()
         .zip(&chains)
         .map(|(&i, chain)| {
             let levels: Vec<Vec<u8>> = (0..=chain.len()).map(|_| encoded.next().unwrap_or_default()).collect();
-            lodforge_dds::write_bc7(images[i].0, images[i].0, &levels)
+            Some(lodforge_dds::write_bc7(images[i].0, images[i].0, &levels))
         })
         .collect();
-    Ok(slot.into_iter().map(|j| files[j].clone()).collect())
+    // Each file is copied for every image that shares it but the last, which takes it.
+    let mut last = vec![0usize; files.len()];
+    for (i, &j) in slot.iter().enumerate() {
+        last[j] = i;
+    }
+    Ok(slot.iter().enumerate().map(|(i, &j)| (if last[j] == i { files[j].take() } else { files[j].clone() }).unwrap_or_default()).collect())
+}
+
+/// Writes `bytes` to `path` as a file of its own. A season tile reused from the default season
+/// is a hard link to the default tile (see the delta reuse in [run_in]), and writing through
+/// such a link in a later build would change the default tile as well: an existing file is
+/// removed first.
+fn write_tile(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::write(path, bytes)
 }
 
 fn parse_kind(s: &str) -> Result<Kind> {
@@ -593,7 +610,7 @@ pub fn run_in(ctx: &TerrainContext<'_>, a: &Args) -> Result<()> {
                 let level_scores: Vec<Option<(Kind, i32, (i32, i32), f32)>> = files
                     .par_iter()
                     .map(|(t, dds)| -> Result<Option<(Kind, i32, (i32, i32), f32)>> {
-                        std::fs::write(out_dir.join(tile_name(&world.editor_id, level, *t, season_code, kind)), dds)?;
+                        write_tile(&out_dir.join(tile_name(&world.editor_id, level, *t, season_code, kind)), dds)?;
                         let Some(g) = &a.golden else { return Ok(None) };
                         let gp = g.join("output").join("Textures").join("Terrain").join(&world.editor_id).join(tile_name(&world.editor_id, level, *t, season_code, kind));
                         let Ok(gb) = std::fs::read(&gp) else { return Ok(None) };
@@ -617,7 +634,7 @@ pub fn run_in(ctx: &TerrainContext<'_>, a: &Args) -> Result<()> {
             println!("  LOD{level:<2}: {} tiles: {b} baked, {d} default, {r} reused", b + d + r);
         }
         println!(
-            "  stages (ms): reuse {} | pack {} | gpu render+downscale {} | bc7+mips {} | write{} {}  â€” {} top tiles in {bake_ms} ms",
+            "  stages (ms): reuse {} | pack {} | gpu render+downscale {} | bc7+mips {} | write{} {}  — {} top tiles in {bake_ms} ms",
             st.reuse,
             st.pack,
             st.gpu,
@@ -673,6 +690,26 @@ mod tests {
         scale_rgb(&mut px, 0.65);
         assert_eq!(px, vec![130, 65, 0, 77, 166, 166, 166, 255]);
         assert_eq!(DEFAULT_PBR_SCALE, 0.65);
+    }
+
+    #[test]
+    fn tile_writes_do_not_reach_through_hard_links() {
+        // A season tile hard-linked to the default tile (an earlier build's reuse), then baked.
+        let dir = std::env::temp_dir().join(format!("lodforge-tile-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (default, season) = (dir.join("W.4.0.0.dds"), dir.join("W.4.0.0.WIN.dds"));
+        std::fs::write(&default, b"default").unwrap();
+        if std::fs::hard_link(&default, &season).is_ok() {
+            write_tile(&season, b"winter").unwrap();
+            assert_eq!(std::fs::read(&default).unwrap(), b"default");
+            assert_eq!(std::fs::read(&season).unwrap(), b"winter");
+        }
+        // A new file, and one that is replaced.
+        write_tile(&dir.join("new.dds"), b"a").unwrap();
+        write_tile(&dir.join("new.dds"), b"b").unwrap();
+        assert_eq!(std::fs::read(dir.join("new.dds")).unwrap(), b"b");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -22,10 +22,10 @@ pub struct Args {
     pub world: String,
     #[arg(long, default_value = "Medium")]
     pub preset: String,
-    /// DynDOLOD's "Child > parent" setting (`IgnoreChildEDID<value>`; default: the preset), as
-    /// `build --child-parent`.
-    #[arg(long)]
-    pub child_parent: Option<String>,
+    /// DynDOLOD's "Child > parent" setting (`IgnoreChildEDID<value>`), as `build --child-parent`
+    /// (default Low, as the build; it does not follow the preset).
+    #[arg(long, default_value = crate::dyndolod_build::DEFAULT_CHILD_PARENT)]
+    pub child_parent: String,
     /// Keep the floating copies (small models with no LOD surface under them), as
     /// `build --child-keep-floating`.
     #[arg(long)]
@@ -69,16 +69,19 @@ pub fn for_world_report(p: &Profile, c: &crate::dyndolod_build::Config, r: &lodf
     if children.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let owners = lodforge_dyndolod::bases::owners(&p.load_order);
-    let plugin_of = |id: u32| owners.get(&lodforge_dyndolod::bases::owner_key(id)).and_then(|&i| p.plugin_names.get(i)).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-    let local_of = |id: u32| if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
+    // Plugin names in lower case once: `plugin_of` runs for every reference near a city.
+    let lower_names: Vec<String> = p.plugin_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let plugin_of = |id: u32| -> &str { c.owners.get(&lodforge_dyndolod::bases::owner_key(id)).and_then(|&i| lower_names.get(i)).map_or("", String::as_str) };
+    let local_of = crate::profile::object_id;
     let rules = &c.rules;
+    // LODFORGE_CHILD_TRACE=<form id hex>: why that reference is or is not copied.
+    let trace: Option<u32> = std::env::var("LODFORGE_CHILD_TRACE").ok().and_then(|s| u32::from_str_radix(s.trim(), 16).ok());
     let lod_of = |id: u32, pl: &lodforge_esp::Placement, b: &lodforge_dyndolod::bases::Base| {
         let local = local_of(id);
-        let ok = childworld::has_lod(r, rules, &plugin_of(id), local, pl, b);
-        if std::env::var("LODFORGE_CHILD_TRACE").ok().and_then(|s| u32::from_str_radix(s.trim(), 16).ok()) == Some(id) {
+        let ok = childworld::has_lod(r, rules, plugin_of(id), local, pl, b);
+        if trace == Some(id) {
             let lod = r.resolve(b);
-            let rr = lodforge_dyndolod::rules::select_reference_rule(rules, &plugin_of(id), local);
+            let rr = lodforge_dyndolod::rules::select_reference_rule(rules, plugin_of(id), local);
             eprintln!("child copy {id:08X}: model {} flags {:X} reference rule {:?} base rule {:?} columns {:?}", b.model, pl.flags, rr.map(|x| &x.reference_action), lod.rule.map(|i| (&rules[i].mask, &rules[i].levels, &rules[i].source)), lod.columns);
         }
         ok
@@ -91,7 +94,7 @@ pub fn for_world_report(p: &Profile, c: &crate::dyndolod_build::Config, r: &lodf
     }
     // What a copy may stand on besides another copy: the parent's own references with LOD in the
     // cells the copies touch and their neighbours (city walls, the parent's stand-ins of the city).
-    let cell_of = |pos: [f32; 3]| ((pos[0] / 4096.0).floor() as i32, (pos[1] / 4096.0).floor() as i32);
+    let cell_of = crate::profile::cell_at;
     let mut near: HashSet<(i32, i32)> = HashSet::new();
     for cp in &copies {
         let (x, y) = cell_of(cp.placement.position);
@@ -126,12 +129,12 @@ pub fn for_world_report(p: &Profile, c: &crate::dyndolod_build::Config, r: &lodf
             return Vec::new();
         }
         let (plugin, local) = (plugin_of(id), local_of(id));
-        let model = if full.contains(&(plugin.clone(), local)) {
+        let model = if full.contains(&(plugin.to_string(), local)) {
             let m = b.model.replace('/', "\\");
             Some(if m.to_ascii_lowercase().starts_with("meshes\\") { m } else { format!("meshes\\{m}") })
         } else {
             let lod = r.resolve(b);
-            let cols = match lodforge_dyndolod::rules::select_reference_rule(rules, &plugin, local) {
+            let cols = match lodforge_dyndolod::rules::select_reference_rule(rules, plugin, local) {
                 Some(rule) => r.columns(rule, b, &lod),
                 None => lod.columns.clone(),
             };
@@ -147,7 +150,7 @@ pub fn for_world_report(p: &Profile, c: &crate::dyndolod_build::Config, r: &lodf
 
 pub fn run(a: &Args) -> Result<()> {
     let p = a.profile.open()?;
-    let dir = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD\Edit Scripts\DynDOLOD"));
+    let dir = a.dyndolod.clone().unwrap_or_else(|| a.profile.dyndolod_config_dir());
     let worlds = scan_worldspaces(&p.load_order)?;
     let parent = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(&a.world)).context("worldspace not found")?;
     let mut c = crate::dyndolod_build::Config::load(&p, &dir, &a.preset, false)?;
@@ -159,7 +162,7 @@ pub fn run(a: &Args) -> Result<()> {
         rule.clearance = a.clearance.unwrap_or(rule.clearance);
         rule.margin = a.margin.unwrap_or(rule.margin);
     }
-    let (copies, dropped) = crate::dyndolod_build::with_resolver(&p, &c, |r| for_world_report(&p, &c, r, &worlds, parent, a.child_parent.as_deref().unwrap_or(&a.preset)));
+    let (copies, dropped) = crate::dyndolod_build::with_resolver(&p, &c, |r| for_world_report(&p, &c, r, &worlds, parent, &a.child_parent));
     let bases = &c.bases;
     let name = |id: u32| worlds.iter().find(|w| w.form_id == id).map(|w| w.editor_id.clone()).unwrap_or_default();
     let mut by_world = BTreeMap::new();
@@ -182,7 +185,7 @@ pub fn run(a: &Args) -> Result<()> {
     let selected: Vec<&ChildCopy> = copies.iter().chain(dropped.iter().map(|f| &f.copy)).collect();
     if let Some(g) = &a.golden {
         let text = std::fs::read_to_string(g)?;
-        let golden: HashSet<u32> = text.lines().filter_map(|l| l.split("[REFR:").nth(1).and_then(|s| u32::from_str_radix(&s[..8], 16).ok())).collect();
+        let golden: HashSet<u32> = text.lines().filter_map(|l| l.split("[REFR:").nth(1).and_then(|s| u32::from_str_radix(s.get(..8)?, 16).ok())).collect();
         let ours: HashSet<u32> = selected.iter().map(|c| c.ref_id).collect();
         let label = |id: &u32| {
             let c = selected.iter().find(|c| c.ref_id == *id);
@@ -201,10 +204,10 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(esm) = &a.esm {
         use lodforge_dyndolod::dynplugins::{ChildCopyIds, child_copy_editor_id, plugin_name_of};
         let bytes = std::fs::read(esm).with_context(|| format!("reading {}", esm.display()))?;
-        let prev = lodforge_dyndolod::plugin::Previous::read(&bytes).context("not a plugin")?;
+        let prev = lodforge_dyndolod::plugin::Previous::read_checked(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", esm.display()))?;
         let mut ids = ChildCopyIds::new(Some(&prev), false);
         let map = ids.assign(&p.load_order, parent, &copies).clone();
-        let no_cell = copies.iter().filter(|c| !parent.cell_records.contains_key(&((c.placement.position[0] / 4096.0).floor() as i32, (c.placement.position[1] / 4096.0).floor() as i32))).count();
+        let no_cell = copies.iter().filter(|c| !parent.cell_records.contains_key(&crate::profile::cell_at(c.placement.position))).count();
         println!(
             "{}: author {}, {} records, next object id {:X}; {} copies named by a _DynDOLOD_CHILD record, {} without one, {} in cells the worldspace has no record for (no copy there)",
             esm.display(),

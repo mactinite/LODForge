@@ -4,11 +4,11 @@ import { DonutChart } from "@mantine/charts";
 import { notifications } from "@mantine/notifications";
 import { IconDeviceFloppy, IconFileText, IconPlus, IconRestore, IconSearch, IconTrash } from "@tabler/icons-react";
 
-import { ConfigFile, invoke } from "../backend";
+import { COMMANDS, ConfigFile, invoke } from "../backend";
 import { FORMATS, Line, joinFile, levelKind, parseFile } from "../configFormats";
 
-/** The flat config files LODForge reads, as tables. Edits are saved into the LODForge Config overlay mod. */
-export function ConfigFiles({ ready }: { ready: boolean }) {
+/** The flat config files LODForge reads, as tables. Edits are saved into the LODForge Config overlay mod of `instance`. */
+export function ConfigFiles({ ready, instance }: { ready: boolean; instance: string }) {
   const [files, setFiles] = useState<ConfigFile[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
@@ -16,14 +16,16 @@ export function ConfigFiles({ ready }: { ready: boolean }) {
 
   const refresh = async () => {
     try {
-      setFiles(await invoke<ConfigFile[]>("config_files"));
+      setFiles(await invoke<ConfigFile[]>(COMMANDS.configFiles, { instance }));
     } catch (e) {
+      setFiles([]);
       notifications.show({ color: "red", title: "Config files", message: String(e) });
     }
   };
   useEffect(() => {
     if (ready) refresh();
-  }, [ready]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, instance]);
 
   if (!ready) return <Alert>Scan an instance first (Guided, step 1): config files are read from its DynDOLOD folder.</Alert>;
   const shown = files.filter((f) => (all || f.used || f.source === "overlay") && f.name.toLowerCase().includes(filter.toLowerCase()));
@@ -51,14 +53,14 @@ export function ConfigFiles({ ready }: { ready: boolean }) {
                     leftSection={<IconFileText size={14} />}
                     label={<Text size="xs">{f.name.split("\\").slice(1).join("\\").replace(/^DynDOLOD_SSE_/, "")}</Text>}
                     description={all && !f.used ? "not read by LODForge" : undefined}
-                    rightSection={f.source === "overlay" ? <Badge size="xs" color="orange">edited</Badge> : f.source === "missing" ? <Badge size="xs" color="gray">new</Badge> : null}
+                    rightSection={f.source === "overlay" ? <Badge size="xs" color="orange">edited</Badge> : null}
                   />
                 ))}
             </div>
           ))}
         </ScrollArea>
       </Stack>
-      <div style={{ flex: 1, minWidth: 0 }}>{file ? <FileEditor key={file.name} file={file} onSaved={refresh} /> : <Overview files={files} />}</div>
+      <div style={{ flex: 1, minWidth: 0 }}>{file ? <FileEditor key={file.name} file={file} instance={instance} onSaved={refresh} /> : <Overview files={files} />}</div>
     </Group>
   );
 }
@@ -82,34 +84,56 @@ function Overview({ files }: { files: ConfigFile[] }) {
   );
 }
 
-function FileEditor({ file, onSaved }: { file: ConfigFile; onSaved: () => void }) {
+function FileEditor({ file, instance, onSaved }: { file: ConfigFile; instance: string; onSaved: () => void }) {
   const format = FORMATS[file.format];
   const [text, setText] = useState<string | null>(null);
   const [lines, setLines] = useState<Line[]>([]);
+  // The file's text is here: until then (or after a failed read) nothing can be saved over it.
+  const [loaded, setLoaded] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [query, setQuery] = useState("");
   const [section, setSection] = useState<string | null>(null);
 
+  const failed = (what: string) => (e: unknown) => notifications.show({ color: "red", title: what, message: `${file.name}: ${String(e)}`, autoClose: false });
+  const show = (t: string) => {
+    setText(t);
+    if (format) setLines(parseFile(t, format));
+    setLoaded(true);
+    setDirty(false);
+  };
+  const read = () => invoke<string>(COMMANDS.readConfig, { instance, name: file.name });
+
   useEffect(() => {
-    invoke<string>("read_config", { name: file.name }).then((t) => {
-      setText(t);
-      if (format) setLines(parseFile(t, format));
-    });
-  }, [file.name, format]);
+    let stale = false;
+    setLoaded(false);
+    read()
+      .then((t) => !stale && show(t))
+      .catch((e) => !stale && failed("Reading the file failed")(e));
+    return () => {
+      stale = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instance, file.name, format]);
 
   const save = async () => {
     const out = format ? joinFile(lines, format) : text ?? "";
-    await invoke("write_config", { name: file.name, text: out });
+    try {
+      await invoke(COMMANDS.writeConfig, { instance, name: file.name, text: out });
+    } catch (e) {
+      // The edits stay in the table, still unsaved.
+      return failed("Saving failed")(e);
+    }
     setDirty(false);
     notifications.show({ color: "green", title: "Saved", message: `${file.name} saved to the LODForge Config mod.` });
     onSaved();
   };
   const reset = async () => {
-    await invoke("reset_config", { name: file.name });
-    const t = await invoke<string>("read_config", { name: file.name });
-    setText(t);
-    if (format) setLines(parseFile(t, format));
-    setDirty(false);
+    try {
+      await invoke(COMMANDS.resetConfig, { instance, name: file.name });
+      show(await read());
+    } catch (e) {
+      return failed("Reset failed")(e);
+    }
     onSaved();
   };
 
@@ -142,7 +166,7 @@ function FileEditor({ file, onSaved }: { file: ConfigFile; onSaved: () => void }
         <div>
           <Title order={4}>{file.name.split("\\").pop()}</Title>
           <Text size="xs" c="dimmed">
-            {file.source === "overlay" ? "Edited copy in the LODForge Config mod" : file.source === "missing" ? "Not present yet; saving creates it" : "DynDOLOD's file (unchanged)"} · {format?.label ?? "Text"}
+            {file.source === "overlay" ? "Edited copy in the LODForge Config mod" : "DynDOLOD's file (unchanged)"} · {format?.label ?? "Text"}
           </Text>
         </div>
         <Group>
@@ -151,7 +175,7 @@ function FileEditor({ file, onSaved }: { file: ConfigFile; onSaved: () => void }
               Reset to DynDOLOD's
             </Button>
           )}
-          <Button leftSection={<IconDeviceFloppy size={16} />} disabled={!dirty} onClick={save}>
+          <Button leftSection={<IconDeviceFloppy size={16} />} disabled={!dirty || !loaded} onClick={save}>
             Save
           </Button>
         </Group>

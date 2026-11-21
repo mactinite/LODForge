@@ -48,6 +48,25 @@ pub(crate) fn load_texture(gpu: &lodforge_gpu::Gpu, vfs: &lodforge_archive::Vfs,
     TexData::for_gpu(gpu, &bytes)
 }
 
+/// The DynDOLOD folder of an MO2 instance when `--dyndolod` is not given.
+pub(crate) fn default_dyndolod(instance: &std::path::Path) -> PathBuf {
+    instance.join(r"tools\DynDOLOD")
+}
+
+/// Render scale of a tree base that has neither a `Scale=` override nor a placed reference.
+const DEFAULT_TREE_SCALE: f32 = 1.7;
+
+/// Render scale of the rendered (trunk) billboards (TexGen's `RenderModelHeightMultiplier`).
+const TRUNK_SCALE: f32 = 1.85;
+
+/// Alpha coverage threshold of grass billboards (TexGen's `GrassMSAlphaThreshold`).
+const GRASS_COVERAGE_THRESHOLD: u8 = 112;
+
+/// TexGen's `GrassHDBillboards*` lighting (unlit) with the grass coverage threshold.
+fn hd_grass_settings() -> Settings {
+    Settings { light: lodforge_texgen::Light { direct: 0.0, ambient: 1.0, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: GRASS_COVERAGE_THRESHOLD, ..Settings::default() }
+}
+
 fn parse_txt(t: &str) -> HashMap<String, String> {
     t.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().to_string())).collect()
 }
@@ -245,7 +264,7 @@ pub fn tree_billboards(p: &crate::profile::Profile, gpu: &lodforge_gpu::Gpu, ren
             lodforge_texgen::resolve_textures(&mut scene, |t| p.vfs.exists(t));
             let tex = lodforge_texgen::load_textures(&scene, |path| load_texture(gpu, &p.vfs, path));
             let source = source_cached(&p.vfs, &scene, &model_value, &bytes, &mut crc_cache);
-            let mut scale = c.scale.or_else(|| max_scale.get(&c.base).copied()).filter(|s| *s > 0.0).unwrap_or(1.7);
+            let mut scale = c.scale.or_else(|| max_scale.get(&c.base).copied()).filter(|s| *s > 0.0).unwrap_or(DEFAULT_TREE_SCALE);
             // Re-rendering a mod-installed billboard: at least its pixel height.
             if let Some(px) = c.min_px {
                 let (lo, hi) = scene.meshes.iter().flat_map(|m| m.positions.iter()).fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[2]), hi.max(p[2])));
@@ -288,7 +307,7 @@ pub fn run(a: &Args) -> Result<()> {
     let p = a.profile.open()?;
     let lo = &p.load_order;
     let gpu = lodforge_gpu::Gpu::shared()?;
-    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
+    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| crate::texgen_billboards::default_dyndolod(&a.profile.instance));
     let renderer = Renderer::new(&gpu);
     if a.trunks {
         return run_trunks(a, &p, &gpu, &renderer, &dyndolod);
@@ -469,6 +488,11 @@ pub struct GrassArgs {
 /// `<out>\..\grass_map.txt` (LODGen `GrassMap`) and `<out>\..\grass_flat.txt` (FlatTextures lines).
 pub fn run_grass(a: &GrassArgs) -> Result<()> {
     let p = a.profile.open()?;
+    run_grass_with(&p, a)
+}
+
+/// [`run_grass`] with an open profile.
+pub fn run_grass_with(p: &crate::profile::Profile, a: &GrassArgs) -> Result<()> {
     let lo = &p.load_order;
     let owners = lodforge_dyndolod::bases::owners(lo);
     let t = Instant::now();
@@ -483,9 +507,9 @@ pub fn run_grass(a: &GrassArgs) -> Result<()> {
         }
         let stem = name.trim_end_matches(".cgid");
         let (Some(xi), Some(yi)) = (stem.rfind('x'), stem.rfind('y')) else { continue };
-        let (Ok(x), Ok(y)) = (stem[xi + 1..yi].parse::<i32>(), stem[yi + 1..].parse::<i32>()) else { continue };
+        // Only files named by cell coordinates are cache files.
+        let (Ok(_), Ok(_)) = (stem[xi + 1..yi].parse::<i32>(), stem[yi + 1..].parse::<i32>()) else { continue };
         let bytes = std::fs::read(e.path())?;
-        let _ = (x, y);
         // Trailing bytes are ignored as the game does (NGIO 1.6 rewrites cache files in place
         // without truncating them: the E2E cache has files of 2x and 4x their content).
         let parsed = lodforge_grass::cgid::CellCache::parse_prefix(&bytes).map(|(c, _)| c).with_context(|| format!("parsing {name}"))?;
@@ -502,9 +526,9 @@ pub fn run_grass(a: &GrassArgs) -> Result<()> {
     let grasses = read_grasses(lo)?;
     let gpu = lodforge_gpu::Gpu::shared()?;
     let renderer = Renderer::new(&gpu);
-    let settings = Settings { light: lodforge_texgen::Light { direct: 1.5, ambient: 0.25, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: 112, ..Settings::default() };
+    let settings = Settings { light: lodforge_texgen::Light { direct: 1.5, ambient: 0.25, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: GRASS_COVERAGE_THRESHOLD, ..Settings::default() };
     // TexGen's `GrassHDBillboards*` lighting (as `--hd-grass`).
-    let hd_settings = Settings { light: lodforge_texgen::Light { direct: 0.0, ambient: 1.0, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: 112, ..Settings::default() };
+    let hd_settings = hd_grass_settings();
     let (mut map, mut flat) = (String::new(), String::new());
     let (mut made, mut skipped, mut kept_placements) = (0, 0, 0usize);
     for ((model, raw), (local, count)) in &types {
@@ -906,7 +930,7 @@ pub fn trunk_billboards(p: &crate::profile::Profile, gpu: &lodforge_gpu::Gpu, re
             let source = source_cached(&p.vfs, &scene, &n.model, &bytes, &mut crc_cache);
             prepared.push((rel, scene, tex, source));
         }
-        let items: Vec<lodforge_texgen::Item> = prepared.iter().map(|(_, scene, tex, _)| lodforge_texgen::Item { scene, textures: tex, scale: 1.85 }).collect();
+        let items: Vec<lodforge_texgen::Item> = prepared.iter().map(|(_, scene, tex, _)| lodforge_texgen::Item { scene, textures: tex, scale: TRUNK_SCALE }).collect();
         let rbs = lodforge_texgen::make_rendered_billboards(gpu, renderer, &items, &settings, lodforge_texgen::TRUNK_YAWS);
         drop(items);
         for ((rel, _, _, source), rb) in prepared.into_iter().zip(rbs) {
@@ -949,7 +973,7 @@ fn run_hd_grass(a: &Args, p: &crate::profile::Profile, gpu: &lodforge_gpu::Gpu, 
     let lo = &p.load_order;
     let grasses = read_grass_models(lo)?;
     // TexGen's `GrassHDBillboards*` lighting, `GrassMSAlphaThreshold`, `GrassModelHeightMultiplier`.
-    let settings = Settings { light: lodforge_texgen::Light { direct: 0.0, ambient: 1.0, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: 112, ..Settings::default() };
+    let settings = hd_grass_settings();
     let yaws = [0.0, 90.0];
     let root = a.golden.as_ref().context("--hd-grass needs --golden (it names the grass types)")?.join(r"textures\terrain\lodgen");
     let t = Instant::now();

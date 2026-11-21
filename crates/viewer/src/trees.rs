@@ -91,7 +91,7 @@ pub struct TreeInstance {
     pub size: [f32; 2],
     pub uv_min: [f32; 2],
     pub uv_max: [f32; 2],
-    /// Highlight / flags (bit 0 selected, bit 1 type unknown).
+    /// Flags (bit 1: type unknown, drawn magenta).
     pub flags: u32,
     pub _pad: u32,
 }
@@ -117,7 +117,7 @@ pub fn instances(refs: &[TreeRef], types: &[TreeType]) -> (Vec<TreeInstance>, us
                 TreeInstance {
                     pos: r.pos,
                     rotation: r.rotation,
-                    size: [256.0 * r.scale, 512.0 * r.scale],
+                    size: crate::tunables::UNKNOWN_TREE_SIZE.map(|v| v * r.scale),
                     uv_min: [0.0, 0.0],
                     uv_max: [1.0, 1.0],
                     flags: 2,

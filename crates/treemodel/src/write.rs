@@ -69,24 +69,14 @@ fn bounds(points: &[[f32; 3]]) -> ([f32; 3], f32) {
     (c, r)
 }
 
-const SLSF1_SPECULAR: u32 = 1;
-const SLSF1_SKINNED: u32 = 1 << 1;
-const SLSF1_VERTEX_ALPHA: u32 = 1 << 3;
+use lodforge_nif::flags::{
+    SLSF1_ENVIRONMENT_MAPPING as SLSF1_ENVMAP, SLSF1_EYE_ENVIRONMENT_MAPPING as SLSF1_EYE_ENVMAP, SLSF1_PARALLAX, SLSF1_PARALLAX_OCCLUSION as SLSF1_PARALLAX_OCC, SLSF1_SKINNED, SLSF1_SPECULAR, SLSF1_VERTEX_ALPHA,
+    SLSF2_BACK_LIGHTING, SLSF2_ENVMAP_LIGHT_FADE, SLSF2_GLOW_MAP as SLSF2_GLOW, SLSF2_MULTI_LAYER_PARALLAX, SLSF2_PBR, SLSF2_RIM_LIGHTING, SLSF2_SOFT_LIGHTING,
+};
 
 fn ai_source(src: &Nif, s: &TriShape) -> bool {
     matches!(s.alpha_property.and_then(|r| src.blocks.get(r as usize)), Some(Block::Alpha { .. }))
 }
-const SLSF1_ENVMAP: u32 = 1 << 7;
-const SLSF1_PARALLAX: u32 = 1 << 11;
-const SLSF1_EYE_ENVMAP: u32 = 1 << 17;
-const SLSF1_PARALLAX_OCC: u32 = 1 << 28;
-const SLSF2_GLOW: u32 = 1 << 6;
-const SLSF2_ENVMAP_LIGHT_FADE: u32 = 1 << 15;
-const SLSF2_PBR: u32 = 1 << 23;
-const SLSF2_MULTI_LAYER_PARALLAX: u32 = 1 << 24;
-const SLSF2_SOFT_LIGHTING: u32 = 1 << 25;
-const SLSF2_RIM_LIGHTING: u32 = 1 << 26;
-const SLSF2_BACK_LIGHTING: u32 = 1 << 27;
 
 /// TreeLODGen `PlainLodShader`: returns what was stripped ("PBR+parallax"), empty when nothing.
 pub fn plain_lod_shader(sh: &mut lodforge_nif::LightingShader, textures: &mut [String]) -> String {

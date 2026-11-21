@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use half::f16;
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, write};
+use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::hash::{angle_rad, angle_u16, position_hash, ref_hash};
 use crate::{Error, Result};
 
@@ -175,7 +175,9 @@ impl StaticsFile {
     }
 
     /// The `MESH` index of a variant (`key` names model, textures and flags), added with `make`
-    /// (which sets `model`) when new.
+    /// (which sets `model`) when new. The keys are the caller's and are not stored in the file:
+    /// a file read with [`StaticsFile::from_bytes`] knows none, so every call on it adds an entry.
+    /// More than 65,535 entries do not fit the `u16`: [`StaticsFile::to_bytes`] refuses such a file.
     pub fn mesh_variant(&mut self, key: &str, make: impl FnOnce() -> Mesh) -> u16 {
         if let Some(&i) = self.mesh_index.get(key) {
             return i;
@@ -225,7 +227,35 @@ impl StaticsFile {
         Chunk { tag: *b"MESH", data: b.0 }
     }
 
+    /// What the file stores in 16 bits must fit: records index `MESH` with a `u16`
+    /// ([`StaticsFile::mesh_variant`] hands the index out as one), so a file with more entries
+    /// would have records that name the wrong mesh.
+    fn validate(&self) -> Result<()> {
+        self.common.validate()?;
+        fits_u16(self.meshes.len(), "more than 65,535 MESH entries")?;
+        for m in &self.meshes {
+            fits_u16(m.textures.len(), "more than 65,535 parts in MTEX")?;
+            fits_u16(m.classes.len(), "more than 65,535 parts in MCLS")?;
+            fits_str(&m.model)?;
+            for (d, n) in &m.textures {
+                fits_str(d)?;
+                fits_str(n)?;
+            }
+        }
+        for n in &self.near {
+            if n.alt.len() > usize::from(u8::MAX) {
+                return Err(Error::Invalid("more than 255 alternate textures in a NEAR entry"));
+            }
+            fits_str(&n.model)?;
+            for a in &n.alt {
+                fits_str(&a.shape)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_bytes(&self, opts: WriteOptions) -> Result<Vec<u8>> {
+        self.validate()?;
         let mut chunks = self.common.chunks();
         chunks.push(self.mesh_chunk());
         if self.meshes.iter().any(|m| !m.textures.is_empty()) {
@@ -330,7 +360,6 @@ impl StaticsFile {
                     *v = r.f32()?;
                 }
                 let m = Mesh { bounds, flags: r.u32()?, triangles: r.u32()?, model: r.str()?, textures: Vec::new(), classes: Vec::new(), snow: None };
-                f.mesh_index.insert(format!("{}#{}", m.model, f.meshes.len()), f.meshes.len() as u16);
                 f.meshes.push(m);
             }
         }

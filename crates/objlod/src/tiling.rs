@@ -135,7 +135,7 @@ pub fn prepare(part: &MeshPart, (ru, rv): (u32, u32)) -> Option<MeshPart> {
         uv[0] /= cell[0];
         uv[1] /= cell[1];
     }
-    let mut c = crate::reuv::recut(&p);
+    let mut c = crate::reuv::try_recut(&p)?;
     // Cuts through a corner leave zero-area slivers; they draw nothing.
     let pos = c.positions.clone();
     c.triangles.retain(|t| {

@@ -118,6 +118,9 @@ pub fn load_rules(p: &Profile, dyndolod: &Path) -> RuleSet {
     RuleSet { rules, shadowed, all, copies }
 }
 
+/// Path prefix of the intermediate atlases the rules stitch from (kept in memory).
+const TEMP_PREFIX: &str = "dyndolod-temp\\";
+
 /// Source lookup: copy aliases (only for destinations the load order lacks), `DynDOLOD-temp\`
 /// intermediates made earlier in the run, then the VFS.
 struct Sources<'a> {
@@ -128,6 +131,8 @@ struct Sources<'a> {
     alias: HashMap<String, String>,
     temps: Mutex<HashMap<String, Level>>,
     cache: Mutex<HashMap<(String, u32), std::sync::Arc<MipChain>>>,
+    /// Sizes of VFS sources by resolved path (a source is one tile of many rules).
+    sizes: Mutex<HashMap<String, Option<(u32, u32)>>>,
 }
 
 impl<'a> Sources<'a> {
@@ -141,7 +146,7 @@ impl<'a> Sources<'a> {
                 }
             }
         }
-        Sources { p, pbr, alias, temps: Mutex::new(HashMap::new()), cache: Mutex::new(HashMap::new()) }
+        Sources { p, pbr, alias, temps: Mutex::new(HashMap::new()), cache: Mutex::new(HashMap::new()), sizes: Mutex::new(HashMap::new()) }
     }
     fn resolve(&self, path: &str) -> String {
         let n = stitch::norm(path);
@@ -149,7 +154,7 @@ impl<'a> Sources<'a> {
     }
     fn exists(&self, path: &str) -> bool {
         let n = self.resolve(path);
-        if n.starts_with("dyndolod-temp\\") {
+        if n.starts_with(TEMP_PREFIX) {
             return self.temps.lock().unwrap().contains_key(&n);
         }
         self.p.vfs.exists(&n)
@@ -161,18 +166,21 @@ impl<'a> Sources<'a> {
         self.pbr && a.rules.iter().any(|r| {
             let raw = stitch::norm(r.src());
             let p = stitch::pbr_path(&raw);
-            p != raw && if p.starts_with("dyndolod-temp\\") { self.temps.lock().unwrap().contains_key(&p) } else { self.p.vfs.exists(&p) }
+            p != raw && if p.starts_with(TEMP_PREFIX) { self.temps.lock().unwrap().contains_key(&p) } else { self.p.vfs.exists(&p) }
         })
     }
     /// The full-size of a source without decoding it.
     fn size(&self, path: &str) -> Option<(u32, u32)> {
         let n = self.resolve(path);
-        if n.starts_with("dyndolod-temp\\") {
+        if n.starts_with(TEMP_PREFIX) {
             return self.temps.lock().unwrap().get(&n).map(|l| (l.w, l.h));
         }
-        let b = self.p.vfs.read(&n).ok().flatten()?;
-        let i = lodforge_dds::parse(&b).ok()?;
-        Some((i.width, i.height))
+        if let Some(s) = self.sizes.lock().unwrap().get(&n) {
+            return *s;
+        }
+        let size = self.p.vfs.read(&n).ok().flatten().and_then(|b| lodforge_dds::parse(&b).ok()).map(|i| (i.width, i.height));
+        self.sizes.lock().unwrap().insert(n, size);
+        size
     }
     /// The mip chain from the mip `first` down.
     fn chain(&self, path: &str, first: u32) -> Option<std::sync::Arc<MipChain>> {
@@ -180,7 +188,7 @@ impl<'a> Sources<'a> {
         if let Some(c) = self.cache.lock().unwrap().get(&(n.clone(), first)) {
             return Some(c.clone());
         }
-        let c = if n.starts_with("dyndolod-temp\\") {
+        let c = if n.starts_with(TEMP_PREFIX) {
             let l = self.temps.lock().unwrap().get(&n)?.clone();
             let mut c = MipChain::from_level(l);
             let f = first.min(c.levels.len() as u32 - 1);
@@ -197,8 +205,7 @@ impl<'a> Sources<'a> {
     }
 }
 
-/// Flat tangent-space normal for sources without a `_n`.
-const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
+use crate::object_atlas::FLAT_NORMAL;
 
 /// Builds one tile atlas (diffuse and `_n`); `pbr` = the PBR twin (sources' `textures\pbr\`
 /// versions where they exist, colour scaled by `StitchPBRScale`). None when a source is missing.
@@ -276,7 +283,7 @@ fn pbr_twin<'a>(src: &'a Sources<'_>, rs: &'a RuleSet) -> impl Fn(&Rule) -> Opti
 pub fn miniatlas_rows(p: &Profile, dyndolod: &Path, pbr: bool) -> Vec<stitch::MiniAtlasRow> {
     let rs = load_rules(p, dyndolod);
     let src = Sources::new(p, &rs.copies, pbr);
-    for a in stitch::group(&rs.rules).iter().filter(|a| a.dest.starts_with("dyndolod-temp\\")) {
+    for a in stitch::group(&rs.rules).iter().filter(|a| a.dest.starts_with(TEMP_PREFIX)) {
         if src.has_pbr(a) {
             src.temps.lock().unwrap().insert(stitch::pbr_path(&a.dest), Level { w: 0, h: 0, px: Vec::new() });
         }
@@ -339,7 +346,7 @@ pub fn mini_atlas_export(p: &Profile, dyndolod: &Path, requests: &[lodforge_dynd
         if has_row(&texture) {
             continue;
         }
-        let Some(&atlas) = last.get(base.as_str()).filter(|a| !a.starts_with("dyndolod-temp\\")) else { continue };
+        let Some(&atlas) = last.get(base.as_str()).filter(|a| !a.starts_with(TEMP_PREFIX)) else { continue };
         let dest = mini_atlas_name(atlas, &base, &texture);
         if p.vfs.exists(&dest) || out.iter().any(|a| a.dest == dest) {
             continue;
@@ -420,7 +427,7 @@ fn make_all(src: &Sources, rs: &RuleSet, prm: &StitchParams, filter: Option<&str
     let mut made = Made::default();
     let atlases = stitch::group(&rs.rules);
     // Temporaries first (sequentially: later temps may use earlier ones), then the rest in parallel.
-    let (temps, finals): (Vec<&Atlas>, Vec<&Atlas>) = atlases.iter().partition(|a| a.dest.starts_with("dyndolod-temp\\"));
+    let (temps, finals): (Vec<&Atlas>, Vec<&Atlas>) = atlases.iter().partition(|a| a.dest.starts_with(TEMP_PREFIX));
     for a in &temps {
         for pbr in [false, true] {
             if pbr && !src.has_pbr(a) {
@@ -674,7 +681,7 @@ pub fn run(a: &Args) -> Result<()> {
     let t = Instant::now();
     let p = a.profile.open()?;
     if a.render_probe {
-        let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
+        let dyndolod = a.dyndolod.clone().unwrap_or_else(|| crate::texgen_billboards::default_dyndolod(&a.profile.instance));
         for o in crate::texgen_rendered::discover(&dyndolod) {
             let g = a.golden.as_ref().and_then(|g| std::fs::read(g.join(&o.out)).ok()).and_then(|b| lodforge_dds::parse(&b).ok()).map(|i| format!("{}x{}", i.width, i.height)).unwrap_or_else(|| "-".into());
             println!("{:<52} scale {:>5} alpha {} plane x {:.1}..{:.1} z {:.1}..{:.1} ({:.1} x {:.1})  golden {g}", o.out, o.scale, o.keep_alpha, o.plane[0], o.plane[1], o.plane[2], o.plane[3], o.plane[1] - o.plane[0], o.plane[3] - o.plane[2]);
@@ -709,13 +716,13 @@ pub fn run(a: &Args) -> Result<()> {
         }
         return Ok(());
     }
-    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
+    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| crate::texgen_billboards::default_dyndolod(&a.profile.instance));
     let rules = load_rules(&p, &dyndolod);
     println!("rules: {} ({} destinations, {} shadowed), copy rules {}", rules.rules.len(), stitch::group(&rules.rules).len(), rules.shadowed.len(), rules.copies.len());
     let src = Sources::new(&p, &rules.copies, true);
     println!("copy aliases active: {}", src.alias.len());
     let prm = StitchParams { bias: a.bias, ..StitchParams::default() };
-    let gpu = if a.out.is_some() || a.rendered { Some(lodforge_gpu::Gpu::new()?) } else { None };
+    let gpu = if a.out.is_some() || a.rendered { Some(lodforge_gpu::Gpu::shared()?) } else { None };
     let mut stats = Stats::default();
     let mut ours = HashSet::new();
     let mut handle = |o: Out| -> Result<()> {

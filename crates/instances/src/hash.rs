@@ -12,17 +12,26 @@ pub fn fmix32(mut h: u32) -> u32 {
 
 /// FNV-1a, 32 bits.
 pub fn fnv1a32(bytes: &[u8]) -> u32 {
-    let mut h = 0x811C_9DC5u32;
+    let mut h = FNV_OFFSET;
     for &b in bytes {
         h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
+        h = h.wrapping_mul(FNV_PRIME);
     }
     h
 }
 
+const FNV_OFFSET: u32 = 0x811C_9DC5;
+const FNV_PRIME: u32 = 0x0100_0193;
+
 /// Hash of a reference by plugin file name and local form id (load-order independent).
 pub fn ref_hash(plugin: &str, form: u32) -> u32 {
-    fmix32(fnv1a32(plugin.to_ascii_lowercase().as_bytes()) ^ fmix32(form ^ 0x9E37_79B9))
+    // FNV-1a of the lower-cased name, byte by byte (no lower-cased copy: this runs per record).
+    let mut h = FNV_OFFSET;
+    for &b in plugin.as_bytes() {
+        h ^= u32::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    fmix32(h ^ fmix32(form ^ 0x9E37_79B9))
 }
 
 /// Hash of a grass instance by cell and cell-relative quantised position.

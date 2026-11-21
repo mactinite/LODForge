@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use crate::profile::ProfileArgs;
+use crate::profile::{ProfileArgs, REF_INITIALLY_DISABLED, REF_IS_FULL_LOD, cell_at};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -109,6 +109,13 @@ pub fn run(a: &Args) -> Result<()> {
         }
     }
     println!("{}: {} RNAM entries in {} cells; master-listed in {} cells; valid {} refs in {} cells", world.editor_id, world.large_refs.len(), all.len(), master.len(), valid.len(), good.len());
+    // Every reference an RNAM entry lists, and the temporary references per cell (looked up per
+    // marker line and per reference below).
+    let rnam: HashSet<u32> = world.large_refs.iter().map(|l| l.2).collect();
+    let mut refs_in_cell: std::collections::HashMap<(i32, i32), i64> = std::collections::HashMap::new();
+    for cell in world.refs.values().filter_map(|r| r.cell) {
+        *refs_in_cell.entry(cell).or_default() += 1;
+    }
     let Some(out) = &a.output else { return Ok(()) };
     if let Some(g) = &a.golden {
         let children: Vec<&lodforge_esp::Worldspace> = worlds.iter().filter(|w| w.parent == Some(world.form_id)).collect();
@@ -127,7 +134,7 @@ pub fn run(a: &Args) -> Result<()> {
         let (Ok(x), Ok(y), Ok(n)) = (m[2].parse::<i32>(), m[3].parse::<i32>(), m[6].parse::<usize>()) else { continue };
         cells.insert((x, y));
         let c = |t: &BTreeMap<(i32, i32), HashSet<u32>>| t.get(&(x, y)).map_or(0, HashSet::len) as i64;
-        let in_cell = world.refs.values().filter(|r| r.cell == Some((x, y))).count() as i64;
+        let in_cell = refs_in_cell.get(&(x, y)).copied().unwrap_or(0);
         *diff.entry(format!("n-all {:+}", n as i64 - c(&all))).or_default() += 1;
         *diff.entry(format!("n-master {:+}", n as i64 - c(&master))).or_default() += 1;
         *diff.entry(format!("n-valid {:+}", n as i64 - c(&good))).or_default() += 1;
@@ -148,9 +155,9 @@ pub fn run(a: &Args) -> Result<()> {
                 (Some(i), Some(r)) => format!(
                     "large={} rnam={} same cell={} disabled={} parent={} persistent={} winner={}",
                     u8::from(valid.contains(&i)),
-                    u8::from(world.large_refs.iter().any(|l| l.2 == i)),
+                    u8::from(rnam.contains(&i)),
                     u8::from(r.cell == Some((x, y))),
-                    u8::from(r.flags & 0x800 != 0),
+                    u8::from(r.flags & REF_INITIALLY_DISABLED != 0),
                     u8::from(r.enable_parent),
                     u8::from(r.is_persistent()),
                     if is_master(r.plugin) { "master" } else { "esp" }
@@ -165,9 +172,11 @@ pub fn run(a: &Args) -> Result<()> {
         for c in disciple_cells(&out.join("DynDOLOD.esm"), &world.editor_id) {
             ncount.entry(c).or_insert(0);
         }
-        let ini = a.profile.instance.join(format!(r"tools\DynDOLOD\Edit Scripts\DynDOLOD\Configs\DynDOLOD_SSE_childworld_{}.ini", world.editor_id));
-        if let Some(b) = std::fs::read_to_string(&ini).ok().and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("Bounds=").map(str::to_string))) {
+        let ini = a.profile.dyndolod_config_dir().join("Configs").join(format!("DynDOLOD_SSE_childworld_{}.ini", world.editor_id));
+        if let Some((b, v)) = std::fs::read_to_string(&ini).ok().and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("Bounds=").map(str::to_string))).map(|b| {
             let v: Vec<i32> = b.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            (b, v)
+        }).filter(|(_, v)| v.len() >= 4) {
             let rect: Vec<(i32, i32)> = (v[0] - 3..=v[2] + 3).flat_map(|x| (v[1] - 3..=v[3] + 3).map(move |y| (x, y))).collect();
             let pred: HashSet<(i32, i32)> = rect.iter().copied().filter(|c| !world.navmesh_cells.contains(c)).collect();
             let mk: HashSet<(i32, i32)> = ncount.keys().copied().collect();
@@ -178,11 +187,8 @@ pub fn run(a: &Args) -> Result<()> {
             println!("  Bounds {b} +-3 minus NAVM cells: predicted {}, markers {}, common {}; predicted only {only_p:?}; markers only {only_m:?}", pred.len(), mk.len(), pred.intersection(&mk).count());
         }
         if let Some((lo_b, hi_b)) = world.object_bounds {
-            let (x0, y0, x1, y1) = ((lo_b[0] / 4096.0).floor() as i32, (lo_b[1] / 4096.0).floor() as i32, (hi_b[0] / 4096.0).floor() as i32, (hi_b[1] / 4096.0).floor() as i32);
+            let ((x0, y0), (x1, y1)) = (cell_at([lo_b[0], lo_b[1], 0.0]), cell_at([hi_b[0], hi_b[1], 0.0]));
             let inside = ncount.keys().filter(|c| (x0..=x1).contains(&c.0) && (y0..=y1).contains(&c.1)).count();
-            let mut missing: Vec<(i32, i32)> = (x0..=x1).flat_map(|x| (y0..=y1).map(move |y| (x, y))).filter(|c| !ncount.contains_key(c)).collect();
-            missing.sort();
-            let _ = missing;
             let ec: Vec<&(i32, i32)> = world.cells.keys().collect();
             let bb = |v: &[&(i32, i32)]| (v.iter().map(|c| c.0).min(), v.iter().map(|c| c.0).max(), v.iter().map(|c| c.1).min(), v.iter().map(|c| c.1).max());
             let landed: Vec<&(i32, i32)> = world.cells.keys().filter(|c| world.lands.values().any(|l| l.cell == **c)).collect();
@@ -190,17 +196,17 @@ pub fn run(a: &Args) -> Result<()> {
             println!("  object bounds cells x {x0}..{x1} y {y0}..{y1}: markers inside {inside}; bbox cells {:?}, with land ({}) {:?}, markers {:?}", bb(&ec), landed.len(), bb(&landed), bb(&mk));
         }
         println!("  marker cells (txt + esm Disciple EditorIDs): {}; world cells {}, marker cells among them {}; parent {:?} flags {:02X}", ncount.len(), world.cells.len(), ncount.keys().filter(|c| world.cells.contains_key(c)).count(), world.parent, world.parent_flags);
-        let pos_cell = |r: &lodforge_esp::Placement| ((r.position[0] / 4096.0).floor() as i32, (r.position[1] / 4096.0).floor() as i32);
+        let pos_cell = |r: &lodforge_esp::Placement| cell_at(r.position);
         let mut feat: BTreeMap<(i32, i32), [usize; 6]> = BTreeMap::new();
         for (id, r) in &world.refs {
             let c = pos_cell(r);
             let e = feat.entry(c).or_default();
             let large = valid.contains(id);
-            let rnam = world.large_refs.iter().any(|l| l.2 == *id);
+            let rnam = rnam.contains(id);
             e[0] += usize::from(r.cell.is_some());
             e[1] += usize::from(large);
             e[2] += usize::from(rnam && !large);
-            e[3] += usize::from(large && r.flags & 0x800 != 0);
+            e[3] += usize::from(large && r.flags & REF_INITIALLY_DISABLED != 0);
             e[4] += usize::from(large && r.is_persistent());
             e[5] += usize::from(large && r.cell.is_some());
         }
@@ -214,8 +220,8 @@ pub fn run(a: &Args) -> Result<()> {
                 None => e[1] += 1,
                 Some(r) => {
                     e[2] += usize::from(!valid.contains(id));
-                    e[3] += usize::from(r.flags & 0x800 != 0);
-                    e[4] += usize::from(r.is_persistent() && r.flags & 0x10000 == 0);
+                    e[3] += usize::from(r.flags & REF_INITIALLY_DISABLED != 0);
+                    e[4] += usize::from(r.is_persistent() && r.flags & REF_IS_FULL_LOD == 0);
                     e[5] += usize::from(r.enable_parent);
                     e[6] += usize::from(!is_master(r.plugin));
                 }
@@ -262,9 +268,9 @@ pub fn run(a: &Args) -> Result<()> {
             if !r.is_persistent() || !ncount.contains_key(c) {
                 continue;
             }
-            let k = format!("disabled={} parent={} fulllod={} esp={} valid={}", u8::from(r.flags & 0x800 != 0), u8::from(r.enable_parent), u8::from(r.flags & 0x10000 != 0), u8::from(!is_master(r.plugin)), u8::from(valid.contains(id)));
+            let k = format!("disabled={} parent={} fulllod={} esp={} valid={}", u8::from(r.flags & REF_INITIALLY_DISABLED != 0), u8::from(r.enable_parent), u8::from(r.flags & REF_IS_FULL_LOD != 0), u8::from(!is_master(r.plugin)), u8::from(valid.contains(id)));
             let listed = trailing.contains(id);
-            if !r.enable_parent && is_master(r.plugin) && r.flags & 0x10000 == 0 && (r.flags & 0x800 != 0) != listed {
+            if !r.enable_parent && is_master(r.plugin) && r.flags & REF_IS_FULL_LOD == 0 && (r.flags & REF_INITIALLY_DISABLED != 0) != listed {
                 println!("    odd {} {c:?} {id:08X} {} [{}] flags {:08X} base flags {:08X}", if listed { "listed enabled " } else { "unlisted disabled" }, bases.get(&r.base).map(|b| b.editor_id.as_str()).unwrap_or("?"), p.plugin_names.get(r.plugin as usize).map(String::as_str).unwrap_or("?"), r.flags, bases.get(&r.base).map_or(0, |b| b.flags));
             }
             ht.entry(k).or_default()[usize::from(listed)] += 1;
@@ -363,13 +369,13 @@ pub fn run(a: &Args) -> Result<()> {
     // Overrides that clear Is Full LOD, by persistence and kind; Is Full LOD refs without one.
     let mut cleared: BTreeMap<String, usize> = BTreeMap::new();
     for (id, r) in &world.refs {
-        if r.flags & 0x10000 == 0 {
+        if r.flags & REF_IS_FULL_LOD == 0 {
             continue;
         }
         let ov = overrides.get(id);
         let kind = ov.map_or("no override".to_string(), |v| v.iter().map(|s| {
             let fl = u32::from_str_radix(s.rsplit(':').next().unwrap_or("0"), 16).unwrap_or(0);
-            format!("{}{}", s.rsplit_once(':').map_or(s.as_str(), |x| x.0), if fl & 0x10000 == 0 { " cleared" } else { " kept" })
+            format!("{}{}", s.rsplit_once(':').map_or(s.as_str(), |x| x.0), if fl & REF_IS_FULL_LOD == 0 { " cleared" } else { " kept" })
         }).collect::<Vec<_>>().join("+"));
         *cleared.entry(format!("persistent={} large={} {kind}", u8::from(r.is_persistent()), u8::from(valid.contains(id)))).or_default() += 1;
     }
@@ -400,8 +406,8 @@ pub fn run(a: &Args) -> Result<()> {
             let key = format!(
                 "large={} rnam={} disabled={} parent={} persistent={} winner={} base={} overrides={:?}",
                 u8::from(valid.contains(&id)),
-                u8::from(world.large_refs.iter().any(|l| l.2 == id)),
-                u8::from(pl.flags & 0x800 != 0),
+                u8::from(rnam.contains(&id)),
+                u8::from(pl.flags & REF_INITIALLY_DISABLED != 0),
                 u8::from(pl.enable_parent),
                 u8::from(pl.is_persistent()),
                 if overridden { "esp" } else { "master" },

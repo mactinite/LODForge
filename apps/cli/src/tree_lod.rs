@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use crate::object_atlas::find_ci;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -148,6 +150,17 @@ pub fn atlas_drop_levels(w: u32, h: u32) -> u32 {
     n
 }
 
+/// Largest side of the billboard packing [`build_with`] may make; [`atlas_dds`] writes it from the
+/// first mip that fits [TREE_ATLAS_MAX_DIM].
+const MAX_ATLAS_PACKING: u32 = 16384;
+
+/// Levels composed for a `w` x `h` packing: [TREE_ATLAS_MIPS] below the dropped ones, and never
+/// more than the chain down to 1x1 has (a small atlas would repeat its 1x1 level and its header
+/// would count more mips than its size allows).
+fn atlas_levels(w: u32, h: u32) -> u32 {
+    (TREE_ATLAS_MIPS + atlas_drop_levels(w, h)).min(crate::object_atlas::page_levels(w, h, u32::MAX))
+}
+
 /// Composes the billboard atlas: billboards with their see-through background set to their
 /// average colour (`TreeLODCreateAverageColor`), Lanczos mips that keep each billboard's alpha
 /// coverage, [TREE_ATLAS_MIPS] levels, BC7. A packing larger than [TREE_ATLAS_MAX_DIM] is
@@ -158,13 +171,13 @@ pub fn atlas_dds(p: &Profile, t: &TreeLod, gpu: &Gpu) -> Result<Option<Vec<u8>>>
         return Ok(None);
     }
     let drop = atlas_drop_levels(w, h);
-    let mips = TREE_ATLAS_MIPS + drop;
+    let mips = atlas_levels(w, h);
     let mut tiles = Vec::new();
     let mut density = Vec::new();
     let mut chains = Vec::new();
     for s in &t.slots {
         let Some(tree) = t.trees.iter().find(|tr| tr.crc == s.crc && tr.index != -1) else { continue };
-        let Some(bytes) = p.vfs.read(&tree.billboard.to_lowercase())? else { continue };
+        let Some(bytes) = p.vfs.read(&tree.billboard.to_ascii_lowercase())? else { continue };
         let info = lodforge_dds::parse(&bytes)?;
         let mut img = lodforge_dds::decode(&bytes, &info, 0)?;
         crate::object_atlas::fill_average_color(&mut img.rgba);
@@ -280,7 +293,8 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
     let Some(world) = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(&a.world)) else { bail!("worldspace {} not found", a.world) };
     let bases = read_tree_bases(lo)?;
     let lod = p.vfs.read(&format!("lodsettings\\{}.lod", world.editor_id))?.context("lodsettings missing")?;
-    let sw = (i32::from(i16::from_le_bytes([lod[0], lod[1]])), i32::from(i16::from_le_bytes([lod[2], lod[3]])));
+    let &[x0, x1, y0, y1, ..] = lod.as_slice() else { bail!("lodsettings\\{}.lod is too short ({} bytes)", world.editor_id, lod.len()) };
+    let sw = (i32::from(i16::from_le_bytes([x0, x1])), i32::from(i16::from_le_bytes([y0, y1])));
     let inputs = crate::object_export::load_inputs(&p)?;
     let mut seasons = vec![None];
     for s in &a.seasons {
@@ -291,11 +305,10 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
         None => Rules::default(),
     };
     rules.exclude.clone_from(&a.exclude);
-    let mut gpu = None;
     for season in seasons {
         let t = Instant::now();
         let swaps: HashMap<u32, u32> = season.map(|s| crate::object_export::base_swaps(&inputs, s)).unwrap_or_default();
-        let tl = build_with(world, &bases, sw, &swaps, &Vfs(&p.vfs), 16384, &rules);
+        let tl = build_with(world, &bases, sw, &swaps, &Vfs(&p.vfs), MAX_ATLAS_PACKING, &rules);
         if let Some(dir) = &a.placeholder_billboards {
             let n = write_placeholders(dir, &tl)?;
             println!("wrote {n} placeholder billboards under {}", dir.display());
@@ -310,7 +323,11 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
             }
         }
         if tl.types.is_empty() {
-            println!("{} [{name}]: {} tree bases, {} missing billboards (e.g. {:?}): no tree LOD (xLODGen: \"no resource billboards\")", world.editor_id, tl.trees.len(), tl.missing_billboards.len(), tl.missing_billboards.first());
+            if tl.atlas_overflow {
+                println!("{} [{name}]: {} tree bases: no tree LOD, their billboards do not fit the largest atlas ({MAX_ATLAS_PACKING} x {MAX_ATLAS_PACKING} px)", world.editor_id, tl.trees.len());
+            } else {
+                println!("{} [{name}]: {} tree bases, {} missing billboards (e.g. {:?}): no tree LOD (xLODGen: \"no resource billboards\")", world.editor_id, tl.trees.len(), tl.missing_billboards.len(), tl.missing_billboards.first());
+            }
             // DynDOLOD blanks the vanilla tree LOD of a worldspace without trees with an empty list
             // (4 bytes; golden3: ccKRTSSE001QNWorld, DLC2ApocryphaWorld). Vanilla .btt tiles stay.
             let lst = season_path(tl.list_path(), season.map(|s| s.code()));
@@ -322,10 +339,7 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
             }
             continue;
         }
-        if gpu.is_none() {
-            gpu = Some(Gpu::new()?);
-        }
-        let atlas = atlas_dds(&p, &tl, gpu.as_ref().unwrap())?;
+        let atlas = atlas_dds(&p, &tl, Gpu::shared()?)?;
         let mut n = write(&a.out, &tl, season.map(|s| s.code()), atlas.as_deref())?;
         if a.dyndolod.is_some() {
             n += write_dyndolod_extras(&a.out, lo, &tl, season.map(|s| s.code()))?;
@@ -339,25 +353,19 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
     Ok(())
 }
 
-fn find_ci(dir: &Path, rel: &str) -> Option<PathBuf> {
-    let mut cur = dir.to_path_buf();
-    for part in rel.split('\\') {
-        let next = std::fs::read_dir(&cur).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part))?;
-        cur = next.path();
-    }
-    Some(cur)
-}
 
 /// BTT references per type, sorted, with rotation dropped: (type, form id, x, y, z, scale) bits.
 fn btt_refs(bytes: &[u8]) -> Vec<(i32, u32, [u32; 4])> {
-    let u = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    // (A file cut short gives the references before the cut.)
+    let u = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let mut out = Vec::new();
     let mut o = 4;
-    for _ in 0..u(0) {
-        let (index, count) = (u(o) as i32, u(o + 4));
+    'types: for _ in 0..u(0).unwrap_or(0) {
+        let (Some(index), Some(count)) = (u(o), u(o + 4)) else { break };
         o += 8;
         for _ in 0..count {
-            out.push((index, u(o + 20), [u(o), u(o + 4), u(o + 8), u(o + 16)]));
+            let (Some(x), Some(y), Some(z), Some(scale), Some(id)) = (u(o), u(o + 4), u(o + 8), u(o + 16), u(o + 20)) else { break 'types };
+            out.push((index as i32, id, [x, y, z, scale]));
             o += 32;
         }
     }
@@ -384,7 +392,7 @@ fn compare_golden(golden: &Path, t: &TreeLod, atlas: Option<&[u8]>) -> Result<()
         Some(g) => {
             println!("  golden LST: differs ({} vs {} bytes)", ours_list.len(), g.len());
             for (i, (a, b)) in ours_list[4..].chunks(32).zip(g.get(4..).unwrap_or(&[]).chunks(32)).enumerate() {
-                if a != b {
+                if a != b && a.len() == 32 && b.len() == 32 {
                     let f = |c: &[u8]| -> Vec<f32> { c[4..28].chunks(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect() };
                     println!("    entry {i}: ours idx {} {:?} golden idx {} {:?}", i32::from_le_bytes(a[..4].try_into().unwrap()), f(a), i32::from_le_bytes(b[..4].try_into().unwrap()), f(b));
                 }
@@ -441,5 +449,11 @@ mod tests {
         assert_eq!(atlas_drop_levels(8192, 4096), 1);
         assert_eq!(atlas_drop_levels(8192, 8192), 1);
         assert_eq!(atlas_drop_levels(16384, 8192), 2);
+        // Eight levels are written, fewer only where the atlas has fewer.
+        assert_eq!(atlas_levels(4096, 2048), 8);
+        assert_eq!(atlas_levels(8192, 4096), 9);
+        assert_eq!(atlas_levels(128, 256), 8);
+        assert_eq!(atlas_levels(64, 32), 7);
+        assert_eq!(atlas_levels(1, 1), 1);
     }
 }

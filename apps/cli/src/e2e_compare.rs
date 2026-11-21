@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rayon::prelude::*;
 
+use crate::object_atlas::find_ci;
 use crate::profile::ProfileArgs;
 
 #[derive(clap::Args)]
@@ -32,15 +33,6 @@ pub struct Args {
     pub json: Option<PathBuf>,
 }
 
-/// Case-insensitive path lookup under `root`.
-fn find_ci(root: &Path, rel: &str) -> Option<PathBuf> {
-    let mut cur = root.to_path_buf();
-    for part in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
-        let next = std::fs::read_dir(&cur).ok()?.filter_map(|e| e.ok()).find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part))?;
-        cur = next.path();
-    }
-    Some(cur)
-}
 
 /// Every file under `root` as (lower-case relative path, size).
 fn inventory(root: &Path) -> BTreeMap<String, u64> {
@@ -195,7 +187,7 @@ pub fn run(a: &Args) -> Result<()> {
     let od = find_ci(&a.ours, &format!("meshes\\terrain\\{w}\\objects"));
     let gd = find_ci(&a.golden, &format!("meshes\\terrain\\{w}\\objects"));
     if let (Some(od), Some(gd)) = (&od, &gd) {
-        let is_default = |n: &str| n.ends_with(".bto") && !n.split('.').any(|p| ["SPR", "SUM", "AUT", "WIN"].contains(&p));
+        let is_default = |n: &str| n.ends_with(".bto") && !n.split('.').any(|p| crate::object_atlas::is_season_code(p));
         let names_o: HashSet<String> = std::fs::read_dir(od)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| is_default(n)).collect();
         let names_g: HashSet<String> = std::fs::read_dir(gd)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| is_default(n)).collect();
         let mut common: Vec<String> = names_o.intersection(&names_g).cloned().collect();
@@ -208,14 +200,16 @@ pub fn run(a: &Args) -> Result<()> {
         crate::object_lod::compare_dir(od, gd, &common, crate::object_lod::CompareMode { tolerant: a.tolerant, geometry_only: false, grid: 0.1 })?;
         // Geometry only: per file, triangles by world position (atlas UVs and texture paths
         // cannot match: the atlases are packed differently).
-        // (level, grass?) -> (golden, ours, common)
-        let res: Vec<(i32, [(usize, usize, usize); 2])> = common
+        // (level, grass?) -> (golden, ours, common), and for LOD4 files with grass the grass
+        // triangles by centroid within a tolerance (each file is read once for both).
+        let res: Vec<(i32, [(usize, usize, usize); 2], Option<[usize; 3]>)> = common
             .par_iter()
             .filter_map(|n| {
                 let level: i32 = n.split('.').nth(1)?.parse().ok()?;
                 let (o, g) = (geometry(&std::fs::read(od.join(n)).ok()?)?, geometry(&std::fs::read(gd.join(n)).ok()?)?);
                 let m = |g: &Vec<GeoTri>, o: &Vec<GeoTri>| (g.len(), o.len(), crate::object_lod::multiset_common(g, o));
-                Some((level, [m(&g.1, &o.1), m(&g.0, &o.0)]))
+                let near = (level == 4 && (!g.0.is_empty() || !o.0.is_empty())).then(|| [g.0.len(), near_common(&g.0, &o.0, 1.0), near_common(&g.0, &o.0, 4.0)]);
+                Some((level, [m(&g.1, &o.1), m(&g.0, &o.0)], near))
             })
             .collect();
         println!("  geometry only (positions, 0.25-unit grid; atlas UVs and texture paths cannot match):");
@@ -231,14 +225,7 @@ pub fn run(a: &Args) -> Result<()> {
             }
         }
         // Grass by triangle centroid within a tolerance (LOD4 only).
-        let grass4: Vec<&String> = common.iter().filter(|n| n.split('.').nth(1) == Some("4")).collect();
-        let near: Vec<[usize; 3]> = grass4
-            .par_iter()
-            .filter_map(|n| {
-                let (o, g) = (geometry(&std::fs::read(od.join(n)).ok()?)?, geometry(&std::fs::read(gd.join(n)).ok()?)?);
-                (!g.0.is_empty() || !o.0.is_empty()).then(|| [g.0.len(), near_common(&g.0, &o.0, 1.0), near_common(&g.0, &o.0, 4.0)])
-            })
-            .collect();
+        let near: Vec<[usize; 3]> = res.iter().filter_map(|r| r.2).collect();
         let tot = near.iter().fold([0usize; 3], |a, r| [a[0] + r[0], a[1] + r[1], a[2] + r[2]]);
         if tot[0] > 0 {
             let pc = |v: usize| 100.0 * v as f64 / tot[0] as f64;
@@ -298,68 +285,6 @@ pub fn run(a: &Args) -> Result<()> {
                 };
                 format!("{b} [{}{}{parent}]", p.plugin_names.get(r.plugin as usize).map(String::as_str).unwrap_or("?"), if r.flags & 0x800 != 0 { ", initially disabled" } else { "" })
             };
-            // LODFORGE_DYNFIELDS=1: golden [Objects] field values against reference properties.
-            if std::env::var_os("LODFORGE_DYNFIELDS").is_some() {
-                let text = lodforge_dyndolod::ini::decode(&std::fs::read(&g).unwrap_or_default());
-                let mut table: BTreeMap<(usize, String, String), usize> = BTreeMap::new();
-                let mut in_obj = false;
-                for l in text.lines() {
-                    if l.starts_with('[') {
-                        in_obj = l.eq_ignore_ascii_case("[Objects]");
-                        continue;
-                    }
-                    let f: Vec<&str> = l.split(',').collect();
-                    if !in_obj || f.len() < 16 {
-                        continue;
-                    }
-                    let Some(id) = f[14].parse::<u32>().ok().and_then(|local| lodforge_dyndolod::bases::global_id(&p.load_order, f[15], local)) else { continue };
-                    let Some(r) = world.refs.get(&id) else { continue };
-                    let b = bases.get(&r.base);
-                    let props = [
-                        ("disabled", r.flags & 0x800 != 0),
-                        ("persistent", r.flags & 0x400 != 0),
-                        ("parent", r.enable_parent),
-                        ("opposite", r.enable_parent && r.enable_parent_flags & 1 != 0),
-                        ("parent=self", f[7] == f[14] && f[8].eq_ignore_ascii_case(f[15])),
-                        ("large", world.large_refs.iter().any(|x| x.2 == id)),
-                        ("door", b.is_some_and(|b| &b.signature == b"DOOR")),
-                        ("far", f[2] == "1"),
-                    ];
-                    if std::env::var_os("LODFORGE_DYNJOINT").is_some() {
-                        let pf = world.refs.get(&r.enable_parent_id).map(|x| x.flags & 0x800 != 0);
-                        let key = format!("f4={} f5={} f6={} f7={} f13={} f17={}", f[3], f[4], f[5], f[6], f[12], f[16]);
-                        let pr = format!("dis={} par={} opp={} pdis={:?} pers={} far={}", u8::from(r.flags & 0x800 != 0), u8::from(r.enable_parent && !(f[7] == f[14])), u8::from(r.enable_parent && r.enable_parent_flags & 1 != 0), pf, u8::from(r.flags & 0x400 != 0), f[2]);
-                        *table.entry((0, key, pr)).or_default() += 1;
-                        continue;
-                    }
-                    for (i, v) in f.iter().enumerate() {
-                        if matches!(i, 0 | 1 | 7 | 8 | 14 | 15) {
-                            continue;
-                        }
-                        for (name, on) in props {
-                            *table.entry((i + 1, format!("{v:?}"), format!("{name}={on}"))).or_default() += 1;
-                        }
-                    }
-                }
-                let mut last = (0, String::new());
-                for ((i, v, prop), n) in &table {
-                    if (*i, v.clone()) != last {
-                        println!("  field {i} = {v}:");
-                        last = (*i, v.clone());
-                    }
-                    println!("      {prop}: {n}");
-                }
-            }
-            // LODFORGE_DYNBASE=<EditorID>: every reference of that base with its set and position.
-            if let Ok(want) = std::env::var("LODFORGE_DYNBASE") {
-                let mut rows: Vec<String> = world.refs.iter().filter(|(_, r)| bases.get(&r.base).is_some_and(|b| b.editor_id.eq_ignore_ascii_case(&want))).map(|(id, r)| {
-                    let set = match (so.contains(id), sg.contains(id)) { (true, true) => "both", (true, false) => "ours", (false, true) => "golden", _ => "none" };
-                    format!("  {set:6} {id:08X} cell {:4},{:4} pos {:9.1} {:9.1} {:8.1} flags {:08X} scale {:.2} large {}", (r.position[0] / 4096.0).floor(), (r.position[1] / 4096.0).floor(), r.position[0], r.position[1], r.position[2], r.flags, r.scale, world.large_refs.iter().any(|l| l.2 == *id))
-                }).collect();
-                rows.sort();
-                println!("{}", rows.join("
-"));
-            }
             for (name, set) in [("ours only", so.difference(&sg).collect::<Vec<_>>()), ("golden only", sg.difference(&so).collect::<Vec<_>>())] {
                 let mut by: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
                 for id in set {
@@ -378,7 +303,7 @@ pub fn run(a: &Args) -> Result<()> {
             let (mut files, mut empty) = (0, 0);
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if !name.ends_with(".btt") || name.split('.').any(|p| ["SPR", "SUM", "AUT", "WIN"].contains(&p)) {
+                if !name.ends_with(".btt") || name.split('.').any(|p| crate::object_atlas::is_season_code(p)) {
                     continue;
                 }
                 let Ok(b) = std::fs::read(e.path()) else { continue };
@@ -391,6 +316,10 @@ pub fn run(a: &Args) -> Result<()> {
                 let rf = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
                 let mut o = 4;
                 for _ in 0..rd(0) {
+                    // (A file cut short gives the references before the cut.)
+                    if o + 8 > b.len() {
+                        break;
+                    }
                     let (ty, n) = (rd(o), rd(o + 4) as usize);
                     o += 8;
                     for _ in 0..n {
@@ -409,7 +338,7 @@ pub fn run(a: &Args) -> Result<()> {
         let same_block = ro.iter().filter(|(k, v)| rg.get(k).is_some_and(|g| g.0 == v.0)).count();
         let same_scale = ro.iter().filter(|(k, v)| rg.get(k).is_some_and(|g| (g.2 - v.2).abs() < 1e-3)).count();
         println!("tree LOD: ours {} references in {fo} files ({eo} empty), golden {} in {fg} files ({eg} empty); common {both}, same block {same_block}, same scale {same_scale}", ro.len(), rg.len());
-        let lst = |dir: &Path| std::fs::read(dir.join(format!("{w}.lst"))).ok().map(|b| i32::from_le_bytes(b[0..4].try_into().unwrap()));
+        let lst = |dir: &Path| std::fs::read(dir.join(format!("{w}.lst"))).ok().and_then(|b| b.get(0..4).map(|n| i32::from_le_bytes(n.try_into().unwrap())));
         println!("  LST types: ours {:?}, golden {:?}", lst(&td_o), lst(&td_g));
         if let Ok(worlds) = lodforge_esp::scan_worldspaces(&p.load_order)
             && let Some(world) = worlds.iter().find(|x| x.editor_id.eq_ignore_ascii_case(w))
@@ -421,87 +350,6 @@ pub fn run(a: &Args) -> Result<()> {
                 let tilt = |rad: f32| { let d = f64::from(rad).to_degrees().rem_euclid(360.0); d.min(360.0 - d) };
                 format!("{b} [{}{}{}{}]", p.plugin_names.get(r.plugin as usize).map(String::as_str).unwrap_or("?"), if r.flags & 0x800 != 0 { ", disabled" } else { "" }, if r.enable_parent { ", parent" } else { "" }, if tilt(r.rotation[0]).max(tilt(r.rotation[1])) > 30.0 { ", tilted" } else { "" })
             };
-            // LODFORGE_TILT_IDS=<file with comma-separated ids DynDOLOD excluded for tilt>: rotation
-            // statistics of those against the trees DynDOLOD kept.
-            if let Ok(path) = std::env::var("LODFORGE_TILT_IDS") {
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                let excluded: Vec<u32> = text.split(',').filter_map(|t| u32::from_str_radix(t.trim(), 16).ok()).collect();
-                let measures = |id: &u32| -> Option<(f64, f64, f64)> {
-                    let r = world.refs.get(id)?;
-                    let n = |rad: f32| { let d = f64::from(rad).to_degrees().rem_euclid(360.0); d.min(360.0 - d) };
-                    let (x, y) = (n(r.rotation[0]), n(r.rotation[1]));
-                    // Angle of the rotated up vector from vertical (Euler XYZ as the engine applies it).
-                    let (cx, sx, cy, sy) = (f64::from(r.rotation[0]).cos(), f64::from(r.rotation[0]).sin(), f64::from(r.rotation[1]).cos(), f64::from(r.rotation[1]).sin());
-                    let _ = (sx, sy);
-                    let up = (cx * cy).clamp(-1.0, 1.0).acos().to_degrees();
-                    Some((x, y, up))
-                };
-                let stats = |name: &str, ids: Vec<u32>| {
-                    let v: Vec<(f64, f64, f64)> = ids.iter().filter_map(measures).collect();
-                    let mut maxs: Vec<f64> = v.iter().map(|m| m.0.max(m.1)).collect();
-                    let mut ups: Vec<f64> = v.iter().map(|m| m.2).collect();
-                    maxs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    ups.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    let q = |s: &Vec<f64>, f: f64| s.get(((s.len() as f64 - 1.0) * f) as usize).copied().unwrap_or(f64::NAN);
-                    println!("  {name}: {} refs; max(|rx|,|ry|) min {:.2} p50 {:.2} max {:.2}; up-vector tilt min {:.2} p50 {:.2} max {:.2}", v.len(), q(&maxs, 0.0), q(&maxs, 0.5), q(&maxs, 1.0), q(&ups, 0.0), q(&ups, 0.5), q(&ups, 1.0));
-                };
-                stats("DynDOLOD excluded (tilt)", excluded.clone());
-                let raw = |id: &u32| world.refs.get(id).map(|r| format!("{id:08X} rx {:.2} ry {:.2} rz {:.2}", f64::from(r.rotation[0]).to_degrees(), f64::from(r.rotation[1]).to_degrees(), f64::from(r.rotation[2]).to_degrees())).unwrap_or_default();
-                for id in excluded.iter().take(12) {
-                    println!("    excluded {}", raw(id));
-                }
-                // Rule: signed degrees of the stored rotation, rx > 30 or ry > 30.
-                let norm = |rad: f32| { let d = f64::from(rad).to_degrees().rem_euclid(360.0); if d > 180.0 { d - 360.0 } else { d } };
-                let signed = |id: &u32| world.refs.get(id).map(|r| norm(r.rotation[0]) > 30.0 || norm(r.rotation[1]) > 30.0);
-                let ex_hit = excluded.iter().filter(|id| signed(id) == Some(true)).count();
-                let kept_hit = rg.keys().filter(|id| signed(id) == Some(true)).count();
-                println!("    signed rule: excluded predicted {ex_hit}/{}, kept wrongly predicted {kept_hit}/{}", excluded.len(), rg.len());
-                for id in excluded.iter().filter(|id| signed(id) == Some(false)) {
-                    println!("    excluded-not-signed {}", raw(id));
-                }
-                // Raw stored radians in degrees (no normalisation), as xEdit shows them.
-                let rawd = |id: &u32| world.refs.get(id).map(|r| { let w = |rad: f32| { let d = lodforge_dyndolod::export::degrees(rad); d > 30.0 && d < 330.0 }; w(r.rotation[0]) || w(r.rotation[1]) });
-                let up = |id: &u32| world.refs.get(id).map(|r| (f64::from(r.rotation[0]).cos() * f64::from(r.rotation[1]).cos()).clamp(-1.0, 1.0).acos().to_degrees()).unwrap_or(0.0);
-                let mut kept_up: Vec<(f64, u32)> = rg.keys().map(|id| (up(id), *id)).collect();
-                kept_up.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-                println!("    up-vector tilt of kept trees, largest: {}", kept_up.iter().take(8).map(|(t, id)| format!("{id:08X} {t:.2} [{}]", raw(id))).collect::<Vec<_>>().join("; "));
-                println!("    up-vector tilt of the unexplained exclusions: {}", excluded.iter().filter(|id| signed(id) == Some(false)).map(|id| format!("{id:08X} {:.2}", up(id))).collect::<Vec<_>>().join(", "));
-                for id in rg.keys().filter(|id| rawd(id) == Some(true)) { println!("    raw-kept {}", raw(id)); }
-                println!("    raw rule: excluded predicted {}/{}, kept wrongly predicted {}", excluded.iter().filter(|id| rawd(id) == Some(true)).count(), excluded.len(), rg.keys().filter(|id| rawd(id) == Some(true)).count());
-                let mut wrong: Vec<&u32> = rg.keys().filter(|id| signed(id) == Some(true)).collect();
-                wrong.sort();
-                for id in wrong.iter().take(14) {
-                    let b = world.refs.get(id).and_then(|r| bases.get(&r.base)).map(|b| b.editor_id.clone()).unwrap_or_default();
-                    println!("    kept-but-signed {} {b} plugin {}", raw(id), world.refs.get(id).map(|r| p.plugin_names[r.plugin as usize].clone()).unwrap_or_default());
-                }
-                let mut kept_tilted: Vec<&u32> = rg.keys().filter(|id| measures(id).is_some_and(|m| m.0.max(m.1) > 30.0)).collect();
-                kept_tilted.sort();
-                println!("    kept with max(|rx|,|ry|) > 30: {}", kept_tilted.len());
-                for id in kept_tilted.iter().take(16) {
-                    println!("    kept {}", raw(id));
-                }
-                stats("DynDOLOD kept", rg.keys().copied().collect());
-            }
-            if let Ok(path) = std::env::var("LODFORGE_CITY_IDS") {
-                let city: HashSet<u32> = std::fs::read_to_string(&path).unwrap_or_default().split(',').filter_map(|t| u32::from_str_radix(t.trim(), 16).ok()).collect();
-                let ours_only: Vec<u32> = ro.keys().filter(|k| !rg.contains_key(k)).copied().collect();
-                let in_city = ours_only.iter().filter(|k| city.contains(k)).count();
-                println!("  city bounds: {} DynDOLOD exclusions, {in_city} of our {} extra trees among them", city.len(), ours_only.len());
-                let mut cells: BTreeMap<(i32, i32), usize> = BTreeMap::new();
-                for id in &city {
-                    if let Some(r) = world.refs.get(id) {
-                        *cells.entry(((r.position[0] / 4096.0).floor() as i32, (r.position[1] / 4096.0).floor() as i32)).or_default() += 1;
-                    }
-                }
-                println!("  city-bound cells: {cells:?}");
-                let mut rest: BTreeMap<(i32, i32), usize> = BTreeMap::new();
-                for id in ours_only.iter().filter(|k| !city.contains(k)) {
-                    if let Some(r) = world.refs.get(id) {
-                        *rest.entry(((r.position[0] / 4096.0).floor() as i32, (r.position[1] / 4096.0).floor() as i32)).or_default() += 1;
-                    }
-                }
-                println!("  other extra trees by cell: {rest:?}");
-            }
             for (name, ids) in [("ours only", ro.keys().filter(|k| !rg.contains_key(k)).collect::<Vec<_>>()), ("golden only", rg.keys().filter(|k| !ro.contains_key(k)).collect::<Vec<_>>())] {
                 let mut by: HashMap<String, usize> = HashMap::new();
                 for id in ids {

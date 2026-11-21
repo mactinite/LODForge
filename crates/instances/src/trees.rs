@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use half::f16;
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, write};
+use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::hash::{angle_rad, angle_u16, cell_of, dequantize_rel, quantize_rel, ref_hash};
 use crate::{Error, Result};
 
@@ -132,7 +132,30 @@ impl TreeFile {
         Chunk { tag: *b"TTYP", data: b.0 }
     }
 
+    /// What the file stores in 16 bits must fit (records index `TTYP` with a `u16`).
+    fn validate(&self) -> Result<()> {
+        self.common.validate()?;
+        fits_u16(self.types.len(), "more than 65,535 tree types")?;
+        for t in &self.types {
+            fits_u16(t.bases.len(), "more than 65,535 bases in a tree type")?;
+            for s in [&t.name, &t.model, &t.lod4] {
+                fits_str(s)?;
+            }
+        }
+        for m in &self.meshes {
+            fits_u16(m.shapes.len(), "more than 65,535 shapes in a tree mesh")?;
+            fits_str(&m.model)?;
+            for s in &m.shapes {
+                for t in [&s.name, &s.diffuse, &s.normal] {
+                    fits_str(t)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_bytes(&self, opts: WriteOptions) -> Result<Vec<u8>> {
+        self.validate()?;
         let mut chunks = self.common.chunks();
         chunks.push(self.type_chunk());
         if let Some(m) = self.mesh_chunk() {

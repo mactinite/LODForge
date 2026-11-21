@@ -1,6 +1,8 @@
 //! Offline output audit: bounded-memory NIF/DDS checks, asset resolution and material inventories.
 //! This does not validate the game's shader interpretation or every plugin form reference.
 
+// (The example uses a part of the shared profile module.)
+#[allow(dead_code)]
 #[path = "../src/profile.rs"]
 mod profile;
 

@@ -11,8 +11,10 @@ pub mod scene;
 
 use std::collections::HashMap;
 
+use lodforge_nif::flags;
+
 pub use render::{Basis, Job, Light, Pass, Renderer, TexData, View};
-pub use scene::{LoadOptions, Scene};
+pub use scene::Scene;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
@@ -39,12 +41,16 @@ pub fn billboard_scale() -> f32 {
     f32::from_bits(BILLBOARD_SCALE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// TexGen `TreeBillboardsDirect` and `Ambient` defaults (the impostor pre-lighting uses them too).
+pub const TREE_BILLBOARD_DIRECT: f32 = 1.35;
+pub const TREE_BILLBOARD_AMBIENT: f32 = 0.55;
+
 impl Default for Settings {
     /// TexGen defaults for tree billboards (UPP 11.0, 32..1024 px, Direct 1.35, Ambient 0.55,
     /// light from the top), times [billboard_scale].
     fn default() -> Self {
         let k = billboard_scale();
-        Settings { units_per_pixel: 11.0 / k, min_size: 32, max_size: ((1024.0 * k) as u32).clamp(256, 4096), light: Light { direct: 1.35, ambient: 0.55, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: 128 }
+        Settings { units_per_pixel: 11.0 / k, min_size: 32, max_size: ((1024.0 * k) as u32).clamp(256, 4096), light: Light { direct: TREE_BILLBOARD_DIRECT, ambient: TREE_BILLBOARD_AMBIENT, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: 128 }
     }
 }
 
@@ -74,6 +80,10 @@ fn opaque(px: &[u8], thr: u8) -> bool {
 
 /// Opaque bounding box (left col, right col, top row, bottom row) of a coverage image.
 fn opaque_box(rgba: &[u8], w: u32, h: u32, thr: u8) -> Option<(u32, u32, u32, u32)> {
+    // A render that failed comes back empty.
+    if rgba.len() != w as usize * h as usize * 4 {
+        return None;
+    }
     let (mut l, mut r, mut t, mut b) = (u32::MAX, 0, u32::MAX, 0);
     for y in 0..h {
         for x in 0..w {
@@ -213,6 +223,9 @@ pub fn make_billboards(gpu: &lodforge_gpu::Gpu, renderer: &Renderer, items: &[It
         .map(|m| {
             let (w, h, width, depth, height, shift_z) = m?;
             let (rgba, normal) = imgs.next()?;
+            if rgba.len() != w as usize * h as usize * 4 {
+                return None;
+            }
             Some(Billboard { width_px: w, height_px: h, rgba, normal, width, depth, height, shift_z })
         })
         .collect()
@@ -304,6 +317,9 @@ pub fn make_rendered_billboards(gpu: &lodforge_gpu::Gpu, renderer: &Renderer, it
                 let (rgba, normal) = imgs.next().unwrap_or_default();
                 ViewImage { width_px: w, height_px: h, rgba, normal: normal.unwrap_or_default(), width, height, adjust, shift_z }
             });
+            if views.iter().any(|v| v.rgba.len() != v.width_px as usize * v.height_px as usize * 4) {
+                return None;
+            }
             let h = views[0].height_px;
             let width = views[0].width_px as f32 * views[0].height / h as f32;
             // Side silhouette extent about the origin, not quantised (fits the golden trunks).
@@ -572,12 +588,12 @@ pub fn resolve_textures(scene: &mut Scene, exists: impl Fn(&str) -> bool) {
                 m.texture_names.push(orig);
             }
         }
-        let uses_glow = flags2 & ((1 << 6) | (1 << 25) | (1 << 26) | (1 << 27)) != 0;
+        let uses_glow = flags2 & (flags::SLSF2_GLOW_MAP | flags::SLSF2_SOFT_LIGHTING | flags::SLSF2_RIM_LIGHTING | flags::SLSF2_BACK_LIGHTING) != 0;
         if !uses_glow {
             m.glow.clear();
         }
         let keep: Vec<String> = [m.diffuse.clone(), m.normal.clone(), m.glow.clone()].into_iter().filter(|p| !p.is_empty()).collect();
-        let back_light = flags2 & (1 << 27) != 0;
+        let back_light = flags2 & flags::SLSF2_BACK_LIGHTING != 0;
         m.texture_names.retain(|t| {
             let l = t.to_ascii_lowercase();
             exists(&l) && (keep.contains(&l) || back_light)

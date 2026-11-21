@@ -40,7 +40,14 @@ pub struct Settings {
 
 pub const LEVELS: [i32; 4] = [4, 8, 16, 32];
 
-/// 0..3 for levels 4, 8, 16, 32.
+/// Index of `level` in [`LEVELS`]; `None` for anything that is not a LOD level. Unlike
+/// [`level_index`] (and `lodforge_objlod::grid::level_index`, which maps other values to 0) it
+/// does not turn a wrong level into a valid one.
+pub fn level_index_checked(level: i32) -> Option<usize> {
+    LEVELS.iter().position(|&l| l == level)
+}
+
+/// 0..3 for levels 4, 8, 16, 32; every other value maps to 3 (see [`level_index_checked`]).
 pub fn level_index(level: i32) -> usize {
     match level {
         4 => 0,

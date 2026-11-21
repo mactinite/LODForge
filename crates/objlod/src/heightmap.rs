@@ -26,9 +26,13 @@ use std::collections::HashMap;
 
 use crate::build::BuiltShape;
 
-pub const POINTS: usize = 33;
+/// Samples per cell side (the LAND vertex grid).
+pub const POINTS: usize = lodforge_btr::input::GRID;
 pub const NONE: f32 = f32::MIN;
-const STEP: f32 = 128.0;
+/// Game units between samples.
+const STEP: f32 = lodforge_btr::input::STEP_UNITS;
+/// Grid steps per cell side.
+const STEPS: i64 = lodforge_btr::input::CELL_STEPS as i64;
 
 /// Cell -> 33 x 33 heights (x outer).
 pub type Cells = HashMap<(i32, i32), Vec<f32>>;
@@ -76,19 +80,11 @@ fn raise_triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3], cells: &mut Cells) {
 /// Raises the sample at global grid point (k, m) in every cell that holds it (a point on a
 /// cell's far edge belongs to the neighbour too).
 fn raise_point(k: i64, m: i64, z: f32, cells: &mut Cells) {
-    let (cx, i) = (k.div_euclid(32), k.rem_euclid(32) as usize);
-    let (cy, j) = (m.div_euclid(32), m.rem_euclid(32) as usize);
-    let mut targets = vec![(cx, cy, i, j)];
-    if i == 0 {
-        targets.push((cx - 1, cy, 32, j));
-    }
-    if j == 0 {
-        targets.push((cx, cy - 1, i, 32));
-    }
-    if i == 0 && j == 0 {
-        targets.push((cx - 1, cy - 1, 32, 32));
-    }
-    for (cx, cy, i, j) in targets {
+    let (cx, i) = (k.div_euclid(STEPS), k.rem_euclid(STEPS) as usize);
+    let (cy, j) = (m.div_euclid(STEPS), m.rem_euclid(STEPS) as usize);
+    let far = POINTS - 1;
+    let targets = [Some((cx, cy, i, j)), (i == 0).then_some((cx - 1, cy, far, j)), (j == 0).then_some((cx, cy - 1, i, far)), (i == 0 && j == 0).then_some((cx - 1, cy - 1, far, far))];
+    for (cx, cy, i, j) in targets.into_iter().flatten() {
         let v = cells.entry((cx as i32, cy as i32)).or_insert_with(|| vec![NONE; POINTS * POINTS]);
         let at = i * POINTS + j;
         if v[at] < z {
@@ -121,8 +117,8 @@ pub fn merge(into: &mut Cells, from: Cells) {
 /// the west). Cells that end up without a sample are dropped.
 pub fn finish(points: &Cells) -> Cells {
     let at = |x: i32, y: i32, i: i64, j: i64| -> f32 {
-        let (x, i) = if i < 0 { (x - 1, i + 32) } else { (x, i) };
-        let (y, j) = if j < 0 { (y - 1, j + 32) } else { (y, j) };
+        let (x, i) = if i < 0 { (x - 1, i + STEPS) } else { (x, i) };
+        let (y, j) = if j < 0 { (y - 1, j + STEPS) } else { (y, j) };
         points.get(&(x, y)).map_or(NONE, |v| v[i as usize * POINTS + j as usize])
     };
     let mut candidates: Vec<(i32, i32)> = points.keys().flat_map(|&(x, y)| [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]).collect();

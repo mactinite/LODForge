@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 use wgpu::util::DeviceExt;
 
+use lodforge_nif::flags;
+
 use crate::scene::{Mesh, Scene};
 
 #[repr(C)]
@@ -82,7 +84,8 @@ impl TexData {
         }
         .filter(|_| info.width % 4 == 0 && info.height % 4 == 0 && !decode);
         let (w, h) = (info.width, info.height);
-        let levels: Vec<(usize, usize, u32, u32)> = info.mips().into_iter().enumerate().take_while(|(i, m)| m.2 == (w >> i).max(1) && m.3 == (h >> i).max(1) && m.0 + m.1 <= bytes.len()).map(|(_, m)| m).collect();
+        // `parse` has checked the sizes, the level count and that the file holds every level.
+        let levels = info.mips();
         if levels.is_empty() {
             return None;
         }
@@ -251,6 +254,8 @@ pub struct Renderer {
     black: wgpu::TextureView,
     /// Uploaded source textures by path, and their size in bytes.
     cache: std::cell::RefCell<(HashMap<String, wgpu::TextureView>, u64)>,
+    /// `TG_MAT` is set: print the material values of every draw.
+    debug_materials: bool,
 }
 
 /// Horizontal view coordinate of a model-space point for a yaw (degrees).
@@ -264,18 +269,32 @@ fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }
 }
 
-fn upload(gpu: &lodforge_gpu::Gpu, t: &TexData) -> wgpu::Texture {
+/// Levels to leave out from the top so the texture fits the device (`max` =
+/// `max_texture_dimension_2d`): 0 for a texture within the limit; `None` when no level that can
+/// be uploaded fits (block-compressed levels must stay whole blocks).
+fn levels_to_skip(t: &TexData, max: u32) -> Option<u32> {
+    (0..t.level_count()).find(|&l| {
+        let (w, h) = ((t.width >> l).max(1), (t.height >> l).max(1));
+        w <= max && h <= max && (l == 0 || t.bc.is_none() || (w % 4 == 0 && h % 4 == 0))
+    })
+}
+
+/// The texture on the GPU, from the first level the device can hold (a 16K source on a device
+/// limited to 8192 starts at its second level); `None` when it has no such level.
+fn upload(gpu: &lodforge_gpu::Gpu, t: &TexData) -> Option<wgpu::Texture> {
+    let skip = levels_to_skip(t, gpu.device.limits().max_texture_dimension_2d)?;
+    let (width, height) = ((t.width >> skip).max(1), (t.height >> skip).max(1));
     let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("source"),
-        size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 },
-        mip_level_count: t.level_count(),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: t.level_count() - skip,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: t.bc.as_ref().map(|b| b.0).unwrap_or(wgpu::TextureFormat::Rgba8Unorm),
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    for lvl in 0..t.level_count() as usize {
+    for lvl in skip as usize..t.level_count() as usize {
         let (mw, mh) = ((t.width >> lvl).max(1), (t.height >> lvl).max(1));
         let (data, bpr, rows, ew, eh) = match &t.bc {
             // Block rows; the copy covers the physical (block-rounded) size.
@@ -286,41 +305,41 @@ fn upload(gpu: &lodforge_gpu::Gpu, t: &TexData) -> wgpu::Texture {
             None => (&t.mips[lvl], mw * 4, mh, mw, mh),
         };
         gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: lvl as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: lvl as u32 - skip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             data,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(rows) },
             wgpu::Extent3d { width: ew, height: eh, depth_or_array_layers: 1 },
         );
     }
-    tex
+    Some(tex)
 }
 
 fn solid(gpu: &lodforge_gpu::Gpu, rgba: [u8; 4]) -> wgpu::TextureView {
-    upload(gpu, &TexData { width: 1, height: 1, mips: vec![rgba.to_vec()], bc: None }).create_view(&Default::default())
+    upload(gpu, &TexData { width: 1, height: 1, mips: vec![rgba.to_vec()], bc: None }).expect("a 1x1 texture fits every device").create_view(&Default::default())
 }
 
 /// Material uniforms of a mesh (TexGen's `LoadScene` shader parameters): specular, glossiness and
 /// lighting effects, own-emit colour, flags.
-fn material(m: &Mesh, textures: &HashMap<String, TexData>) -> ([f32; 4], [f32; 4], [f32; 4], u32) {
+fn material(m: &Mesh, textures: &HashMap<String, TexData>, debug: bool) -> ([f32; 4], [f32; 4], [f32; 4], u32) {
     let mut flags = 0;
     let (mut spec, mut spec2, mut emit) = ([0.0; 4], [0.0; 4], [0.0; 4]);
     let has_slot2 = !m.glow.is_empty() && textures.contains_key(&m.glow);
     if let Some(l) = &m.shader {
-        if l.flags1 & 1 != 0 {
+        if l.flags1 & flags::SLSF1_SPECULAR != 0 {
             flags |= flag::SPECULAR;
         }
         // Own_Emit: emissive colour times multiple is added to the light.
-        if l.flags1 & (1 << 22) != 0 {
+        if l.flags1 & flags::SLSF1_OWN_EMIT != 0 {
             emit = [l.emissive_color[0] * l.emissive_multiple, l.emissive_color[1] * l.emissive_multiple, l.emissive_color[2] * l.emissive_multiple, 0.0];
         }
         // Glow_Map: the slot-2 texture is the emissive map.
-        if l.flags2 & (1 << 6) != 0 && has_slot2 {
+        if l.flags2 & flags::SLSF2_GLOW_MAP != 0 && has_slot2 {
             flags |= flag::GLOW_MAP;
         }
-        if l.flags2 & (1 << 25) != 0 {
+        if l.flags2 & flags::SLSF2_SOFT_LIGHTING != 0 {
             flags |= flag::SOFT;
         }
-        if l.flags2 & (1 << 26) != 0 {
+        if l.flags2 & flags::SLSF2_RIM_LIGHTING != 0 {
             flags |= flag::RIM;
         }
         spec = [l.specular_color[0], l.specular_color[1], l.specular_color[2], l.specular_strength];
@@ -336,8 +355,8 @@ fn material(m: &Mesh, textures: &HashMap<String, TexData>) -> ([f32; 4], [f32; 4
         flags |= flag::COMPLEX;
     }
     // `TG_MAT=1`: the material values of every draw (shading diagnostics, as `TG_FIT` / `TG_PNG`
-    // in the CLI).
-    if std::env::var_os("TG_MAT").is_some() {
+    // in the CLI); read once per [`Renderer`].
+    if debug {
         eprintln!("MAT\t{}\tflags {flags:#b}\tspec {spec:?}\tgloss/e1/e2 {spec2:?}\temit {emit:?}\tglow {}\talpha {:?}\tdouble {}", m.diffuse, m.glow, m.alpha_test, m.double_sided);
     }
     (spec, spec2, emit, flags)
@@ -410,17 +429,7 @@ impl Renderer {
         // Missing normal map: flat (+z); missing glow map: black.
         let flat = solid(gpu, [128, 128, 255, 255]);
         let black = solid(gpu, [0, 0, 0, 255]);
-        Renderer { samples, pipelines, nd_pipelines, layout, sampler, flat, black, cache: Default::default() }
-    }
-
-    /// Renders `scene` for `view` ([`Pass::Diffuse`]).
-    pub fn render(&self, gpu: &lodforge_gpu::Gpu, scene: &Scene, textures: &HashMap<String, TexData>, view: View, light: Light) -> Vec<u8> {
-        self.render_pass(gpu, scene, textures, view, light, Pass::Diffuse)
-    }
-
-    /// One render of `kind`; see [`Renderer::render_many`].
-    pub fn render_pass(&self, gpu: &lodforge_gpu::Gpu, scene: &Scene, textures: &HashMap<String, TexData>, view: View, light: Light, kind: Pass) -> Vec<u8> {
-        self.render_many(gpu, &[Job { scene, textures, view, light, pass: kind }]).pop().unwrap_or_default()
+        Renderer { samples, pipelines, nd_pipelines, layout, sampler, flat, black, cache: Default::default(), debug_materials: std::env::var_os("TG_MAT").is_some() }
     }
 
     /// GPU views of the jobs' textures, uploading the ones not cached yet. The cache is keyed by
@@ -442,7 +451,12 @@ impl Renderer {
                             cache.0.clear();
                             cache.1 = 0;
                         }
-                        let v = upload(gpu, t).create_view(&Default::default());
+                        // A texture the device cannot hold counts as missing (its shapes are
+                        // not drawn).
+                        let Some(v) = upload(gpu, t).map(|u| u.create_view(&Default::default())) else {
+                            eprintln!("texgen: {path} ({} x {}) exceeds the device texture limit; left out", t.width, t.height);
+                            continue;
+                        };
                         cache.0.insert(path.clone(), v.clone());
                         cache.1 += bytes;
                         out.insert(path.clone(), v);
@@ -456,7 +470,19 @@ impl Renderer {
     /// Renders every job in one command buffer and one readback wait (one GPU round trip).
     /// Each result is RGBA8 rows (top row first) where alpha is the MSAA coverage of opaque samples
     /// and RGB the coverage-weighted colour of the job's pass.
+    ///
+    /// A GPU failure ([`Renderer::try_render_many`]) is reported on stderr and every image comes
+    /// back empty; callers treat an image of the wrong size as "no render".
     pub fn render_many(&self, gpu: &lodforge_gpu::Gpu, jobs: &[Job]) -> Vec<Vec<u8>> {
+        self.try_render_many(gpu, jobs).unwrap_or_else(|e| {
+            eprintln!("texgen: rendering {} views failed: {e}", jobs.len());
+            vec![Vec::new(); jobs.len()]
+        })
+    }
+
+    /// [`Renderer::render_many`] with the GPU's poll and readback errors returned (device lost,
+    /// out of memory) instead of the images.
+    pub fn try_render_many(&self, gpu: &lodforge_gpu::Gpu, jobs: &[Job]) -> lodforge_gpu::Result<Vec<Vec<u8>>> {
         let d = &gpu.device;
         let q = &gpu.queue;
         let views = self.texture_views(gpu, jobs);
@@ -522,7 +548,7 @@ impl Renderer {
                         std::rc::Rc::new((vb, ib))
                     })
                     .clone();
-                let (spec, spec2, emit, flags) = material(m, job.textures);
+                let (spec, spec2, emit, flags) = material(m, job.textures, self.debug_materials);
                 let u = Uniforms {
                     rx,
                     ry,
@@ -550,7 +576,7 @@ impl Renderer {
                 draws.push(Draw { geo, count: m.indices.len() as u32, bind, two_sided: m.double_sided });
             }
 
-            let row = (w * texel).div_ceil(256) * 256;
+            let row = (w * texel).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let readback = d.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: u64::from(row * h), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -587,11 +613,19 @@ impl Renderer {
                 let _ = tx.send((k, r));
             });
         }
-        let _ = d.poll(wgpu::PollType::Wait);
-        for _ in 0..readbacks.len() {
-            let _ = rx_.recv();
+        // Only the callbacks hold a sender now: a callback that never runs ends the loop below
+        // instead of blocking it.
+        drop(tx);
+        d.poll(wgpu::PollType::Wait)?;
+        let mut mapped = 0;
+        for (_, r) in rx_ {
+            r?;
+            mapped += 1;
         }
-        readbacks
+        if mapped != readbacks.len() {
+            return Err(lodforge_gpu::Error::Map(wgpu::BufferAsyncError));
+        }
+        Ok(readbacks
             .iter()
             .map(|(buf, row, w, h, ss, nd)| {
                 let data = buf.slice(..).get_mapped_range();
@@ -609,7 +643,7 @@ impl Renderer {
                     downsample(&out, *w, *h, *ss)
                 }
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -717,5 +751,26 @@ mod supersample_tests {
         set_supersample(0);
         assert_eq!(supersample(), 1);
         set_supersample(DEFAULT_SUPERSAMPLE);
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn textures_over_the_device_limit_start_at_a_level_that_fits() {
+        let plain = |w: u32, h: u32, levels: usize| TexData { width: w, height: h, mips: vec![Vec::new(); levels], bc: None };
+        // Within the limit: nothing changes.
+        assert_eq!(levels_to_skip(&plain(8192, 4096, 14), 8192), Some(0));
+        assert_eq!(levels_to_skip(&plain(4, 4, 1), 8192), Some(0));
+        // 16K on an 8K device: one level down; without mips there is nothing to fall back to.
+        assert_eq!(levels_to_skip(&plain(16384, 16384, 15), 8192), Some(1));
+        assert_eq!(levels_to_skip(&plain(16384, 2048, 15), 4096), Some(2));
+        assert_eq!(levels_to_skip(&plain(16384, 16384, 1), 8192), None);
+        // Block-compressed levels below the top must be whole blocks.
+        let bc = |w: u32, h: u32, levels: usize| TexData { width: w, height: h, mips: Vec::new(), bc: Some((wgpu::TextureFormat::Bc7RgbaUnorm, vec![Vec::new(); levels])) };
+        assert_eq!(levels_to_skip(&bc(16384, 16384, 15), 8192), Some(1));
+        assert_eq!(levels_to_skip(&bc(16388, 8, 2), 8192), None);
     }
 }

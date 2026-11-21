@@ -349,10 +349,9 @@ impl TexCache {
         self.bytes.load(Ordering::Relaxed)
     }
 
-    pub fn missing(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.missing.lock().unwrap().iter().cloned().collect();
-        v.sort();
-        v
+    /// Number of textures that were asked for and are in no source.
+    pub fn missing_count(&self) -> usize {
+        self.missing.lock().unwrap().len()
     }
 
     pub fn failed(&self) -> Vec<(String, String)> {
@@ -402,10 +401,6 @@ impl TexCache {
             }
         })
         .clone()
-    }
-
-    pub fn count(&self) -> usize {
-        self.slots.lock().unwrap().len()
     }
 }
 

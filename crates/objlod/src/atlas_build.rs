@@ -1,84 +1,6 @@
-//! Object LOD texture atlas layout, ported from xEdit's `wbGetUVRangeTexturesList`,
-//! `TwbBinPacker` and `wbBuildAtlas` (`Core\wbLOD.pas`, MPL): which LOD textures go into the
-//! atlas, where each lands, and the atlas map LODGen reads. Pixels are composed elsewhere.
-
-use std::collections::BTreeMap;
-
-use lodforge_nif::{Block, LightingShader, Nif, TriShape};
-
-/// Meshes xEdit treats as untiled despite large UVs (matched case-sensitively, as xEdit's `Pos`).
-const FORCE_UNTILED: &str = "meshes\\lod\\whiterun\\wrplainsdistrictterrainlod_lod.nif,meshes\\lod\\whiterun\\wrplainsdistrictterrainlod_lod_2.nif";
-
-/// `TwbAsset.GetAssetName(name, '', atTexture)`.
-pub fn texture_asset_name(name: &str) -> String {
-    if name.trim().len() < 2 {
-        return String::new();
-    }
-    let path = format!("\\{}", name.to_lowercase().replace('/', "\\"));
-    if let Some(i) = path.find("\\data\\") {
-        return name[i + 5..].to_string();
-    }
-    if let Some(i) = path.find("\\textures\\") {
-        return name[i..].to_string();
-    }
-    format!("textures\\{}", name.trim_start_matches(['\\', '/']))
-}
-
-/// `wbGetUVRangeTexturesList` for one mesh: the first texture of every BSTriShape with a lighting
-/// shader whose UVs all stay within `uv_range` (UVs beyond +-100 are ignored as mesh errors).
-pub fn untiled_textures(mesh_name: &str, nif: &Nif, uv_range: f32, out: &mut Vec<String>) {
-    untiled_texture_sets(mesh_name, nif, uv_range, |_, t| {
-        if let Some(first) = t.first() {
-            let name = texture_asset_name(first);
-            if !name.is_empty() {
-                out.push(name);
-            }
-        }
-    });
-}
-
-/// The shapes `untiled_textures` looks at: `f(shader, texture set)` for every BSTriShape with a
-/// lighting shader and a texture set whose UVs all stay within `uv_range`.
-pub fn untiled_texture_sets(mesh_name: &str, nif: &Nif, uv_range: f32, mut f: impl FnMut(&LightingShader, &[String])) {
-    for b in &nif.blocks {
-        let Block::TriShape(s) = b else { continue };
-        let Some(Block::LightingShader(l)) = nif.get(s.shader_property) else { continue };
-        if !shape_untiled(mesh_name, s, uv_range) {
-            continue;
-        }
-        if let Some(Block::TextureSet(t)) = nif.get(l.texture_set) {
-            f(l, t);
-        }
-    }
-}
-
-/// `wbGetUVRangeTexturesList`'s test for one shape: it has UVs and all of them stay within
-/// `uv_range` (UVs beyond +-100 are ignored as mesh errors; a few meshes always count as untiled).
-pub fn shape_untiled(mesh_name: &str, s: &TriShape, uv_range: f32) -> bool {
-    if s.uvs.is_empty() {
-        return false;
-    }
-    let mut tiled = s.positions.is_empty();
-    if !FORCE_UNTILED.contains(mesh_name) {
-        for uv in &s.uvs {
-            let (u, v) = (uv[0], uv[1]);
-            tiled = !(u.is_nan() || v.is_nan()) && u > -100.0 && u < 100.0 && v > -100.0 && v < 100.0 && (u < -uv_range || u > uv_range || v < -uv_range || v > uv_range);
-            if tiled {
-                break;
-            }
-        }
-    }
-    !tiled
-}
-
-/// Sorted, de-duplicated texture list as xEdit's sorted `TStringList` (case-insensitive).
-pub fn sorted_unique(mut list: Vec<String>) -> Vec<String> {
-    let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    for t in list.drain(..) {
-        seen.entry(collation_key(&t)).or_insert(t);
-    }
-    seen.into_values().collect()
-}
+//! Object LOD texture atlas layout, ported from xEdit's `TwbBinPacker` and `wbBuildAtlas`
+//! (`Core\wbLOD.pas`, MPL): where each LOD texture lands in the atlas, and the atlas map LODGen
+//! reads. Which textures go in is decided by the caller; pixels are composed elsewhere.
 
 /// Sort key for xEdit's case-insensitive `TStringList` order. Plain lower-case ordinal order; it
 /// reproduces the golden atlas maps' line order (Delphi uses `AnsiCompareText`, which may order
@@ -211,9 +133,10 @@ impl AtlasLayout {
 }
 
 /// `wbBuildAtlas` layout: textures (in list order, with their sizes) packed onto `width` x
-/// `height` pages. Blocks that do not fit are taken off the end (at least two per page) and go to
-/// the next page. Pages are cropped to the power of two covering their tiles. The first page is
-/// `<base>.dds`, further ones `<base>01.dds`, `<base>02.dds`, ... (xLODGen 4.1.5o naming).
+/// `height` pages. Blocks that do not fit are taken off the end and go to the next page. Pages
+/// are cropped to the power of two covering their tiles. The first page is `<base>.dds`, further
+/// ones `<base>01.dds`, `<base>02.dds`, ... (xLODGen 4.1.5o naming). A texture larger than a
+/// page is left out of the result: every entry returned has a page.
 pub fn layout(textures: &[(String, u32, u32)], width: u32, height: u32, base: &str) -> AtlasLayout {
     let mut out = AtlasLayout { pages: Vec::new(), mini_rows: Vec::new(), tones: Default::default(), entries: textures.iter().map(|(t, w, h)| AtlasEntry { texture: t.clone(), width: *w, height: *h, x: 0, y: 0, page: usize::MAX }).collect() };
     let mut blocks: Vec<BinBlock> = textures.iter().enumerate().map(|(i, (_, w, h))| BinBlock { index: i, w: *w, h: *h, x: 0, y: 0 }).collect();
@@ -235,11 +158,17 @@ pub fn layout(textures: &[(String, u32, u32)], width: u32, height: u32, base: &s
             if fit(&mut blocks, width, height) {
                 break;
             }
-            if blocks.len() > 2 {
-                rest.push(blocks.pop().unwrap());
-            } else {
-                return out;
+            // xEdit gives up when two blocks do not fit one page; here the smaller one moves
+            // on to the next page as well, and a single block larger than the page is left
+            // out (its entry is removed below, so the map never names a missing page).
+            match blocks.pop() {
+                Some(b) if !blocks.is_empty() => rest.push(b),
+                _ => break,
             }
+        }
+        if blocks.is_empty() {
+            blocks = rest;
+            continue;
         }
         let name = if num == 0 { format!("{base}.dds") } else { format!("{base}{num:02}.dds") };
         let (mut maxw, mut maxh) = (0, 0);
@@ -282,8 +211,27 @@ mod tests {
         assert_eq!(l.pages[1].name, "x01.dds");
         let a = l.entries.iter().find(|e| e.texture == "a").unwrap();
         assert_eq!((a.x, a.y, a.page), (0, 0, 0));
-        assert_eq!(texture_asset_name("Data\\Textures\\LOD\\x.dds"), "Textures\\LOD\\x.dds");
-        assert_eq!(texture_asset_name("lod\\x.dds"), "textures\\lod\\x.dds");
+    }
+
+    #[test]
+    fn blocks_that_cannot_share_a_page_get_their_own_and_oversized_ones_are_left_out() {
+        // Two page-sized tiles: one per page (the layout used to stop here and leave both
+        // entries without a page, which `map_text` then indexed).
+        let t: Vec<(String, u32, u32)> = vec![("a".into(), 2048, 2048), ("b".into(), 2048, 2048)];
+        let l = layout(&t, 2048, 2048, "x");
+        assert_eq!(l.pages.len(), 2);
+        assert_eq!(l.entries.iter().map(|e| (e.texture.as_str(), e.page, e.x, e.y)).collect::<Vec<_>>(), [("a", 0, 0, 0), ("b", 1, 0, 0)]);
+        assert_eq!(l.map_text().lines().count(), 2);
+        // A tile larger than the page is dropped; the others are placed and the map is valid.
+        let t: Vec<(String, u32, u32)> = vec![("big".into(), 4096, 4096), ("a".into(), 1024, 1024), ("b".into(), 1024, 1024), ("wide".into(), 4096, 16)];
+        let l = layout(&t, 2048, 2048, "x");
+        assert_eq!(l.entries.iter().map(|e| e.texture.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(l.entries.iter().all(|e| e.page < l.pages.len()));
+        assert_eq!(l.pages, [AtlasPage { name: "x.dds".into(), width: 2048, height: 1024 }]);
+        assert_eq!(l.map_text().lines().count(), 2);
+        // Nothing fits: no pages, no entries, an empty map.
+        let l = layout(&[("big".to_string(), 4096, 4096)], 2048, 2048, "x");
+        assert!(l.pages.is_empty() && l.entries.is_empty() && l.map_text().is_empty());
     }
 }
 

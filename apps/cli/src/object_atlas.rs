@@ -127,7 +127,7 @@ pub fn is_alpha_page(name: &str) -> bool {
 
 /// Alpha threshold LOD renders with (DynDOLOD: "LOD only uses transparency and the threshold is
 /// 128").
-const ALPHA_THRESHOLD: u8 = 128;
+pub const ALPHA_THRESHOLD: u8 = 128;
 
 /// `ObjectLODCreateAverageColor`: the colour of texels LOD does not draw (alpha below the
 /// threshold) becomes the alpha-weighted average colour of the drawn ones, so they do not bleed
@@ -312,8 +312,7 @@ pub fn keep_alpha_coverage_with(levels: &mut [(u32, u32, Vec<u8>)], tiles: &[(u3
         })
         .collect();
     keep_alpha_coverage(levels, tiles);
-    for (ti, ((&(x, y, w, h), &d), soft)) in tiles.iter().zip(density).zip(&soft).enumerate() {
-        let _ = ti;
+    for ((&(x, y, w, h), &d), soft) in tiles.iter().zip(density).zip(&soft) {
         let Some(soft) = soft else { continue };
         for (k, (lw, _, px)) in levels.iter_mut().enumerate() {
             let sh = k as u32;
@@ -378,7 +377,7 @@ impl TileChain {
 }
 
 /// Number of levels of a `w` x `h` page's chain down to 1x1, at most `cap`.
-fn page_levels(w: u32, h: u32, cap: u32) -> u32 {
+pub(crate) fn page_levels(w: u32, h: u32, cap: u32) -> u32 {
     let mut n = 1;
     let (mut cw, mut ch) = (w, h);
     while (cw > 1 || ch > 1) && n < cap {
@@ -435,7 +434,7 @@ pub fn assemble(width: u32, height: u32, levels: u32, fill: [u8; 4], tiles: &[Ti
 /// Decodes `path` at `w` x `h`: the source's mip of that size when it has one, else its top mip
 /// resized in the working space of `kind` (linear light for colour, renormalised normals).
 fn load_tile(vfs: &Vfs, path: &str, w: u32, h: u32, kind: MipKind) -> Option<Vec<u8>> {
-    let b = vfs.read(&path.to_lowercase()).ok().flatten()?;
+    let b = vfs.read(&path.to_ascii_lowercase()).ok().flatten()?;
     let info = lodforge_dds::parse(&b).ok()?;
     let (mut mw, mut mh, mut level) = (info.width, info.height, 0u32);
     while (mw > w || mh > h) && level + 1 < info.mip_count {
@@ -480,7 +479,8 @@ fn repeat_rgba(px: &[u8], w: u32, h: u32, ru: u32, rv: u32) -> Vec<u8> {
     out
 }
 
-const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
+/// Flat tangent-space normal, for tiles and sources without a normal map.
+pub const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
 
 /// Key suffixes of complex grass tiles: the source texture's top half (colour) or bottom half
 /// (normal RGB, specular A).
@@ -508,6 +508,17 @@ pub fn complex_layout(layout: &AtlasLayout) -> AtlasLayout {
         .collect();
     l.entries.extend(bottom);
     l
+}
+
+/// The sources of a glow tile key `diffuse,normal,glow[=alpha]` (see
+/// [`crate::glow_atlas::is_glow_key`]): the alpha suffix is not part of the glow map's path.
+fn glow_key_parts(texture: &str) -> Vec<&str> {
+    texture.split('=').next().unwrap_or("").split(',').collect()
+}
+
+/// Whether a dot-separated part of a LOD file name is a season code (`SPR`, `SUM`, `AUT`, `WIN`).
+pub fn is_season_code(part: &str) -> bool {
+    lodforge_seasons::Season::ALL.iter().any(|s| s.code() == part)
 }
 
 /// A half of a source texture at `w x h` (the full texture loaded at `w x 2h`).
@@ -548,7 +559,7 @@ pub fn render(vfs: &Vfs, layout: &AtlasLayout, gpu: &Gpu, formats: &Formats) -> 
                     };
                     if crate::glow_atlas::is_glow_key(&e.texture) {
                         // `diffuse,normal,glow` tile, each source scaled to the tile.
-                        let parts: Vec<&str> = e.texture.split(',').collect();
+                        let parts = glow_key_parts(&e.texture);
                         let d = load_tile(vfs, parts[0], e.width, e.height, MipKind::Color).map(|px| chain(&px, MipKind::Color));
                         let n = opaque(load_tile(vfs, parts[1], e.width, e.height, MipKind::Normal).unwrap_or_else(flat));
                         let g = load_tile(vfs, parts[2], e.width, e.height, MipKind::Color).map(|px| chain(&opaque(px), MipKind::Color));
@@ -583,16 +594,16 @@ pub fn render(vfs: &Vfs, layout: &AtlasLayout, gpu: &Gpu, formats: &Formats) -> 
                     }
                     // `=tNNN` (tree mesh pack): the shape alpha-tests at NNN; remap alpha so that
                     // NNN lands on the page's 128 (piecewise linear, 0 and 255 kept).
-                    if let Some(t) = texture.split_once("=t").and_then(|(_, t)| t.parse::<u8>().ok()).filter(|&t| t != 128 && t > 0 && t < 255) {
-                        let t = f32::from(t);
+                    if let Some(t) = texture.split_once("=t").and_then(|(_, t)| t.parse::<u8>().ok()).filter(|&t| t != ALPHA_THRESHOLD && t > 0 && t < 255) {
+                        let (t, page) = (f32::from(t), f32::from(ALPHA_THRESHOLD));
                         for px in rgba.chunks_exact_mut(4) {
                             let a = f32::from(px[3]);
-                            let r = if a < t { a * 128.0 / t } else { 128.0 + (a - t) * 127.0 / (255.0 - t) };
+                            let r = if a < t { a * page / t } else { page + (a - t) * (255.0 - page) / (255.0 - t) };
                             px[3] = r.round().clamp(0.0, 255.0) as u8;
                         }
                     }
                     // Far-LOD bake matching: the planner's per-diffuse RGB factors.
-                    if let Some(t) = layout.tones.get(&d.to_lowercase()) {
+                    if let Some(t) = layout.tones.get(&d.to_ascii_lowercase()) {
                         for px in rgba.chunks_exact_mut(4) {
                             for c in 0..3 {
                                 px[c] = (f32::from(px[c]) * t[c]).round().clamp(0.0, 255.0) as u8;
@@ -604,7 +615,7 @@ pub fn render(vfs: &Vfs, layout: &AtlasLayout, gpu: &Gpu, formats: &Formats) -> 
                     }
                     let npath = match parts.next() {
                         Some(n) if !n.is_empty() => n.to_string(),
-                        _ => normal_for(d, |n| vfs.read(&n.to_lowercase()).ok().flatten().is_some()),
+                        _ => normal_for(d, |n| vfs.exists(n)),
                     };
                     let n = opaque(load(&npath, MipKind::Normal).unwrap_or_else(flat));
                     (Some(chain(&rgba, MipKind::Color)), chain(&n, MipKind::Normal), None)
@@ -642,7 +653,8 @@ pub fn render(vfs: &Vfs, layout: &AtlasLayout, gpu: &Gpu, formats: &Formats) -> 
         let alpha_page = is_alpha_page(&p.name);
         let glow_page = g_levels.is_some();
         if alpha_page && formats.alpha_fill {
-            let page_entries: Vec<_> = layout.entries.iter().filter(|e| e.page == pi).collect();
+            // (A complex grass bottom half holds normal and specular: its alpha is not coverage.)
+            let page_entries: Vec<_> = layout.entries.iter().filter(|e| e.page == pi && !e.texture.ends_with(HALF_BOTTOM)).collect();
             let tiles: Vec<(u32, u32, u32, u32)> = page_entries.iter().map(|e| (e.x, e.y, e.width, e.height)).collect();
             let density: Vec<f32> = page_entries.iter().map(|e| density_for(&e.texture)).collect();
             let dither: Vec<bool> = page_entries.iter().map(|e| billboard_dither() && is_tree_billboard(&e.texture)).collect();
@@ -700,7 +712,6 @@ pub fn write(out: &Path, pages: &[Page]) -> Result<()> {
 /// hold other textures (seen in game as teal billboard texels on Whiterun's roofs). Without the
 /// season file the game uses the default season's, which this run wrote. Returns the count.
 pub fn remove_stale_season_btos(out: &Path, world: &str, built: &[String]) -> Result<usize> {
-    const SEASONS: [&str; 4] = ["SPR", "SUM", "AUT", "WIN"];
     let Some(dir) = find_ci(out, &format!("meshes\\terrain\\{world}\\Objects")) else { return Ok(0) };
     let mut removed = 0;
     for e in std::fs::read_dir(&dir)?.filter_map(|e| e.ok()) {
@@ -710,7 +721,7 @@ pub fn remove_stale_season_btos(out: &Path, world: &str, built: &[String]) -> Re
         if !ext.eq_ignore_ascii_case("bto") {
             continue;
         }
-        let stale = SEASONS.iter().any(|s| s.eq_ignore_ascii_case(season)) && !built.iter().any(|b| b.eq_ignore_ascii_case(season));
+        let stale = is_season_code(&season.to_ascii_uppercase()) && !built.iter().any(|b| b.eq_ignore_ascii_case(season));
         if stale {
             std::fs::remove_file(e.path()).with_context(|| format!("removing {}", e.path().display()))?;
             removed += 1;
@@ -720,9 +731,9 @@ pub fn remove_stale_season_btos(out: &Path, world: &str, built: &[String]) -> Re
 }
 
 /// Case-insensitive path lookup under `root` (golden folders use the game's mixed case).
-fn find_ci(root: &Path, rel: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn find_ci(root: &Path, rel: &str) -> Option<std::path::PathBuf> {
     let mut cur = root.to_path_buf();
-    for part in rel.split('\\') {
+    for part in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
         let next = std::fs::read_dir(&cur).ok()?.filter_map(|e| e.ok()).find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part))?;
         cur = next.path();
     }
@@ -762,6 +773,13 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(left, ["Tamriel.4.4.0.SUM.txt", "Tamriel.4.4.0.WIN.bto", "Tamriel.4.4.0.bto"]);
         assert_eq!(remove_stale_season_btos(Path::new("Z:\\nowhere"), "Tamriel", &[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn glow_keys_drop_the_alpha_suffix() {
+        assert_eq!(glow_key_parts(r"textures\a.dds,textures\a_n.dds,textures\a_g.dds=3"), [r"textures\a.dds", r"textures\a_n.dds", r"textures\a_g.dds"]);
+        assert_eq!(glow_key_parts(r"textures\a.dds,textures\a_n.dds,textures\a_g.dds")[2], r"textures\a_g.dds");
+        assert!(is_season_code("WIN") && !is_season_code("win") && !is_season_code("4"));
     }
 
     #[test]

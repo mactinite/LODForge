@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use half::f16;
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, write};
+use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::hash::{angle_rad, angle_u16, ref_hash};
 use crate::{Error, Result};
 
@@ -285,7 +285,8 @@ impl DynFile {
     }
 
     /// The `DMDL` index of a model entry (`key` names model, columns and flags), added with
-    /// `make` when new.
+    /// `make` when new. The keys are the caller's and are not stored in the file: a file read
+    /// with [`DynFile::from_bytes`] knows none, so every call on it adds an entry.
     pub fn model(&mut self, key: &str, make: impl FnOnce() -> DynModel) -> u32 {
         if let Some(&i) = self.model_index.get(key) {
             return i;
@@ -320,7 +321,38 @@ impl DynFile {
         self.cells.values().map(Vec::len).sum()
     }
 
+    /// What the file stores in 16 bits must fit.
+    fn validate(&self) -> Result<()> {
+        self.common.validate()?;
+        fits_str(&self.header.lod_world)?;
+        for m in &self.models {
+            fits_str(&m.model)?;
+            for l in &m.lod {
+                fits_str(l)?;
+            }
+            for s in 0..4 {
+                fits_u16(m.textures[s].len(), "more than 65,535 parts in DMVT")?;
+                fits_u16(m.classes[s].len(), "more than 65,535 parts in DMVT")?;
+                for (d, n) in &m.textures[s] {
+                    fits_str(d)?;
+                    fits_str(n)?;
+                }
+            }
+        }
+        for (code, _) in &self.seasons {
+            fits_str(code)?;
+        }
+        for c in &self.child_worlds {
+            fits_str(&c.editor_id)?;
+        }
+        if let Some(u) = &self.underside {
+            fits_str(&u.model)?;
+        }
+        Ok(())
+    }
+
     pub fn to_bytes(&self, opts: WriteOptions) -> Result<Vec<u8>> {
+        self.validate()?;
         let mut chunks = self.common.chunks();
         let h = &self.header;
         let mut b = Buf::default();
@@ -546,9 +578,6 @@ impl DynFile {
                 v.push(DynItem::read(&mut r)?);
             }
             f.cells.insert((e.x, e.y), v);
-        }
-        for (i, m) in f.models.iter().enumerate() {
-            f.model_index.insert(format!("{}#{i}", m.model), i as u32);
         }
         Ok(f)
     }

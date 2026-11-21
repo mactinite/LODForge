@@ -23,8 +23,13 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Normalizes a Data-relative path: lowercase ASCII, backslashes, no leading `data\` or slash.
+/// A run of separators counts as one (`textures\\a.dds`, as some models spell their texture
+/// paths: the file system reads it as `textures\a.dds`, and so does this).
 pub fn normalize(p: &str) -> String {
     let mut s = p.replace('/', "\\").to_ascii_lowercase();
+    while s.contains("\\\\") {
+        s = s.replace("\\\\", "\\");
+    }
     while let Some(rest) = s.strip_prefix('\\') {
         s = rest.to_string();
     }
@@ -42,5 +47,7 @@ mod tests {
     fn normalizes() {
         assert_eq!(normalize("Data/Meshes\\Terrain/X.BTO"), "meshes\\terrain\\x.bto");
         assert_eq!(normalize("\\textures\\a.dds"), "textures\\a.dds");
+        assert_eq!(normalize("textures\\\\Landscape//Dirt01.dds"), "textures\\landscape\\dirt01.dds");
+        assert_eq!(normalize("\\\\data\\meshes\\a.nif"), "meshes\\a.nif");
     }
 }

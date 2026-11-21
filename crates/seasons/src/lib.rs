@@ -154,9 +154,11 @@ pub fn load_swaps(vfs: &Vfs, lo: &LoadOrder, editor_ids: &HashMap<String, u32>) 
     Ok(out)
 }
 
-/// LTEX ids used by each exterior cell of a worldspace (decoded in parallel).
+/// LTEX ids used by each exterior cell of a worldspace (decoded in parallel). One LAND per cell,
+/// the one [`Worldspace::land_by_cell`] picks: the same record the terrain bake reads, so a cell
+/// with several LAND records is planned on the textures it is baked with.
 pub fn cell_textures(lo: &LoadOrder, world: &Worldspace) -> Result<HashMap<(i32, i32), HashSet<u32>>> {
-    let lands: Vec<_> = world.lands.values().copied().collect();
+    let lands: Vec<_> = world.land_by_cell().into_values().collect();
     let per_cell: Vec<((i32, i32), HashSet<u32>)> = lands
         .par_iter()
         .map(|l| -> Result<_> {

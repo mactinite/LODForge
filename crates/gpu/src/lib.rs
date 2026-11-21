@@ -39,6 +39,12 @@ pub(crate) struct Bc7Params {
     blocks_y: u32,
 }
 
+/// 4x4 blocks one workgroup of the BC7 shaders encodes (`@workgroup_size(64)`).
+pub(crate) const BLOCKS_PER_GROUP: u32 = 64;
+/// Workgroups along x of one BC7 dispatch; the rest wrap into rows (the shaders get this as
+/// their row length). Below the 65535 a dispatch dimension may have.
+pub(crate) const MAX_GROUPS_X: u32 = 32768;
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -54,7 +60,9 @@ pub struct Gpu {
     pub(crate) level_h: wgpu::ComputePipeline,
     pub(crate) level_v: wgpu::ComputePipeline,
     pub(crate) level_copy: wgpu::ComputePipeline,
-    pub(crate) bc7_ispc: bc7_gpu::Bc7Ispc,
+    /// The multi-mode BC7 pipeline, compiled when first used ([Gpu::bc7_ispc]): its shader is by
+    /// far the largest, and Fast-quality runs, CPU encoding and the viewer never need it.
+    bc7_ispc: std::sync::OnceLock<bc7_gpu::Bc7Ispc>,
     /// Whether [Gpu::encode_bc7] runs the multi-mode encoders on the GPU ([Gpu::encode_bc7_ispc]).
     bc7_on_gpu: std::sync::atomic::AtomicBool,
     /// [Bc7Quality] as u8: which encoder [Gpu::encode_bc7] uses.
@@ -159,9 +167,13 @@ impl Gpu {
             })
         };
         let (level_h, level_v, level_copy) = (level_entry("level_h"), level_entry("level_v"), level_entry("level_copy"));
-        let bc7_ispc = bc7_gpu::Bc7Ispc::new(&device);
         let bc7_on_gpu = std::sync::atomic::AtomicBool::new(bc7_gpu::default_gpu() && adapter_info.device_type != wgpu::DeviceType::Cpu);
-        Ok(Gpu { device, queue, adapter, adapter_info, max_msaa, bc7, spec_render, spec_down_h, spec_down_v, level_h, level_v, level_copy, bc7_ispc, bc7_on_gpu, bc7_quality: std::sync::atomic::AtomicU8::new(bc7_cpu::default_quality().as_u8()) })
+        Ok(Gpu { device, queue, adapter, adapter_info, max_msaa, bc7, spec_render, spec_down_h, spec_down_v, level_h, level_v, level_copy, bc7_ispc: std::sync::OnceLock::new(), bc7_on_gpu, bc7_quality: std::sync::atomic::AtomicU8::new(bc7_cpu::default_quality().as_u8()) })
+    }
+
+    /// The multi-mode BC7 pipeline and its tables, made on first use.
+    pub(crate) fn bc7_ispc(&self) -> &bc7_gpu::Bc7Ispc {
+        self.bc7_ispc.get_or_init(|| bc7_gpu::Bc7Ispc::new(&self.device))
     }
 
     /// Whether the adapter is a software rasteriser (WARP, llvmpipe) rather than a GPU.
@@ -234,9 +246,9 @@ impl Gpu {
             pass.set_pipeline(&self.bc7);
             for j in &jobs {
                 pass.set_bind_group(0, &j.bind, &[]);
-                // 64 blocks per group; more than 65535 groups (8192x8192 and up) wrap into rows.
-                let groups = j.blocks.div_ceil(64);
-                let x = groups.min(32768);
+                // More than 65535 groups (8192x8192 and up) wrap into rows.
+                let groups = j.blocks.div_ceil(BLOCKS_PER_GROUP);
+                let x = groups.min(MAX_GROUPS_X);
                 pass.dispatch_workgroups(x, groups.div_ceil(x), 1);
             }
         }

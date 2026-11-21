@@ -220,18 +220,18 @@ pub fn run(a: &Args) -> Result<()> {
         prof.exclude_mod.extend(crate::profile::generated_lod_mods(&prof.instance, &prof.profile));
     }
     let p = prof.open()?;
-    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| a.profile.instance.join(r"tools\DynDOLOD"));
-    let gpu = lodforge_gpu::Gpu::new()?;
-    let renderer = Renderer::new(&gpu);
+    let dyndolod = a.dyndolod.clone().unwrap_or_else(|| crate::texgen_billboards::default_dyndolod(&a.profile.instance));
+    let gpu = lodforge_gpu::Gpu::shared()?;
+    let renderer = Renderer::new(gpu);
     println!("profile opened in {} ms", t.elapsed().as_millis());
     if !a.models.is_empty() {
         let jobs: Vec<TypeJob> = a.models.iter().map(|m| model_job(m, &dyndolod)).collect();
-        let r = bake_set(&p, &gpu, &renderer, &a.out, "Models", &[], jobs, &a.opts)?;
+        let r = bake_set(&p, gpu, &renderer, &a.out, "Models", &[], jobs, &a.opts)?;
         return finish(a, "Models", &r);
     }
     let worlds = if a.worlds.is_empty() { vec!["Tamriel".to_string()] } else { a.worlds.clone() };
     for w in &worlds {
-        let r = bake_world(&p, &gpu, &renderer, &dyndolod, &a.out, w, &a.seasons, a.filter.as_deref(), a.preview_instances, &a.opts, &std::collections::HashSet::new())?;
+        let r = bake_world(&p, gpu, &renderer, &dyndolod, &a.out, w, &a.seasons, a.filter.as_deref(), a.preview_instances, &a.opts, &std::collections::HashSet::new())?;
         finish(a, w, &r)?;
     }
     println!("impostors done in {:.1} s", t.elapsed().as_secs_f32());
@@ -423,6 +423,9 @@ fn write_preview_instances(path: &Path, ws: &lodforge_esp::Worldspace, base_type
     Ok(n)
 }
 
+/// Types loaded (in parallel) before their GPU bakes.
+const PREPARE_BATCH: usize = 32;
+
 /// A loaded type: scene, textures (decoded only when baking) and the cache key inputs.
 struct Loaded {
     scene: Scene,
@@ -478,15 +481,16 @@ fn bake_set(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, out: &Pat
     let mut failed = Vec::new();
     let total = jobs.len();
     // Loading a type (model, texture bytes, cache key) and reading its cache entry are CPU and
-    // disk work: done for every type in parallel, in job order. Only cache misses touch the GPU,
+    // disk work: done in parallel, [`PREPARE_BATCH`] types at a time (a prepared miss holds its
+    // model and the bytes of all its textures), in job order. Only cache misses touch the GPU,
     // one at a time below.
     enum Prepared {
         Hit(bake::Baked),
         Miss(Box<Loaded>, u32, u32),
     }
-    let prepared: Vec<(TypeJob, Result<(Prepared, String)>, u128)> = {
+    let prepare = |chunk: Vec<TypeJob>| -> Vec<(TypeJob, Result<(Prepared, String)>, u128)> {
         use rayon::prelude::*;
-        jobs.into_par_iter()
+        chunk.into_par_iter()
             .map(|mut j| {
                 let t = Instant::now();
                 let r = (|| -> Result<(Prepared, String)> {
@@ -506,7 +510,13 @@ fn bake_set(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, out: &Pat
             })
             .collect()
     };
-    for (k, (j, r, prep_ms)) in prepared.into_iter().enumerate() {
+    let mut jobs = jobs.into_iter();
+    let prepared = std::iter::from_fn(|| {
+        let chunk: Vec<TypeJob> = jobs.by_ref().take(PREPARE_BATCH).collect();
+        (!chunk.is_empty()).then(|| prepare(chunk))
+    })
+    .flatten();
+    for (k, (j, r, prep_ms)) in prepared.enumerate() {
         let t = Instant::now();
         let (prep, key_hex) = match r {
             Ok(x) => x,
@@ -547,9 +557,7 @@ fn bake_set(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, out: &Pat
     let dir = set_dir(out, set);
     if dir.is_dir() {
         // Pages and manifests of an earlier run would no longer match the index.
-        for sub in ["types"] {
-            let _ = std::fs::remove_dir_all(dir.join(sub));
-        }
+        let _ = std::fs::remove_dir_all(dir.join("types"));
     }
     std::fs::create_dir_all(dir.join("types"))?;
     // Types with the same cache key (identical model and texture bytes under another path)
@@ -727,12 +735,14 @@ fn dump_pngs(dir: &Path, set: &str, pages: &[atlas::Page]) -> Result<()> {
         Ok(())
     };
     for (i, p) in pages.iter().enumerate() {
+        // Level 0 of both maps.
+        let (albedo, normal_depth) = (p.albedo_mips.first().map_or(&[][..], Vec::as_slice), p.normal_depth_mips.first().map_or(&[][..], Vec::as_slice));
         // Over a light grey background, coverage as the blend weight.
-        let flat: Vec<u8> = p.albedo.chunks_exact(4).flat_map(|c| { let a = u32::from(c[3]); let m = |v: u8| ((u32::from(v) * a + 200 * (255 - a)) / 255) as u8; [m(c[0]), m(c[1]), m(c[2]), 255] }).collect();
+        let flat: Vec<u8> = albedo.chunks_exact(4).flat_map(|c| { let a = u32::from(c[3]); let m = |v: u8| ((u32::from(v) * a + 200 * (255 - a)) / 255) as u8; [m(c[0]), m(c[1]), m(c[2]), 255] }).collect();
         write(format!("{set}_page{i:02}_albedo.png"), p.width, p.height, &flat)?;
-        let normal: Vec<u8> = p.normal_depth.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+        let normal: Vec<u8> = normal_depth.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
         write(format!("{set}_page{i:02}_normal.png"), p.width, p.height, &normal)?;
-        let depth: Vec<u8> = p.normal_depth.chunks_exact(4).zip(p.albedo.chunks_exact(4)).flat_map(|(c, a)| [c[3], c[3], c[3], a[3].max(64)]).collect();
+        let depth: Vec<u8> = normal_depth.chunks_exact(4).zip(albedo.chunks_exact(4)).flat_map(|(c, a)| [c[3], c[3], c[3], a[3].max(64)]).collect();
         write(format!("{set}_page{i:02}_depth.png"), p.width, p.height, &depth)?;
     }
     Ok(())
@@ -780,7 +790,8 @@ pub fn run_stats(a: &StatsArgs) -> Result<()> {
                 for y in 0..f {
                     for x in 0..f {
                         let o = (((t.rect_px[1] as usize + j * f + y) * *w as usize) + t.rect_px[0] as usize + i * f + x) * 4;
-                        let p = &px[o..o + 4];
+                        // (A manifest rectangle outside its page is left out.)
+                        let Some(p) = px.get(o..o + 4) else { continue };
                         all += 1;
                         cov += u64::from(p[3]);
                         if p[3] >= 128 {
@@ -861,7 +872,7 @@ pub fn run_regrade(a: &RegradeArgs) -> Result<()> {
     // A page can only be recomposed when every type on it came back from the cache.
     let missing_set: std::collections::HashSet<&str> = missing.iter().map(String::as_str).collect();
     std::fs::create_dir_all(&a.out)?;
-    let gpu = lodforge_gpu::Gpu::new()?;
+    let gpu = lodforge_gpu::Gpu::shared()?;
     let mut written = 0;
     let mut skipped = Vec::new();
     for &pi in &changed_pages {
@@ -887,7 +898,7 @@ pub fn run_regrade(a: &RegradeArgs) -> Result<()> {
             bail!("page {pi}: recomposed as {}x{} ({} mips), the set has {}x{} ({} mips)", page.width, page.height, page.mip_levels(), info.width, info.height, info.mips);
         }
         let name = info.albedo.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
-        std::fs::write(a.out.join(&name), atlas::page_dds(&gpu, &page, atlas::Map::Albedo)?)?;
+        std::fs::write(a.out.join(&name), atlas::page_dds(gpu, &page, atlas::Map::Albedo)?)?;
         written += 1;
     }
     index.snow_grade = grade.enabled.then_some([grade.knee, grade.slope]);

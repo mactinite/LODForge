@@ -167,8 +167,6 @@ fn bake(nif: &Nif, s: &TriShape, parent: &Xform, index: usize, node_transforms: 
     let positions: Vec<[f32; 3]> = s.positions.iter().map(|&p| world.apply(p)).collect();
     let uvs: Vec<[f32; 2]> = if s.uvs.len() == n { s.uvs.clone() } else { vec![[0.0; 2]; n] };
     let source_normals = s.normals.len() == n;
-    let colors_placeholder = ();
-    let _ = colors_placeholder;
     let normals: Vec<[f32; 3]> = if source_normals { s.normals.iter().map(|&v| normalize(rot.apply(v), [0.0, 0.0, 1.0])).collect() } else { face_normals(&positions, &s.triangles) };
     let source_tangents = s.tangents.len() == n && s.bitangents.len() == n;
     let (tangents, bitangents) = if source_tangents {

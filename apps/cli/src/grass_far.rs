@@ -63,6 +63,8 @@ pub struct Report {
     pub records: usize,
     pub types: usize,
     pub unresolved_types: usize,
+    /// Cache files that could not be read or parsed (their cells have no grass in the file).
+    pub unparsed: usize,
     /// Per density level k (fraction 2^-k): uncompressed bytes of a file holding only those
     /// records, and with zstd (when it was on) the compressed size.
     pub level_raw: [u64; LEVELS],
@@ -75,12 +77,13 @@ impl Report {
     pub fn summary(&self) -> String {
         let mb = |b: u64| b as f64 / 1e6;
         let mut s = format!(
-            "  {}: {} cells, {} instances, {} grass types ({} not in this load order); {:.1} MB written from {:.1} MB of .cgid in {:.1} s\n",
+            "  {}: {} cells, {} instances, {} grass types ({} not in this load order){}; {:.1} MB written from {:.1} MB of .cgid in {:.1} s\n",
             self.file.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
             self.cells,
             self.records,
             self.types,
             self.unresolved_types,
+            if self.unparsed > 0 { format!(", {} damaged cache files left out", self.unparsed) } else { String::new() },
             mb(self.bytes as u64),
             mb(self.source_bytes),
             self.ms as f64 / 1000.0
@@ -149,7 +152,7 @@ pub fn build(p: &Profile, world: &str, seasons: &[String], cache: Option<&Path>,
     }
     // Current GRAS records by (model, object id), for the cache's load-order form ids.
     let (gras, _) = crate::grass_types::grass_tables(p)?;
-    let object_id = |id: u32| if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
+    let object_id = crate::profile::object_id;
     let current: HashMap<(String, u32), u32> = gras.iter().map(|g| ((strip_meshes(&g.model).to_ascii_lowercase(), object_id(g.form_id)), g.form_id)).collect();
     let names = FormNames::new(p);
     let mut by_cell: HashMap<(i32, i32), HashMap<String, String>> = HashMap::new();
@@ -176,6 +179,12 @@ pub fn build(p: &Profile, world: &str, seasons: &[String], cache: Option<&Path>,
             })
             .collect();
         let source_bytes: u64 = parsed.iter().map(|(_, b, _)| *b).sum();
+        // A cache file cut short (the precache crashed) is not a cell without grass: say so.
+        let unparsed = parsed.iter().filter(|(_, _, cc)| cc.is_none()).count();
+        if unparsed > 0 {
+            let examples: Vec<&str> = cells.iter().zip(&parsed).filter(|(_, (_, _, cc))| cc.is_none()).take(5).map(|((_, n), _)| n.as_str()).collect();
+            eprintln!("warning: {world}: {unparsed} of {} NGIO grass cache files are damaged or unreadable and give no far grass (e.g. {}); delete them and precache those cells again", parsed.len(), examples.join(", "));
+        }
         let mut file = GrassFile { common: Common { world: world.to_string(), season: season.to_ascii_uppercase(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("source=ngio-cgid\nlevels={LEVELS}"), token: crate::instances::build_token() }, ..Default::default() };
         let mut type_index: HashMap<(String, u32, u16), u16> = HashMap::new();
         let mut unresolved = 0usize;
@@ -230,7 +239,7 @@ pub fn build(p: &Profile, world: &str, seasons: &[String], cache: Option<&Path>,
         let path = dir.join(file.common.file_name(lodforge_instances::grass::EXT));
         std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
         let (level_raw, level_zstd) = level_sizes(&file, opts.zstd);
-        reports.push(Report { file: path, bytes: bytes.len(), cells: file.cells.len(), records: file.records(), types: file.types.len(), unresolved_types: unresolved, level_raw, level_zstd, source_bytes, ms: t.elapsed().as_millis() });
+        reports.push(Report { file: path, bytes: bytes.len(), cells: file.cells.len(), records: file.records(), types: file.types.len(), unresolved_types: unresolved, unparsed, level_raw, level_zstd, source_bytes, ms: t.elapsed().as_millis() });
     }
     Ok(reports)
 }

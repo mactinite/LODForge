@@ -88,19 +88,15 @@ pub fn grass_tables(p: &Profile) -> Result<(Vec<Gras>, LtexGrass)> {
     Ok((gras, ltex_grass))
 }
 
-/// maxInstancesPerGroup: as many instances as fit 65535 indices (`65535 / (3 * triangles)`; matches
-/// every cap seen in an in-game cache, e.g. 873 for Field_Dry's 25 triangles).
-fn group_cap(p: &Profile, model: &str) -> Option<(u32, usize, usize)> {
-    let bytes = p.vfs.read(&format!("meshes\\{}", strip_meshes(model))).ok()??;
-    let nif = lodforge_nif::parse(&bytes).ok()?;
-    let (verts, tris) = nif.blocks.iter().find_map(|b| match b {
-        lodforge_nif::Block::TriShape(t) => Some((t.positions.len(), t.triangles.len())),
+/// Whether a grass model loads: it is in the load order, parses, and its first shape has
+/// vertices and triangles.
+fn model_loads(p: &Profile, model: &str) -> bool {
+    let Some(bytes) = p.vfs.read(&format!("meshes\\{}", strip_meshes(model))).ok().flatten() else { return false };
+    let Ok(nif) = lodforge_nif::parse(&bytes) else { return false };
+    nif.blocks.iter().find_map(|b| match b {
+        lodforge_nif::Block::TriShape(t) => Some(!t.positions.is_empty() && !t.triangles.is_empty()),
         _ => None,
-    })?;
-    if verts == 0 || tris == 0 {
-        return None;
-    }
-    Some(((65535 / (3 * tris)) as u32, verts, tris))
+    }) == Some(true)
 }
 
 
@@ -117,11 +113,10 @@ pub fn grass_types(p: &Profile) -> Result<GrassTypes> {
     let (gras, ltex_grass) = grass_tables(p)?;
     let used: HashSet<usize> = ltex_grass.values().flatten().copied().collect();
     let mut model_ok = vec![false; gras.len()];
-    let mut cap_by_model: HashMap<String, Option<(u32, usize, usize)>> = HashMap::new();
+    let mut loads_by_model: HashMap<String, bool> = HashMap::new();
     for &i in &used {
         let key = strip_meshes(&gras[i].model).to_ascii_lowercase();
-        let c = *cap_by_model.entry(key).or_insert_with(|| group_cap(p, &gras[i].model));
-        model_ok[i] = c.is_some();
+        model_ok[i] = *loads_by_model.entry(key).or_insert_with(|| model_loads(p, &gras[i].model));
     }
     Ok(GrassTypes { gras, model_ok, used })
 }

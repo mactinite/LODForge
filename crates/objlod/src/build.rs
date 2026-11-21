@@ -11,7 +11,8 @@
 //! export file is the input instead of plugin records, the terrain test and the LOD inset are
 //! left out (hidden-face removal is stage B2.3), and the NIF is assembled by [`crate::bto`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use lodforge_nif::{Nif, Segment};
@@ -21,7 +22,7 @@ use crate::atlas_map::AtlasMap;
 use crate::export::{Dialect, ExportFile, StaticRef};
 use crate::flat::FlatList;
 use crate::grid::{LEVELS, LodGrid, Quad};
-use crate::hidden::{HiddenRule, Samples, Terrain, TerrainKind, TerrainView};
+use crate::hidden::{CornerDepths, HiddenRule, Samples, Terrain, TerrainKind, TerrainView};
 use crate::material::{Context, HdRules, Material, MaterialClass, is_passthru_model};
 use crate::mesh::{LodMesh, MeshPart, ShaderSource};
 use crate::refs::{self, Buckets};
@@ -32,21 +33,8 @@ use crate::transform::{Mat3, Xform, normalize};
 /// Largest vertex / triangle count of one `BSTriShape` (u16 counts and indices).
 pub const MAX_PER_SHAPE: usize = u16::MAX as usize;
 
-/// What `IgnoreTranslation` means for a listed LOD mesh (spec 2.2, open question 7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum IgnoreMode {
-    /// The mesh's own node and shape transforms are ignored (vertices as stored); the reference
-    /// transform applies as usual. Settled on the golden Solitude quad: the other readings put
-    /// the listed meshes at the world origin.
-    #[default]
-    MeshTransforms,
-    /// The reference's translation is not applied (rotation and scale are).
-    ReferenceTranslation,
-    /// The reference transform is not applied at all (the mesh is in world coordinates).
-    ReferenceTransform,
-    /// The setting is ignored.
-    Off,
-}
+/// Triangle ranges of a LOD4 shape: one per cell of the 4 x 4 block (spec 3.3).
+const LOD4_SEGMENTS: usize = 16;
 
 /// Build options; [`Options::from_export`] derives them from the header keys of a DynDOLOD
 /// export and from xLODGen's documented defaults.
@@ -58,7 +46,6 @@ pub struct Options<'a> {
     pub passthru_masks: Vec<String>,
     /// `IgnoreTranslation` LOD meshes, lower case.
     pub ignore_translation: Vec<String>,
-    pub ignore_mode: IgnoreMode,
     /// Build LOD32 files (`Level32`).
     pub level32: bool,
     /// `RemoveUnseenFaces`: drop the triangles [`Options::hidden_rule`] finds hidden under
@@ -101,7 +88,6 @@ impl Default for Options<'_> {
             hd: HdRules::default(),
             passthru_masks: Vec::new(),
             ignore_translation: Vec::new(),
-            ignore_mode: IgnoreMode::default(),
             level32: false,
             remove_unseen_faces: false,
             hidden_rule: DEFAULT_HIDDEN_RULE,
@@ -181,10 +167,9 @@ impl<'a> Options<'a> {
         match e.dialect {
             Dialect::XLodgen => Options {
                 dialect: e.dialect,
-                hd: HdRules { enabled: true, exact: e.hd_textures.iter().filter(|t| !t.ends_with("_n.dds")).cloned().collect(), is_hd: Vec::new(), not_hd: Vec::new(), mesh_masks: Vec::new() },
+                hd: HdRules { enabled: true, exact: e.hd_textures.iter().filter(|t| !t.ends_with("_n.dds")).cloned().collect(), is_hd: Vec::new(), mesh_masks: Vec::new() },
                 passthru_masks: Vec::new(),
                 ignore_translation: e.ignore_translation.clone(),
-                ignore_mode: IgnoreMode::MeshTransforms,
                 level32: false,
                 remove_unseen_faces: true,
                 flat: e.flat_textures.iter().fold(FlatList::default(), |mut l, line| {
@@ -199,10 +184,9 @@ impl<'a> Options<'a> {
             },
             Dialect::Dyndolod => Options {
                 dialect: e.dialect,
-                hd: HdRules { enabled: e.flag("UseHDFlag", true), exact: Vec::new(), is_hd: lower(e.settings_all("IsHDTextureMask")), not_hd: lower(e.settings_all("NotHDTextureMask")), mesh_masks: lower(e.settings_all("IsHDMeshMask")) },
+                hd: HdRules { enabled: e.flag("UseHDFlag", true), exact: Vec::new(), is_hd: lower(e.settings_all("IsHDTextureMask")), mesh_masks: lower(e.settings_all("IsHDMeshMask")) },
                 passthru_masks: lower(e.settings_all("PassThruMeshMask")),
                 ignore_translation: e.ignore_translation.clone(),
-                ignore_mode: IgnoreMode::MeshTransforms,
                 level32: e.flag("Level32", false),
                 height_map: e.flag("CreateHeightMap", false),
                 remove_unseen_faces: e.flag("RemoveUnseenFaces", true),
@@ -274,7 +258,7 @@ impl<'a> ObjectLod<'a> {
         let levels = opts.levels();
         let buckets = refs::bucket(export, &grid, &levels);
         let mut wanted: Vec<String> = Vec::new();
-        let mut seen: HashMap<String, ()> = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for refs in buckets.quads.values() {
             for &i in refs {
                 for (k, &level) in LEVELS.iter().enumerate() {
@@ -283,18 +267,21 @@ impl<'a> ObjectLod<'a> {
                     }
                     if let Some(m) = export.statics[i].model(k) {
                         let l = m.to_ascii_lowercase().replace('/', "\\");
-                        if !l.ends_with(".dds") && seen.insert(l.clone(), ()).is_none() {
+                        if !l.ends_with(".dds") && seen.insert(l.clone()) {
                             wanted.push(l);
                         }
                     }
                 }
             }
         }
-        let no_node_transforms = opts.ignore_mode == IgnoreMode::MeshTransforms;
+        // `IgnoreTranslation` (spec 2.2, open question 7): the listed mesh's own node and shape
+        // transforms are ignored (vertices as stored); the reference transform applies as usual.
+        // Settled on the golden Solitude quad: the other readings (dropping the reference's
+        // translation or its whole transform) put the listed meshes at the world origin.
         let loaded: Vec<(String, Option<Arc<LodMesh>>, Vec<String>, bool)> = wanted
             .par_iter()
             .map(|p| match read(p) {
-                Some(bytes) => match crate::mesh::import_with(p, &bytes, !(no_node_transforms && opts.ignore_translation.iter().any(|m| m == p))) {
+                Some(bytes) => match crate::mesh::import_with(p, &bytes, !opts.ignore_translation.iter().any(|m| m == p)) {
                     Ok(m) => {
                         let w = m.warnings.clone();
                         (p.clone(), Some(Arc::new(m)), w, false)
@@ -349,7 +336,7 @@ impl<'a> ObjectLod<'a> {
         let k = crate::grid::level_index(q.level);
         let origin = q.origin();
         let inv = 1.0 / q.level as f32;
-        let segments = if q.level == 4 { 16 } else { 1 };
+        let segments = if q.level == 4 { LOD4_SEGMENTS } else { 1 };
         let mut chunks: BTreeMap<String, Vec<Chunk>> = BTreeMap::new();
         let (mut placed, mut missing, mut billboards, mut billboards_missing, mut alt_used, mut total_tris, mut culled) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut atlased, mut reuv_parts, mut vc_white, mut overshoot_parts) = (0usize, 0usize, 0usize, 0usize);
@@ -363,6 +350,7 @@ impl<'a> ObjectLod<'a> {
             })
         });
         let mut instances: Vec<crate::instancing::Instance> = Vec::new();
+        let mut scratch = Scratch::default();
         for (n, &ri) in refs.iter().enumerate() {
             let r: &StaticRef = &self.export.statics[ri];
             let Some(model) = r.model(k) else { continue };
@@ -397,14 +385,14 @@ impl<'a> ObjectLod<'a> {
                         let lod_flag = self.flat_lod_flag > 0 && crate::grid::level_index(q.level) + 1 >= self.flat_lod_flag;
                         let b = crate::billboard::build(r, ft, &model_l, self.atlas, lod_flag);
                         let list = chunks.entry(b.material.key.clone()).or_default();
-                        if list.last().is_none_or(|c| !c.fits(8, 4)) {
+                        if list.last().is_none_or(|c| !c.fits(b.part.positions.len(), b.part.triangles.len())) {
                             if !list.is_empty() {
                                 Stats::add(&self.stats.splits, 1);
                             }
                             list.push(Chunk::new(b.material, segments, ColorRule::AnyArray));
                         }
-                        culled += list.last_mut().unwrap().append(&b.part, &Xform::IDENTITY, &Mat3::IDENTITY, origin, inv, seg, view.as_ref().map(|v| (v, &rule)), None);
-                        total_tris += 4;
+                        culled += list.last_mut().unwrap().append(&Geometry::of(&b.part, b.part.colors.as_deref()), &Xform::IDENTITY, &Mat3::IDENTITY, origin, inv, seg, view.as_ref().map(|v| (v, &rule)), None, &mut scratch);
+                        total_tris += b.part.triangles.len();
                     }
                     None => billboards_missing += 1,
                 }
@@ -418,14 +406,7 @@ impl<'a> ObjectLod<'a> {
                 continue;
             }
             placed += 1;
-            let mut xform = Xform::reference([r.x, r.y, r.z], [r.rot_x, r.rot_y, r.rot_z], r.scale);
-            if self.opts.ignore_translation.iter().any(|m| *m == model_l) {
-                xform = match self.opts.ignore_mode {
-                    IgnoreMode::ReferenceTranslation => xform.without_translation(),
-                    IgnoreMode::ReferenceTransform => Xform::IDENTITY,
-                    IgnoreMode::MeshTransforms | IgnoreMode::Off => xform,
-                };
-            }
+            let xform = Xform::reference([r.x, r.y, r.z], [r.rot_x, r.rot_y, r.rot_z], r.scale);
             let rot = xform.rotation_only();
             let class = MaterialClass::parse(r.material());
             let passthru = class == MaterialClass::PassThru || is_passthru_model(&model_l, &self.opts.passthru_masks);
@@ -485,17 +466,22 @@ impl<'a> ObjectLod<'a> {
                 let recut: Option<MeshPart>;
                 let unit_scale = remap.as_ref().is_some_and(|m| m.rows[0].scale.is_none_or(|s| s == (1.0, 1.0)));
                 let part = if remap.is_none() && self.opts.reuv && self.atlas.lookup(&textures[0], normal_slot, glow_slot, alpha).is_some() && !part.name.to_ascii_lowercase().contains("noreuv") {
-                    recut = Some(crate::reuv::recut(part));
-                    reuv_parts += 1;
-                    let p = recut.as_ref().unwrap();
-                    remap = self.atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, tol);
-                    p
+                    // A part the cut would grow past one shape stays uncut on its own texture.
+                    recut = crate::reuv::try_recut(part);
+                    match recut.as_ref() {
+                        Some(p) => {
+                            reuv_parts += 1;
+                            remap = self.atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, tol);
+                            p
+                        }
+                        None => part,
+                    }
                 } else if remap.is_some() && self.opts.recut_overshoot && unit_scale && crate::reuv::needs_recut(&part.uvs, ATLAS_UV_SLACK) {
-                    // Overshooting the tile: cut at the tile edges, every piece wraps into 0..1.
-                    recut = Some(crate::reuv::recut(part));
-                    let p = recut.as_ref().unwrap();
-                    match self.atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, tol) {
-                        Some(mut m) => {
+                    // Overshooting the tile: cut at the tile edges, every piece wraps into 0..1
+                    // (a part the cut would grow past one shape is remapped as it is).
+                    recut = crate::reuv::try_recut(part);
+                    match recut.as_ref().and_then(|p| self.atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, tol).map(|m| (p, m))) {
+                        Some((p, mut m)) => {
                             if passthru {
                                 m.rows.truncate(1);
                             }
@@ -533,63 +519,51 @@ impl<'a> ObjectLod<'a> {
                 // LOD 8 and 16 the golden does not merge: colour presence is part of the key,
                 // per part (plain / atlased / HD / LOD 16: has colour; snow on its own texture at
                 // LOD 8: has an array), and the parts without lose their array.
+                // `colors` is what the part's vertices are written with: the part's own array, a
+                // changed copy of it, or none (the geometry is never copied for it).
                 let source: &MeshPart = part;
-                let whitened: Option<MeshPart>;
-                let part = match &part.colors {
-                    Some(c) if self.opts.vc.verdict(&r.full_model, &part.name) == VcVerdict::White => {
-                        vc_white += 1;
-                        whitened = Some(MeshPart { colors: Some(c.iter().map(|v| [255, 255, 255, v[3]]).collect()), ..part.clone() });
-                        whitened.as_ref().unwrap()
-                    }
-                    _ => part,
-                };
+                let mut colors: Option<Cow<'_, [[u8; 4]]>> = part.colors.as_deref().map(Cow::Borrowed);
+                if let Some(c) = &colors
+                    && self.opts.vc.verdict(&r.full_model, &part.name) == VcVerdict::White
+                {
+                    vc_white += 1;
+                    colors = Some(Cow::Owned(c.iter().map(|v| [255, 255, 255, v[3]]).collect()));
+                }
                 // Tree LOD brightness (spec 3.2): `Crown / Trunk / FlatTrunk Brightness` multiply
                 // the colours of shapes named so; passthru shapes write alpha 255 (golden2
                 // `fxwatertile01` / `fxwhitewater01` passthru shapes: alpha 255 where the source
                 // has 58 / 229).
-                let adjusted: Option<MeshPart>;
-                let part = match &part.colors {
-                    Some(c) => {
-                        let lower = part.name.to_ascii_lowercase();
-                        let mul = if lower.contains("flattrunk") {
-                            Some(self.brightness[2])
-                        } else if lower.contains("trunk") {
-                            Some(self.brightness[1])
-                        } else if lower.contains("crown") {
-                            Some(self.brightness[0])
-                        } else {
-                            None
-                        }
-                        .filter(|m| *m != [1.0; 3]);
-                        let opaque = passthru && c.iter().any(|v| v[3] != 255);
-                        if mul.is_some() || opaque {
-                            let m = mul.unwrap_or([1.0; 3]);
-                            let scale = |v: u8, f: f32| ((f32::from(v) * f).round() as i32).clamp(0, 255) as u8;
-                            adjusted = Some(MeshPart { colors: Some(c.iter().map(|v| [scale(v[0], m[0]), scale(v[1], m[1]), scale(v[2], m[2]), if opaque { 255 } else { v[3] }]).collect()), ..part.clone() });
-                            adjusted.as_ref().unwrap()
-                        } else {
-                            part
-                        }
-                    }
-                    None => part,
-                };
-                let mut material = Material::for_part(part, textures, &ctx, row);
-                let stripped: Option<MeshPart>;
-                let part = if q.level > 4 {
-                    let has_color = part.colors.as_ref().is_some_and(|c| c.iter().any(|v| v[0] != 255 || v[1] != 255 || v[2] != 255));
-                    let own_snow = class.is_snow_or_ash() && row.is_none() && !material.hd && q.level == 8;
-                    let presence = if own_snow { part.colors.is_some() } else { has_color };
-                    material.key.push_str(if presence { "|c1" } else { "|c0" });
-                    if presence || part.colors.is_none() {
-                        part
+                if let Some(c) = &colors {
+                    let lower = part.name.to_ascii_lowercase();
+                    let mul = if lower.contains("flattrunk") {
+                        Some(self.brightness[2])
+                    } else if lower.contains("trunk") {
+                        Some(self.brightness[1])
+                    } else if lower.contains("crown") {
+                        Some(self.brightness[0])
                     } else {
-                        stripped = Some(MeshPart { colors: None, ..part.clone() });
-                        stripped.as_ref().unwrap()
+                        None
                     }
-                } else {
-                    part
-                };
-                if std::env::var_os("LODFORGE_TRACE_COLORS").is_some() {
+                    .filter(|m| *m != [1.0; 3]);
+                    let opaque = passthru && c.iter().any(|v| v[3] != 255);
+                    if mul.is_some() || opaque {
+                        let m = mul.unwrap_or([1.0; 3]);
+                        let scale = |v: u8, f: f32| ((f32::from(v) * f).round() as i32).clamp(0, 255) as u8;
+                        colors = Some(Cow::Owned(c.iter().map(|v| [scale(v[0], m[0]), scale(v[1], m[1]), scale(v[2], m[2]), if opaque { 255 } else { v[3] }]).collect()));
+                    }
+                }
+                let mut material = Material::for_part(part, textures, &ctx, row);
+                if q.level > 4 {
+                    let has_color = colors.as_ref().is_some_and(|c| c.iter().any(|v| v[0] != 255 || v[1] != 255 || v[2] != 255));
+                    let own_snow = class.is_snow_or_ash() && row.is_none() && !material.hd && q.level == 8;
+                    let presence = if own_snow { colors.is_some() } else { has_color };
+                    material.key.push_str(if presence { "|c1" } else { "|c0" });
+                    if !presence {
+                        colors = None;
+                    }
+                }
+                let colors = colors.as_deref();
+                if trace_colors() {
                     // Per part: the source colour array (before whitening), the VC verdict, the
                     // source shader's vertex-colour / vertex-alpha bits, our decision.
                     let src = source.colors.as_ref();
@@ -633,7 +607,7 @@ impl<'a> ObjectLod<'a> {
                     eprintln!(
                         "trace-colors\t{}.{}.{}\t{}\t{}\t{:?}\tlegacy={}\tsrc={}\tnon_white={}/{}\talpha={}..{}\tvc={:?}\tvcol={}\tvalpha={}\tclass={:?}\t{}\tcol={}\ttex={}\tverts={}\ttris={}\tpage={}\tp0={}\tp1={}\tp2={}{}",
                         q.level, q.x, q.y, r.ref_id, model_l, source.name, source.legacy, src.is_some(), non_white, src.map_or(0, Vec::len), amin, amax,
-                        self.opts.vc.verdict(&r.full_model, &source.name), f2 & 0x20 != 0, f1 & 0x8 != 0, class, material.name, part.colors.is_some(), textures[0],
+                        self.opts.vc.verdict(&r.full_model, &source.name), f2 & 0x20 != 0, f1 & 0x8 != 0, class, material.name, colors.is_some(), textures[0],
                         n, part.triangles.len(), row.map_or("own", |_| "atlas"), sample(0), sample(n / 2), sample(n.saturating_sub(1)), format!("{}	key={}", gold.unwrap_or_default(), material.key)
                     );
                 }
@@ -649,7 +623,7 @@ impl<'a> ObjectLod<'a> {
                     list.push(Chunk::new(material, segments, if class.is_snow_or_ash() && row.is_none() { ColorRule::AnyArray } else { ColorRule::AnyColor }));
                 }
                 let chunk = list.last_mut().unwrap();
-                culled += chunk.append(part, &xform, &rot, origin, inv, seg, view.as_ref().map(|v| (v, &rule)), remap.as_ref());
+                culled += chunk.append(&Geometry::of(part, colors), &xform, &rot, origin, inv, seg, view.as_ref().map(|v| (v, &rule)), remap.as_ref(), &mut scratch);
                 total_tris += part.triangles.len();
             }
         }
@@ -669,13 +643,16 @@ impl<'a> ObjectLod<'a> {
                             unmapped += insts.len();
                             continue;
                         }
-                        for part in crate::grass::build_type(g, self.atlas, gt, insts) {
-                            if grass_chunks.last().is_none_or(|c| !c.fits(part.positions.len(), part.triangles.len())) {
+                        crate::grass::for_each_quad(g, self.atlas, gt, insts, |quad| {
+                            let tris = &crate::grass::QUAD_TRIANGLES;
+                            if grass_chunks.last().is_none_or(|c| !c.fits(quad.positions.len(), tris.len())) {
                                 grass_chunks.push(Chunk::new(crate::grass::material(self.atlas, &gt.billboard_1), 1, ColorRule::AnyArray));
                             }
-                            grass_chunks.last_mut().unwrap().append(&part, &Xform::IDENTITY, &Mat3::IDENTITY, origin, inv, 0, None, None);
-                            total_tris += part.triangles.len();
-                        }
+                            let (normals, tangents, bitangents) = ([quad.normal; 4], [quad.tangent; 4], [quad.bitangent; 4]);
+                            let part = Geometry { positions: &quad.positions, uvs: &quad.uvs, normals: &normals, tangents: &tangents, bitangents: &bitangents, colors: Some(&quad.colors), triangles: tris };
+                            grass_chunks.last_mut().unwrap().append(&part, &Xform::IDENTITY, &Mat3::IDENTITY, origin, inv, 0, None, None, &mut scratch);
+                            total_tris += tris.len();
+                        });
                     }
                 }
             }
@@ -719,13 +696,15 @@ impl<'a> ObjectLod<'a> {
         let triangles: usize = shapes.iter().map(|s| s.triangles.len()).sum();
         let vertices: usize = shapes.iter().map(|s| s.positions.len()).sum();
         Stats::add(&self.stats.reduced_tris[k], triangles);
-        let nif = crate::bto::assemble(q, &shapes);
         let heights = (q.level == 4 && self.opts.height_map).then(|| {
             let mut cells = crate::heightmap::Cells::new();
             crate::heightmap::rasterize(&shapes, q.level, origin, &mut cells);
             cells
         });
-        Some(BuiltQuad { quad: *q, nif, shapes: shapes.len(), triangles, vertices, heights, instances })
+        // Last: the shapes' arrays move into the file's blocks.
+        let shape_count = shapes.len();
+        let nif = crate::bto::assemble(q, shapes);
+        Some(BuiltQuad { quad: *q, nif, shapes: shape_count, triangles, vertices, heights, instances })
     }
 }
 
@@ -734,6 +713,12 @@ impl<'a> ObjectLod<'a> {
 fn page_uv_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LODFORGE_PAGE_UV_TRACE").is_some())
+}
+
+/// `LODFORGE_TRACE_COLORS=1`: print every part's colour decision (read once).
+fn trace_colors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LODFORGE_TRACE_COLORS").is_some())
 }
 
 /// One output shape's geometry in block-local, level-scaled units.
@@ -748,6 +733,34 @@ pub struct BuiltShape {
     /// Grouped by segment.
     pub triangles: Vec<[u16; 3]>,
     pub segments: Vec<Segment>,
+}
+
+/// What a chunk takes from a source: a part's arrays (or a grass quad's) with the colours its
+/// vertices are written with, which need not be the part's own (VC whitening, tree brightness,
+/// parts that lose their array above LOD 4).
+struct Geometry<'a> {
+    positions: &'a [[f32; 3]],
+    uvs: &'a [[f32; 2]],
+    normals: &'a [[f32; 3]],
+    tangents: &'a [[f32; 3]],
+    bitangents: &'a [[f32; 3]],
+    colors: Option<&'a [[u8; 4]]>,
+    triangles: &'a [[u16; 3]],
+}
+
+impl<'a> Geometry<'a> {
+    fn of(part: &'a MeshPart, colors: Option<&'a [[u8; 4]]>) -> Geometry<'a> {
+        Geometry { positions: &part.positions, uvs: &part.uvs, normals: &part.normals, tangents: &part.tangents, bitangents: &part.bitangents, colors, triangles: &part.triangles }
+    }
+}
+
+/// Buffers of [`Chunk::append`], kept between the parts of a quad: the output index and the
+/// world position of every source vertex, and the corner depths of the hidden-face test.
+#[derive(Default)]
+struct Scratch {
+    remap: Vec<u32>,
+    world: Vec<[f32; 3]>,
+    depths: CornerDepths,
 }
 
 struct Chunk {
@@ -779,14 +792,20 @@ impl Chunk {
 
     /// Appends the part's surviving triangles; returns how many were hidden under the terrain.
     #[allow(clippy::too_many_arguments)]
-    fn append(&mut self, part: &MeshPart, xform: &Xform, rot: &Mat3, origin: [f32; 3], inv: f32, seg: usize, hidden: Option<(&TerrainView<'_, '_>, &HiddenRule)>, atlas: Option<&crate::atlas_map::Remap<'_>>) -> usize {
-        let mut remap = vec![u32::MAX; part.positions.len()];
-        let world: Vec<[f32; 3]> = part.positions.iter().map(|&p| xform.apply(p)).collect();
+    fn append(&mut self, part: &Geometry<'_>, xform: &Xform, rot: &Mat3, origin: [f32; 3], inv: f32, seg: usize, hidden: Option<(&TerrainView<'_, '_>, &HiddenRule)>, atlas: Option<&crate::atlas_map::Remap<'_>>, scratch: &mut Scratch) -> usize {
+        let Scratch { remap, world, depths } = scratch;
+        remap.clear();
+        remap.resize(part.positions.len(), u32::MAX);
+        world.clear();
+        world.extend(part.positions.iter().map(|&p| xform.apply(p)));
+        if hidden.is_some() {
+            depths.reset(part.positions.len());
+        }
         let mut culled = 0usize;
         let mut any_kept = false;
-        for tri in &part.triangles {
+        for tri in part.triangles {
             if let Some((v, rule)) = hidden
-                && v.hidden(rule, &[world[tri[0] as usize], world[tri[1] as usize], world[tri[2] as usize]])
+                && v.hidden_indexed(rule, world, tri, depths)
             {
                 culled += 1;
                 continue;
@@ -808,14 +827,14 @@ impl Chunk {
                     self.bitangents.push(normalize(rot.apply(part.bitangents[i]), [0.0, 1.0, 0.0]));
                     // Every vertex gets a colour (opaque white where the part has none); the
                     // array is written only when some part of the group kept one.
-                    self.colors.push(part.colors.as_ref().map(|c| c[i]).unwrap_or([255; 4]));
+                    self.colors.push(part.colors.map(|c| c[i]).unwrap_or([255; 4]));
                 }
                 out[k] = remap[i] as u16;
             }
             self.seg_tris[seg].push(out);
             self.tri_count += 1;
         }
-        if any_kept && let Some(c) = &part.colors {
+        if any_kept && let Some(c) = part.colors {
             self.has_array = true;
             self.has_color |= c.iter().any(|v| v[0] != 255 || v[1] != 255 || v[2] != 255);
         }

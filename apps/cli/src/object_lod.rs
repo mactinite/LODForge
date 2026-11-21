@@ -173,7 +173,7 @@ pub fn run(a: &Args) -> Result<()> {
         let mut names: Vec<String> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".bto") && !n.split('.').any(|p| ["SPR", "SUM", "AUT", "WIN"].contains(&p)))
+            .filter(|n| n.ends_with(".bto") && !n.split('.').any(crate::object_atlas::is_season_code))
             .collect();
         names.sort();
         compare_dir(dir, g, &names, mode)?;
@@ -246,25 +246,33 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
                 _ => PathBuf::from(header_path),
             }
         };
-        if export.dialect == Dialect::Dyndolod {
-            if !export.alt_textures_file.is_empty()
-                && let Ok(text) = read_text(&side(&export.alt_textures_file))
-            {
-                opts.alt_textures = AltTextures::parse(&text);
+        // A side file the header names but that cannot be read is left out, with a warning: the
+        // build goes on without its AltTextures, vertex colours or billboard sizes.
+        let side_text = |what: &str, header_path: &str| -> Option<String> {
+            if export.dialect != Dialect::Dyndolod || header_path.is_empty() {
+                return None;
             }
-            if !export.vc_file.is_empty()
-                && let Ok(text) = read_text(&side(&export.vc_file))
-            {
-                opts.vc = VcList::parse(&text);
-            }
-            if !export.flat_textures_file.is_empty()
-                && let Ok(mut text) = read_text(&side(&export.flat_textures_file))
-            {
-                if let Some(gf) = &a.grass_flat {
-                    text.push_str(&read_text(gf)?);
+            match read_text(&side(header_path)) {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    println!("  warning: {what} side file not read, built without it: {e:#}");
+                    None
                 }
-                opts.flat = lodforge_objlod::flat::FlatList::parse(&text);
             }
+        };
+        if let Some(text) = side_text("AltTextures", &export.alt_textures_file) {
+            opts.alt_textures = AltTextures::parse(&text);
+        }
+        if let Some(text) = side_text("VC", &export.vc_file) {
+            opts.vc = VcList::parse(&text);
+        }
+        // `--grass-flat` is added to the export's FlatTextures, or stands alone without one.
+        let mut flat = side_text("FlatTextures", &export.flat_textures_file);
+        if let Some(gf) = &a.grass_flat {
+            flat.get_or_insert_with(String::new).push_str(&read_text(gf)?);
+        }
+        if let Some(text) = flat {
+            opts.flat = lodforge_objlod::flat::FlatList::parse(&text);
         }
         if let (Some(dir), Some(map)) = (&a.grass, &a.grass_map) {
             let read = |path: &str| -> Option<Vec<u8>> { vfs.read(path).ok().flatten() };
@@ -314,7 +322,9 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
             if export.season.is_empty() {
                 // How many placements and triangles each copy threshold would instance (LOD4).
                 let tris = |m: &str| read(m).and_then(|b| lodforge_objlod::mesh::import(m, &b).ok()).map(|lm| lm.parts.iter().map(|p| p.triangles.len()).sum::<usize>()).unwrap_or(0);
-                let lod4: Vec<(&String, usize, usize)> = counts.iter().filter(|((k, _), _)| *k == 0).map(|((_, m), &n)| (m, n, tris(m))).collect();
+                // Each model is read and imported once for both reports below.
+                let mut tri_cache: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                let lod4: Vec<(&String, usize, usize)> = counts.iter().filter(|((k, _), _)| *k == 0).map(|((_, m), &n)| (m, n, *tri_cache.entry(m.clone()).or_insert_with(|| tris(m)))).collect();
                 let mut line = format!("  static instancing candidates ({world}, LOD4, plain materials):");
                 for nmin in [2usize, 4, 8, 16, 32, 64, 128] {
                     let sel: Vec<_> = lod4.iter().filter(|(_, n, _)| *n >= nmin).collect();
@@ -325,7 +335,6 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
                 println!("{line}");
                 // Why LOD4 placements are not candidates.
                 let mut why: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
-                let mut tri_cache: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
                 for r in &export.statics {
                     let Some(m) = r.model(0).map(|m| m.to_ascii_lowercase().replace('/', "\\")) else { continue };
                     let class = lodforge_objlod::material::MaterialClass::parse(r.material());
@@ -541,8 +550,9 @@ fn land_heights(p: &Profile, world: &str, south_west: (i32, i32)) -> Result<Terr
 /// A world-space triangle key for the hidden-face study: positions on a 0.1-unit grid, canonical
 /// rotation, nothing else.
 fn position_key(tri: &[[f32; 3]; 3]) -> [[i32; 3]; 3] {
-    // LODFORGE_STUDY_GRID = grid size in game units (default 0.1).
-    let scale = 1.0 / std::env::var("LODFORGE_STUDY_GRID").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.1);
+    // LODFORGE_STUDY_GRID = grid size in game units (default 0.1), read once.
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let scale = *SCALE.get_or_init(|| 1.0 / std::env::var("LODFORGE_STUDY_GRID").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.1));
     let v = tri.map(|p| p.map(|c| (c * scale).round() as i32));
     let r = (0..3).min_by_key(|&k| v[k]).unwrap();
     [v[r], v[(r + 1) % 3], v[(r + 2) % 3]]
@@ -560,11 +570,7 @@ fn hidden_study(lod: &ObjectLod<'_>, built: &[BuiltQuad], gold_dir: &Path, world
         }
         for samples in [Samples::Vertices, Samples::VerticesCentroid, Samples::Seven, Samples::Centroid, Samples::AnyCorner, Samples::Majority] {
             for shift in [-10.0f32, 0.0, 10.0, 32.0] {
-                for water in [true] {
-                    for outside_hidden in [false] {
-                        rules.push(HiddenRule { terrain: kind, samples, shift, water, outside_hidden });
-                    }
-                }
+                rules.push(HiddenRule { terrain: kind, samples, shift, water: true, outside_hidden: false });
             }
         }
     }
@@ -572,6 +578,8 @@ fn hidden_study(lod: &ObjectLod<'_>, built: &[BuiltQuad], gold_dir: &Path, world
     // without terrain data, duplicates in our own file, degenerate triangles, height of the
     // highest corner above the terrain, water state.
     let reference = lodforge_objlod::build::DEFAULT_HIDDEN_RULE;
+    // Depths of a terrain kind are sampled only when a candidate rule uses it.
+    let (uses_own, uses_clamp) = (rules.iter().any(|r| r.terrain == TerrainKind::BtrOwn), rules.iter().any(|r| r.terrain == TerrainKind::BtrClamp));
     const CLASSES: [&str; 16] = ["lod4", "lod8", "lod16", "no-terrain-data", "dup-in-ours", "degenerate", "top<=8", "top<=32", "top<=128", "top>128", "water: all below", "water: some below", "no water data", "all corners above", "3 corners near golden vertices", "0 corners near golden vertices"];
     // LODFORGE_HIDDEN_RESIDUE=<file>: one line per residue triangle (file, level, centroid, top, shape).
     let residue_dump = std::env::var_os("LODFORGE_HIDDEN_RESIDUE").map(|_| std::sync::Mutex::new(Vec::<String>::new()));
@@ -579,6 +587,8 @@ fn hidden_study(lod: &ObjectLod<'_>, built: &[BuiltQuad], gold_dir: &Path, world
         .par_iter()
         .map(|b| {
             let mut golden: std::collections::HashMap<[[i32; 3]; 3], i32> = std::collections::HashMap::new();
+            // Golden vertex positions on a 1-unit grid, for the "near a golden vertex" class.
+            let mut golden_verts: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
             let name = file_name(world, &b.quad, None);
             if let Ok(bytes) = std::fs::read(gold_dir.join(&name))
                 && let Ok(g) = lodforge_nif::parse(&bytes)
@@ -587,28 +597,19 @@ fn hidden_study(lod: &ObjectLod<'_>, built: &[BuiltQuad], gold_dir: &Path, world
                     let Block::TriShape(s) = blk else { continue };
                     let t = &s.av.transform;
                     for tri in &s.triangles {
+                        // (A golden file's index past its vertices counts as the origin.)
                         let w = tri.map(|i| {
-                            let p = s.positions[i as usize];
+                            let p = s.positions.get(i as usize).copied().unwrap_or_default();
                             [p[0] * t.scale + t.translation[0], p[1] * t.scale + t.translation[1], p[2] * t.scale + t.translation[2]]
                         });
                         *golden.entry(position_key(&w)).or_default() += 1;
                     }
-                }
-            } else {
-                return (0, 0, 0, vec![[0; 3]; rules.len()], [0; 16]);
-            }
-            // Golden vertex positions on a 1-unit grid, for the "near a golden vertex" class.
-            let mut golden_verts: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
-            if let Ok(bytes) = std::fs::read(gold_dir.join(&name))
-                && let Ok(g) = lodforge_nif::parse(&bytes)
-            {
-                for blk in &g.blocks {
-                    let Block::TriShape(s) = blk else { continue };
-                    let t = &s.av.transform;
                     for p in &s.positions {
                         golden_verts.insert([(p[0] * t.scale + t.translation[0]).round() as i32, (p[1] * t.scale + t.translation[1]).round() as i32, (p[2] * t.scale + t.translation[2]).round() as i32]);
                     }
                 }
+            } else {
+                return (0, 0, 0, vec![[0; 3]; rules.len()], [0; 16]);
             }
             let near_golden = |p: [f32; 3]| -> bool {
                 let c = [p[0].round() as i32, p[1].round() as i32, p[2].round() as i32];
@@ -648,8 +649,8 @@ fn hidden_study(lod: &ObjectLod<'_>, built: &[BuiltQuad], gold_dir: &Path, world
                     total += 1;
                     removed += usize::from(label);
                     let (tb, wb) = if terrain.has(TerrainKind::Btr) { terrain.depths(TerrainKind::Btr, &b.quad, &w) } else { ([None; 7], [None; 7]) };
-                    let (to, _) = if terrain.has(TerrainKind::BtrOwn) { terrain.depths(TerrainKind::BtrOwn, &b.quad, &w) } else { ([None; 7], [None; 7]) };
-                    let (tc, _) = if terrain.has(TerrainKind::BtrClamp) { terrain.depths(TerrainKind::BtrClamp, &b.quad, &w) } else { ([None; 7], [None; 7]) };
+                    let (to, _) = if uses_own && terrain.has(TerrainKind::BtrOwn) { terrain.depths(TerrainKind::BtrOwn, &b.quad, &w) } else { ([None; 7], [None; 7]) };
+                    let (tc, _) = if uses_clamp && terrain.has(TerrainKind::BtrClamp) { terrain.depths(TerrainKind::BtrClamp, &b.quad, &w) } else { ([None; 7], [None; 7]) };
                     let (tl, wl) = if terrain.has(TerrainKind::Land) { terrain.depths(TerrainKind::Land, &b.quad, &w) } else { ([None; 7], [None; 7]) };
                     for (ri, r) in rules.iter().enumerate() {
                         let (td, wd) = match r.terrain {
@@ -680,7 +681,6 @@ fn hidden_study(lod: &ObjectLod<'_>, built: &[BuiltQuad], gold_dir: &Path, world
                         dump.lock().unwrap().push(format!("{}	{}	{}	{:.1}	{:.1}	{:.1}	{:.1}	{:.1}	{:.3}	{:.1}	{}	{:?}", if label { "res" } else { "kept" }, name, b.quad.level, (w[0][0] + w[1][0] + w[2][0]) / 3.0, (w[0][1] + w[1][1] + w[2][1]) / 3.0, (w[0][2] + w[1][2] + w[2][2]) / 3.0, top, bottom, if len > 0.0 { n[2] / len } else { 0.0 }, len / 2.0, s.av.net.name.as_deref().unwrap_or(""), w));
                     }
                     if label && !pred_ref {
-                        let tb = tb;
                         classes[match b.quad.level {
                             4 => 0,
                             8 => 1,
@@ -811,7 +811,7 @@ fn shape_sets(nif: &Nif, mode: CompareMode) -> BTreeMap<String, ShapeSet> {
         let name = s.av.net.name.as_deref().unwrap_or("");
         let random_colors = mode.tolerant && (name.starts_with("tree") || name.starts_with("grass"));
         let vk = |i: usize| -> VertexKey {
-            let p = s.positions[i];
+            let p = s.positions.get(i).copied().unwrap_or_default();
             let w = [p[0] * t.scale + t.translation[0], p[1] * t.scale + t.translation[1], p[2] * t.scale + t.translation[2]];
             // Tolerant: UVs are left out of the key (LODGen's remapped halves differ from ours
             // by one 1/2048 step) and compared separately.
@@ -930,7 +930,7 @@ pub fn compare_dir(ours_dir: &Path, gold_dir: &Path, names: &[String], mode: Com
     let mut worst: Vec<(f64, String)> = Vec::new();
     let gold_names: Vec<String> = std::fs::read_dir(gold_dir)?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bto")).collect();
     let ours: std::collections::HashSet<&String> = names.iter().collect();
-    let season_of = |n: &str| n.split('.').find(|p| ["SPR", "SUM", "AUT", "WIN"].contains(p)).map(str::to_string);
+    let season_of = |n: &str| n.split('.').find(|p| crate::object_atlas::is_season_code(p)).map(str::to_string);
     let our_season = names.first().and_then(|n| season_of(n));
     let gold_only: Vec<&String> = gold_names.iter().filter(|n| !ours.contains(n) && season_of(n) == our_season).collect();
     for (name, r) in &results {

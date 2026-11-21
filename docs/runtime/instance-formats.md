@@ -1,6 +1,6 @@
 # LODForge Runtime instance formats (v1.7)
 
-Status: **v1.7, 2026-10-24** (1.0-1.6 earlier the same day; see "History" at the end). Written by LODForge (`crates/instances`), read by the LODForge
+Status: **v1.7, 2026-10-24** (1.0-1.6 earlier the same day), text revised 2026-11-21 to describe what the 1.7 writer emits (see "History" at the end). Written by LODForge (`crates/instances`), read by the LODForge
 Runtime SKSE plugin. This document is the contract between the two; when the code and this
 document disagree, the document wins and the code is a bug. Changes follow the versioning rules in
 section 2.
@@ -11,7 +11,7 @@ Three files, one container:
 |---|---|---|---|---|
 | `<World>[.<SEASON>].trees.bin` | `LFTR` | 24 bytes | one per cell | trees in `.btt` / `.bto` (impostor tier, M2) |
 | `<World>[.<SEASON>].statics.bin` | `LFST` | 32 bytes | one per LOD block and level | repeated meshes in `.bto` (3D tree LOD first, M3) |
-| `<World>[.<SEASON>].lfg` | `LFGR` | 10 bytes | one per cell | far grass (M4), LOD4 grass in `.bto` |
+| `<World>[.<SEASON>].lfg` | `LFGR` | 11 bytes (10 in older files) | one per cell | far grass (M4), LOD4 grass in `.bto` |
 
 All live in `Data\SKSE\Plugins\LODForgeRuntime\`. `<World>` is the worldspace EditorID as the
 plugins spell it (`Tamriel`, `DLC2SolstheimWorld`). `<SEASON>` is absent for the default season,
@@ -76,7 +76,7 @@ round-trip tests and the test vectors in section 8 pin the byte layout.
 | 6 | u16 | minor | 7 |
 | 8 | u32 | header_size | 64 |
 | 12 | u32 | flags | bit 0: at least one section is zstd-compressed. Other bits 0. |
-| 16 | u32 | record_size | 24 (trees), 32 (statics), 10 (grass), 28 (mesh packs), 64 (dynamic LOD) |
+| 16 | u32 | record_size | 24 (trees), 32 (statics), 11 (grass; 10 in files without the shade byte, section 7), 28 (mesh packs), 64 (dynamic LOD) |
 | 20 | u32 | section_count | |
 | 24 | u64 | index_offset | section index, `section_count` entries of 32 bytes |
 | 32 | u64 | meta_offset | meta block (section 3.2) |
@@ -109,7 +109,9 @@ Chunks in v1.0 (each at most once; order as listed):
 
 **`PLUG`** (all files): `u32 count`, then `count` x `str file_name` (as in `plugins.txt`, e.g.
 `Skyrim.esm`, `ccBGSSSE001-Fish.esm`). Record and type `plugin` fields index this table. The table
-lists only the plugins some record or type uses, in load order at build time.
+lists only the plugins some record, type or list uses, in the order the writer first needed them
+(not load order; readers must go through the index). At most 65,534 entries: index 0xFFFF means
+"no plugin".
 
 **`PARM`** (all files): `str text`, `key=value` lines separated by `\n` (build parameters for
 diagnostics, e.g. `min_copies=8`). Never needed to read the data.
@@ -197,6 +199,34 @@ informational for the runtime); `n = 0`: all plain, colours as stored.
 **`SMPK`** (statics, since 1.4): `u32 count` (= `MESH` count), then per entry a `u32`: its mesh in
 `StaticMeshes.bin` (section 7a), `0xFFFFFFFF` for none. Entries that differ only by the large
 reference flag share a pack mesh.
+
+**`MSNO`** (statics, present when some entry has one): the directional (snow) material of the
+entry's base records, as the engine gives their full models. `u32 count` (= `MESH` count), then
+per entry a `u8` (0: none) followed, when it is not 0, by a 32-byte material:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | f32[4] | params: falloff scale, falloff bias, 1 / noise UV scale, cos(max angle) |
+| 16 | f32[3] | the single-pass colour (RGB) |
+| 28 | u32 | flags: bit 0 the material object's snow flag |
+
+**`NEAR`** (statics, present when the file has any): big references that are not large
+references; the runtime draws their full model between the loaded grid and the large-reference
+grid. `u32 count`, then per reference:
+
+| Type | Field |
+|---|---|
+| u16 | plugin (`PLUG` index of the reference) |
+| u32 | form (local form id) |
+| f32 | radius (world bounding radius) |
+| str | model (the full model, `meshes\...`, lower case) |
+| u8 | has a directional material (0 / 1), then, when 1, the 32-byte material of `MSNO` (the base's, as the engine gives the full model) |
+| u8 | `n`: alternate textures of the base (at most 255) |
+| n x | `str shape` (3D name), `u32 index` (3D index, two's complement), `u16 plugin`, `u32 form` (the TXST record) |
+| u8 | has PBR material settings (0 / 1), then, when 1: `f32[3]` base colour scale, `f32` roughness, `f32` specular level, `u8` glint enabled, `f32[4]` glint (screen space scale, log microfacet density, microfacet roughness, density randomization) |
+
+There is no padding between the fields: an entry's size depends on its strings and its two flags.
+
 
 **`GTYP`** (grass): `u32 count`, then per grass type:
 
@@ -398,12 +428,12 @@ Section payload (uncompressed form):
 | 15 | u8 | reserved, 0 |
 | 16 | u32[level_count] | prefix: `prefix[k]` = number of records with `hash < 2^(32-k)`; `prefix[0] = record_count` |
 | 16 + 4*level_count | u16[type_count] | types: cell type index -> `GTYP` index |
-| ... | record[record_count] | 10 bytes each, at offset `16 + 4*level_count + 2*type_count` (2-byte aligned) |
+| ... | record[record_count] | `record_size` bytes each (11; 10 in older files), at offset `16 + 4*level_count + 2*type_count` (2-byte aligned) |
 
 Density level `k` reads the first `prefix[k]` records (`k = 0` all, 1 half, 2 a quarter, ... 7 =
 1/128). Records are sorted by `grass_hash(x, y, qx, qy)` ascending; equal hashes keep cache order.
 
-Record (10 bytes):
+Record (11 bytes; the first 10 in files whose `record_size` is 10):
 
 | Offset | Type | Field |
 |---|---|---|
@@ -414,17 +444,18 @@ Record (10 bytes):
 | 7 | u8 | yaw: `yaw = v * 2*pi/256` |
 | 8 | u8 | scale: `scale = v / 64` (0 .. 3.98) |
 | 9 | u8 | tilt: high nibble `nx`, low nibble `ny`, each a signed 4-bit value `n = v/7` (-1..1) |
+| 10 | u8 | shade: `shade = v / 200` (0 .. 1.275), the grass cache's per-instance shade (the grass shader multiplies the model's vertex colour by it). Only when the file's `record_size` is 11 or more; a reader of a 10-byte record uses 200 (1.0) |
 
 Reconstruction: the surface normal is `n = (nx, ny, sqrt(max(0, 1 - nx^2 - ny^2)))` (`tilt = 0` is
 upright). The instance's rotation is `B(n) * Rz(yaw)` where `B` is an orthonormal basis with `n` as
 its z axis (for `n = +z`, `B = I`). Scale applies uniformly (the `.cgid` height variation `h` gives
-`scale = 1 + h`). The `.cgid` shade value is not stored; the runtime can derive per-instance tint
-variation from the hash.
+`scale = 1 + h`). The `.cgid` shade value is the record's shade byte (`half[3]`, times 200, rounded
+and clamped to 0..255).
 
 How the writer derives them from a `.cgid` instance (16 halves, `docs/re/grass-cache-spec.md` 4):
 world `x = half[0] + 12*trunc(cell_x/12)*4096` and likewise `y`; `z = half[2]`; the rotation matrix
 `r` (row-major, stored in the order `r0 r1 r2 r7 r3 r4 r5 r8 r6`) gives `n = (r2, r5, r8)` and
-`yaw = atan2(r3, r0)`; `h = half[13]`.
+`yaw = atan2(r3, r0)`; `h = half[13]`; shade = `half[3]`.
 
 
 ## 7a. Mesh packs (`LFMP`: `TreeMeshes.bin` since 1.3, `StaticMeshes.bin` since 1.4)
@@ -466,7 +497,8 @@ entry's `level` names the stream:
 **`MPPG`** (pages): `u32 count`, then per page: `u32 width`, `u32 height`, `u16 mips`,
 `u8 alpha_threshold` (128: draw where `albedo.a >= 128/255`), `u8 class` (since 1.5; the LOD
 material of every cluster on the page: 0 plain `obj`, 1 snow `objSnow` (SnowLODMaterial
-00050372), 2 snowHD `objSnowHD` (0006AE38), 3 ash `objAsh`, 4 ashHD `objAshHD`; the runtime names
+00050372), 2 snowHD `objSnowHD` (0006AE38), 3 ash `objAsh`, 4 ashHD `objAshHD`, 5 far grass
+"complex grass" page (below); the runtime names
 the page's proxy shape accordingly or sets that material. Vertex alpha carries the snow amount,
 as in `.bto`; 0 before 1.5), `str albedo`,
 `str normal` (Data-relative DDS, BC7 with full mips; pages are `textures\lodforge\treeatlas\
@@ -480,6 +512,23 @@ cut-out (the object LOD page renderer). Normal pages hold the source normal maps
 **`MPMS`** (meshes): `u32 count`, then per mesh: `u32 first_cluster`, `u32 cluster_count`,
 `u32 first_vertex`, `u32 vertex_count`, `u32 triangles` (real), `f32 bounds[6]` (model-space
 AABB), `str model` (the `TMSH` model it was made from).
+
+Several pages may name the same textures (draw pages of one atlas page with different materials);
+the runtime loads each texture once.
+
+A class 5 page (far grass, Community Shaders "complex grass") is twice the atlas height: colour
+tiles in the top half, the same tiles' normal (RGB) and specular (A) in the bottom half. Mesh UVs
+are in the top half's space (`v = 1` is its bottom edge).
+
+**`MPSN`** (present when some page has one): `u32 count` (= `MPPG` count), then per page a `u8`
+(0: none) followed, when it is not 0, by the 32-byte directional material of `MSNO` (section
+3.2): the material the runtime gives the page's proxy instead of the engine LOD material of the
+page's class.
+
+**`MPRM`** (present when some page has one): `u32 count` (= `MPPG` count), then per page
+`str rmaos`: the page's RMAOS map (PBR pages, drawn with a TruePBR material), `""` for the
+others.
+
 
 ### Vertex (28 bytes)
 
@@ -771,6 +820,17 @@ kinds, raw and zstd.
   records per section, cell coordinates in i16.
 
 ## History
+
+- **1.7, text of 2026-11-21 (no format change)**: this document now describes parts of the 1.7
+  files that the writer and the runtime already had and the text lacked: the grass record's
+  shade byte (`record_size` 11), the `MSNO` and `NEAR` chunks of statics files, the `MPSN` and
+  `MPRM` chunks and page class 5 of mesh packs, and the order of `PLUG` (first use, not load
+  order). They were added without raising the minor version, which section 2 asks for; files
+  with and without them both carry 1.7, and a reader tells them apart by `record_size` and by
+  which chunks are present. Writers also refuse a file whose counts or strings do not fit their
+  16-bit fields (more than 65,535 `MESH` entries, a `str` longer than 65,535 bytes) instead of
+  writing it wrong.
+
 
 - **1.7, 2026-10-27 (generator only, no format change)**: floating child-world copies (small
   models standing on pieces without LOD, like Whiterun's brazier bowls) are left out of the

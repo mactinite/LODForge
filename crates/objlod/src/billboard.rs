@@ -37,7 +37,7 @@ use lodforge_nif::{LightingExtra, LightingShader, ObjectNet};
 use crate::atlas_map::AtlasMap;
 use crate::export::StaticRef;
 use crate::flat::FlatTexture;
-use crate::material::{self, Material, SLSF2_DOUBLE_SIDED, SLSF2_LOD_OBJECTS, SLSF2_VERTEX_COLORS, SLSF2_ZBUFFER_WRITE};
+use crate::material::{self, Material, SLSF1_ZBUFFER_TEST, SLSF2_DOUBLE_SIDED, SLSF2_LOD_OBJECTS, SLSF2_VERTEX_COLORS, SLSF2_ZBUFFER_WRITE};
 use crate::mesh::{MeshPart, ShaderSource};
 use crate::transform::Xform;
 
@@ -136,7 +136,7 @@ pub fn build(r: &StaticRef, ft: &FlatTexture, texture: &str, atlas: &AtlasMap, l
     let lighting = LightingShader {
         shader_type: 0,
         net: ObjectNet::default(),
-        flags1: 0x8000_0000,
+        flags1: SLSF1_ZBUFFER_TEST,
         flags2: SLSF2_ZBUFFER_WRITE | SLSF2_DOUBLE_SIDED | SLSF2_VERTEX_COLORS | if lod_flag { SLSF2_LOD_OBJECTS } else { 0 },
         uv_offset: [0.0; 2],
         uv_scale: [1.0; 2],

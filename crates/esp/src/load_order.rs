@@ -15,6 +15,14 @@ use crate::{Error, Result};
 /// Masters every SSE install loads first, whether or not plugins.txt lists them.
 pub const IMPLICIT_MASTERS: [&str; 5] = ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"];
 
+/// Most full plugins a load order may hold: mod indices 0x00..=0xFC. The game itself takes one
+/// more (0xFD); LODForge keeps that byte free because `lodforge_dyndolod::plugin::COMPANION` and
+/// `lodforge_dyndolod::childworld::COPY_ID_BASE` mark their own ids with it (both crates check
+/// this at compile time), so a 254-plugin load order is refused with [`Error::TooManyPlugins`].
+pub const MAX_FULL_PLUGINS: u32 = 0xFD;
+/// Most light plugins (`FE 000`..=`FE FFF`).
+pub const MAX_LIGHT_PLUGINS: u32 = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModIndex {
     Full(u8),
@@ -103,13 +111,13 @@ impl LoadOrder {
         for p in &opened {
             let idx = if p.is_light() {
                 light += 1;
-                if light > 4096 {
+                if light > MAX_LIGHT_PLUGINS {
                     return Err(Error::TooManyPlugins);
                 }
                 ModIndex::Light((light - 1) as u16)
             } else {
                 full += 1;
-                if full > 0xFD {
+                if full > MAX_FULL_PLUGINS {
                     return Err(Error::TooManyPlugins);
                 }
                 ModIndex::Full((full - 1) as u8)

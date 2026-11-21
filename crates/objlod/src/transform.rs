@@ -89,11 +89,6 @@ impl Xform {
         let s = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
         if s < 1e-12 { Mat3::IDENTITY } else { self.m.scaled(1.0 / s) }
     }
-
-    /// The transform without its translation (spec 2.2 `IgnoreTranslation`).
-    pub fn without_translation(&self) -> Xform {
-        Xform { m: self.m, t: [0.0; 3] }
-    }
 }
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {

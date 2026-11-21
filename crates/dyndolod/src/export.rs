@@ -36,9 +36,18 @@ pub struct RefLine {
 /// precision (`|v| * 10^(17 - floor(log10 |v|))`), so exact binary ties at the 7th decimal round
 /// by that product's rounding, not by the true value. This reproduces 99.75% of the golden
 /// export's positions; values in roughly 10000..16000 sometimes scale by one more digit.
+///
+/// Total: a NaN or an infinity prints as Delphi's `NAN`, `INF` and `-INF` (no reference line
+/// carries one: [`build_lines`] skips non-finite placements, [`Skip::NonFinite`]).
 pub fn fmt6(v: f64) -> String {
+    if v.is_nan() {
+        return "NAN".into();
+    }
+    if v.is_infinite() {
+        return if v < 0.0 { "-INF".into() } else { "INF".into() };
+    }
     let a = v.abs();
-    let s = if a == 0.0 || !a.is_finite() {
+    let s = if a == 0.0 {
         format!("{a:.40}")
     } else {
         let k = 17 - a.log10().floor() as i32;
@@ -123,6 +132,15 @@ pub enum Skip {
     TreeLod,
     /// `mod_world_ignore.txt` lists the defining or winning plugin for this worldspace.
     ModWorldIgnore,
+    /// The placement holds a NaN or an infinity (position, rotation or scale): a broken record,
+    /// which has no place in the export. Callers can list these as warnings.
+    NonFinite,
+}
+
+/// Whether every number of a placement the export prints is finite: position, rotation, and the
+/// scale when the reference has one (without `XSCL` the scale is not read: it prints as 1).
+pub fn placement_is_finite(p: &lodforge_esp::Placement) -> bool {
+    p.position.iter().chain(p.rotation.iter()).all(|v| v.is_finite()) && (!p.has_scale || p.scale.is_finite())
 }
 
 pub struct ExportInput<'a> {
@@ -166,14 +184,16 @@ pub struct ReferenceState {
 
 /// Enable parents can live in interior cells or other worldspaces, not just the export world.
 pub fn read_reference_states(lo: &lodforge_esp::LoadOrder) -> lodforge_esp::Result<HashMap<u32, ReferenceState>> {
-    fn walk(entries: lodforge_esp::Entries<'_>, lp: &lodforge_esp::LoadedPlugin, out: &mut HashMap<u32, ReferenceState>) -> lodforge_esp::Result<()> {
+    // Per plugin: its REFR/ACHR records in file order, `None` for a deleted one.
+    type Found = Vec<(u32, Option<ReferenceState>)>;
+    fn walk(entries: lodforge_esp::Entries<'_>, lp: &lodforge_esp::LoadedPlugin, out: &mut Found) -> lodforge_esp::Result<()> {
         for entry in entries {
             match entry? {
                 lodforge_esp::Entry::Group(g) => walk(g.entries(), lp, out)?,
                 lodforge_esp::Entry::Record(r) if matches!(&r.sig.0, b"REFR" | b"ACHR") => {
                     let Some(id) = lp.global_form_id(r.form_id) else { continue };
                     if r.is_deleted() {
-                        out.remove(&id);
+                        out.push((id, None));
                         continue;
                     }
                     let mut state = ReferenceState { flags: r.flags, ..Default::default() };
@@ -187,16 +207,39 @@ pub fn read_reference_states(lo: &lodforge_esp::LoadOrder) -> lodforge_esp::Resu
                             state.opposite = f.data[4] & 1 != 0;
                         }
                     }
-                    out.insert(id, state);
+                    out.push((id, Some(state)));
                 }
                 _ => {}
             }
         }
         Ok(())
     }
+    // Placed references live only below the CELL and WRLD top groups; the other top groups are
+    // not walked. Plugins are read in parallel and merged in load order, so the winning state
+    // is the one a sequential pass finds.
+    use rayon::prelude::*;
+    let per_plugin: Vec<Found> = lo
+        .plugins
+        .par_iter()
+        .map(|lp| {
+            let mut found = Found::new();
+            for entry in lp.plugin.top_entries() {
+                match entry? {
+                    lodforge_esp::Entry::Group(g) if matches!(&g.label, b"CELL" | b"WRLD") => walk(g.entries(), lp, &mut found)?,
+                    _ => {}
+                }
+            }
+            Ok(found)
+        })
+        .collect::<lodforge_esp::Result<_>>()?;
     let mut states = HashMap::new();
-    for lp in &lo.plugins {
-        walk(lp.plugin.top_entries(), lp, &mut states)?;
+    for found in per_plugin {
+        for (id, state) in found {
+            match state {
+                Some(s) => states.insert(id, s),
+                None => states.remove(&id),
+            };
+        }
     }
     Ok(states)
 }
@@ -225,27 +268,11 @@ fn parent_state(states: &HashMap<u32, ReferenceState>, mut id: u32, mut link_opp
     }
 }
 
-/// xEdit's `RoundToEx(v, -digits)` with the factor in single precision and banker's rounding.
-pub fn round_to(v: f64, digits: i32) -> f64 {
-    let f = f64::from(10f32.powi(-digits));
-    (v / f).round_ties_even() * f
-}
-
 /// Radians to the degrees DynDOLOD prints: degrees rounded to 4 decimals, stored as single
 /// (signed, not normalised).
 pub fn degrees(rad: f32) -> f64 {
-    let mode = std::env::var("LODFORGE_DEGMODE").unwrap_or_default();
-    let d = match mode.as_str() {
-        "1" => f64::from(rad * (180.0f32 / std::f32::consts::PI)),
-        "2" => f64::from(rad) * f64::from(180.0f32 / std::f32::consts::PI),
-        "3" => f64::from(rad) * (180.0 / std::f64::consts::PI),
-        _ => f64::from(rad) * 180.0 / std::f64::consts::PI,
-    };
-    let r = match std::env::var("LODFORGE_RNDMODE").unwrap_or_default().as_str() {
-        "1" => (d * 1e4 + 0.5f64.copysign(d)).trunc() / 1e4,
-        "2" => format!("{d:.4}").parse::<f64>().unwrap(),
-        _ => (d * 1e4).round_ties_even() / 1e4,
-    };
+    let d = f64::from(rad) * 180.0 / std::f64::consts::PI;
+    let r = (d * 1e4).round_ties_even() / 1e4;
     f64::from(r as f32)
 }
 
@@ -277,6 +304,10 @@ pub fn build_lines(inp: &ExportInput<'_>) -> (Vec<RefLine>, HashMap<u32, Skip>) 
             skipped.insert(id, Skip::Disabled);
             continue;
         }
+        if !placement_is_finite(p) {
+            skipped.insert(id, Skip::NonFinite);
+            continue;
+        }
         if p.enable_parent && !inp.xesp_lod.contains(&p.enable_parent_id) {
             skipped.insert(id, Skip::EnableParent);
             continue;
@@ -292,7 +323,7 @@ pub fn build_lines(inp: &ExportInput<'_>) -> (Vec<RefLine>, HashMap<u32, Skip>) 
             skipped.insert(id, Skip::ModWorldIgnore);
             continue;
         }
-        let local = if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
+        let local = crate::plugin::local_id(id);
         let lod = cache.entry(base_id).or_insert_with(|| inp.resolver.resolve(b));
         let columns = if let Some(r) = select_reference_rule(inp.rules, &owner, local) {
             // Reference rules: only "Unchanged" ones keep the reference in object LOD (with the
@@ -313,8 +344,8 @@ pub fn build_lines(inp: &ExportInput<'_>) -> (Vec<RefLine>, HashMap<u32, Skip>) 
             }
             // Trees with billboard rules go to classic tree LOD, except tilted ones and those in
             // child worldspace bounds (tree LOD does not work there).
-            if !inp.ultra && (crate::assign::is_tree(b) && lod.billboard.is_some() && std::env::var_os("LODFORGE_TREE_OLD").is_none() || crate::assign::is_tree(b) && inp.rules[ri].levels.iter().any(|l| matches!(l, crate::rules::Level::Billboard(_)))) {
-                let cell = ((p.position[0] / 4096.0).floor() as i32, (p.position[1] / 4096.0).floor() as i32);
+            if !inp.ultra && (crate::assign::is_tree(b) && lod.billboard.is_some() ||crate::assign::is_tree(b) && inp.rules[ri].levels.iter().any(|l| matches!(l, crate::rules::Level::Billboard(_)))) {
+                let cell = crate::plugin::cell_of(p.position);
                 let in_bounds = inp.tree_object_bounds.iter().any(|&(x0, y0, x1, y1)| (x0..=x1).contains(&cell.0) && (y0..=y1).contains(&cell.1));
                 // Large references stay in object LOD (golden Solstheim: 94 Dragonborn.esm trees).
                 // So do child worldspace copies (golden: copied trees are billboards in object LOD).
@@ -384,12 +415,9 @@ pub fn large_object_bases(lines: &[RefLine], large_refs: &HashSet<u32>) -> HashS
         .collect()
 }
 
-/// Position text (experiment switch LODFORGE_POSMODE: 0 exact half-away, 1 round_to).
+/// Position text: the exact single value, [`fmt6`].
 pub fn pos_text(v: f32) -> String {
-    match std::env::var("LODFORGE_POSMODE").ok().as_deref() {
-        Some("1") => fmt6(round_to(f64::from(v), 6)),
-        _ => fmt6(f64::from(v)),
-    }
+    fmt6(f64::from(v))
 }
 
 /// Inputs of the export header (`LODGen_SSE_Export_<World>[_<Season>].txt`).
@@ -635,6 +663,10 @@ pub fn build_dynamic(inp: &ExportInput<'_>) -> Result<Vec<DynamicRef>, String> {
         if p.flags & FLAG_DELETED != 0 || crate::childworld::is_copy(id) {
             continue;
         }
+        // A NaN or infinite placement cannot be written as a record (see [`Skip::NonFinite`]).
+        if !placement_is_finite(p) {
+            continue;
+        }
         let edid_lc = b.editor_id.to_ascii_lowercase();
         if inp.ignore_base_edid.iter().any(|e| edid_lc.contains(e.as_str())) {
             continue;
@@ -644,7 +676,7 @@ pub fn build_dynamic(inp: &ExportInput<'_>) -> Result<Vec<DynamicRef>, String> {
         if crate::childworld::mod_world_ignored(inp.ignore_plugins, &owner, &winner) {
             continue;
         }
-        let local = if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
+        let local = crate::plugin::local_id(id);
         let lod = cache.entry(base_id).or_insert_with(|| inp.resolver.resolve(b));
         let rule = match select_reference_rule(inp.rules, &owner, local) {
             Some(r) => Some(r),
@@ -652,7 +684,7 @@ pub fn build_dynamic(inp: &ExportInput<'_>) -> Result<Vec<DynamicRef>, String> {
         };
         // Persistent Is Full LOD placements already render at distance without mesh rules.
         // Retain that geometry when the plugin writer removes Is Full LOD and lists a reset.
-        let rule = rule.or_else(|| (p.is_persistent() && p.flags & 0x10000 != 0).then_some(&full_lod_rule));
+        let rule = rule.or_else(|| (p.is_persistent() && p.flags & crate::largerefs::IS_FULL_LOD != 0).then_some(&full_lod_rule));
         let Some(r) = rule else { continue };
         let replace = r.reference_action.eq_ignore_ascii_case("Replace");
         if !replace && (r.grid == Grid::None || !r.reference_action.eq_ignore_ascii_case("Unchanged")) {
@@ -731,6 +763,57 @@ pub fn build_dynamic(inp: &ExportInput<'_>) -> Result<Vec<DynamicRef>, String> {
 #[cfg(test)]
 mod parent_tests {
     use super::*;
+
+    #[test]
+    fn fmt6_is_total() {
+        assert_eq!(fmt6(f64::NAN), "NAN");
+        assert_eq!(fmt6(f64::INFINITY), "INF");
+        assert_eq!(fmt6(f64::NEG_INFINITY), "-INF");
+        assert_eq!(fmt6(0.0), "0.000000");
+        assert_eq!(fmt6(-0.0), "0.000000");
+        assert_eq!(fmt6(1.5), "1.500000");
+        assert_eq!(fmt6(-12345.678), "-12345.678000");
+        assert_eq!(fmt6(f64::MIN_POSITIVE), "0.000000");
+        assert_eq!(pos_text(f32::NAN), "NAN");
+    }
+
+    #[test]
+    fn non_finite_placements_are_skipped_not_exported() {
+        for (position, rotation, scale) in [
+            ([f32::NAN, 0.0, 0.0], [0.0; 3], 1.0),
+            ([0.0; 3], [0.0, f32::INFINITY, 0.0], 1.0),
+            ([0.0; 3], [0.0; 3], f32::NAN),
+        ] {
+            let mut world = Worldspace::default();
+            world.refs.insert(1, lodforge_esp::Placement { base: 100, position, rotation, scale, has_scale: true, cell: Some((0, 0)), ..Default::default() });
+            world.refs.insert(2, lodforge_esp::Placement { base: 100, scale: 1.0, cell: Some((0, 0)), ..Default::default() });
+            let bases = HashMap::from([(100, Base { form_id: 100, signature: *b"STAT", model: "object.nif".into(), ..Default::default() })]);
+            let rules = vec![crate::rules::Rule::parse("object,Level0,Level0,Level0,Far LOD,Unchanged,0", "test").unwrap()];
+            let index = crate::lodmodels::LodIndex::scan(["meshes\\object_lod_0.nif"].iter().copied(), &["meshes".into()], &[], &HashSet::new());
+            let materials = HashMap::new();
+            let owners = HashMap::from([(0, 0)]);
+            let plugins = ["Test.esm".into()];
+            let parallax = Default::default();
+            let mesh_crc = crate::lodmodels::MeshCrcTable::default();
+            let resolver = Resolver {
+                rules: &rules, index: &index, parallax: &parallax, materials: &materials,
+                plugins: &plugins, owners: &owners, read: &|_| None, exists: &|_| true, level32: false, model_fallback: false, mesh_crc: &mesh_crc,
+            };
+            let inp = ExportInput {
+                world: &world, bases: &bases, materials: &materials, resolver: &resolver,
+                rules: &rules, plugins: &plugins, owners: &owners, ignore_base_edid: &[],
+                large_refs: &HashSet::new(), swaps: &HashMap::new(), xesp_lod: &HashSet::new(),
+                tree_max_tilt: 30.0, tree_object_bounds: &[], windows: false, ignore_plugins: &HashSet::new(), ultra: false, reference_states: &HashMap::new(),
+            };
+            let (lines, skipped) = build_lines(&inp);
+            assert!(matches!(skipped.get(&1), Some(Skip::NonFinite)));
+            assert!(lines.iter().all(|l| l.ref_id != 1));
+            // Every line that is exported can be written.
+            for l in &lines {
+                let _ = l.text();
+            }
+        }
+    }
 
     fn full_model_fixture(action: &str, present: bool, lod_paths: &[&str], flags: u32) -> Result<Vec<DynamicRef>, String> {
         fixture_with_model("object.nif", action, present, lod_paths, flags)

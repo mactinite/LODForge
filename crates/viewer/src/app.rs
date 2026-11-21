@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -35,6 +35,7 @@ use crate::pick::{self, Hit};
 use crate::render::textures::TexCache;
 use crate::render::{Layouts, Renderer, Shading};
 use crate::scene::{self, LoadEvent, LoadOptions, Loader, Scene};
+use crate::tunables;
 use crate::viewstate::{self, FrameStats, ViewSettings};
 use crate::world::{self, WorldFiles};
 
@@ -55,6 +56,9 @@ pub struct ViewerConfig {
     pub screenshot_dir: std::path::PathBuf,
     /// The load order is attached behind the output (missing textures are then real).
     pub load_order: bool,
+    /// Weather and water looks of a worldspace (its LOD water type), asked again on a world
+    /// switch; `None` keeps the looks in `settings`.
+    pub atmosphere_for: Option<Box<dyn Fn(&str) -> crate::atmosphere::Atmosphere>>,
 }
 
 struct Gfx {
@@ -69,8 +73,6 @@ struct Gfx {
     can_copy: bool,
 }
 
-const SELECT_TINT: [f32; 4] = [1.0, 0.55, 0.1, 0.45];
-
 struct App {
     cfg: ViewerConfig,
     gfx: Option<Gfx>,
@@ -82,11 +84,19 @@ struct App {
     cam: FreeCam,
     cam_set: bool,
     overview: Overview,
+    /// The overview frames the whole loaded world (`false`: not fitted yet, or fitted while
+    /// files were still arriving).
+    overview_fitted: bool,
     in_overview: bool,
     settings: ViewSettings,
     selection: Option<Hit>,
     report: Option<Report>,
     report_secs: f32,
+    /// A checks run on its own thread: the report and the seconds it took.
+    checks: Option<Receiver<(Report, f32)>>,
+    /// The window has the focus and is not covered: it redraws continuously.
+    focused: bool,
+    occluded: bool,
     issue_min: Severity,
     issue_kind: String,
     keys: HashSet<KeyCode>,
@@ -161,10 +171,14 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             gfx: None,
             overview: Overview::default(),
+            overview_fitted: false,
             in_overview: false,
             selection: None,
             report: None,
             report_secs: 0.0,
+            checks: None,
+            focused: true,
+            occluded: false,
             issue_min: Severity::Info,
             issue_kind: String::new(),
             keys: HashSet::new(),
@@ -174,7 +188,7 @@ impl App {
             last_click: None,
             pending_pick: None,
             last_frame: Instant::now(),
-            speed: 3000.0,
+            speed: tunables::START_SPEED,
             fps: 0.0,
             stats: FrameStats::default(),
             status: String::new(),
@@ -193,7 +207,7 @@ impl App {
     fn init_gfx(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let attrs = Window::default_attributes()
             .with_title(&self.cfg.title)
-            .with_inner_size(LogicalSize::new(1600.0, 960.0));
+            .with_inner_size(LogicalSize::new(tunables::WINDOW_SIZE.0, tunables::WINDOW_SIZE.1));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -237,7 +251,7 @@ impl App {
         };
         surface.configure(&gpu.device, &config);
         let layouts = Layouts::new(&gpu.device, &gpu.queue);
-        let samples = 4.min(gpu.max_msaa);
+        let samples = crate::valid_samples(tunables::WINDOW_MSAA, gpu.max_msaa);
         let renderer = Renderer::new(&gpu.device, layouts, format, samples);
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -287,6 +301,9 @@ impl App {
         self.scene = Scene::new(total);
         self.selection = None;
         self.report = None;
+        // A run over the previous world reports into a closed channel.
+        self.checks = None;
+        self.overview_fitted = false;
         self.rx = Some(scene::start(Loader {
             files: self.cfg.files.clone(),
             world: self.world.clone(),
@@ -311,6 +328,10 @@ impl App {
             &world,
             season.as_deref(),
         ));
+        // The LOD water type belongs to the worldspace; the weather stays.
+        if let Some(looks) = &self.cfg.atmosphere_for {
+            self.settings.atmosphere_data = looks(&world);
+        }
         self.cfg.world = world;
         self.cfg.season = season;
         self.cam_set = false;
@@ -319,16 +340,29 @@ impl App {
 
     fn drain_loader(&mut self) {
         let Some(rx) = &self.rx else { return };
-        let mut n = 0;
-        while let Ok(ev) = rx.try_recv() {
-            if let LoadEvent::Message(m) = &ev {
-                self.status = m.clone();
+        let mut stopped = false;
+        for _ in 0..=tunables::LOADER_EVENTS_PER_FRAME {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    if let LoadEvent::Message(m) = &ev {
+                        self.status = m.clone();
+                    }
+                    self.scene.apply(ev);
+                }
+                Err(TryRecvError::Empty) => break,
+                // The loader thread ended without `Done` (it panicked): what arrived stays usable.
+                Err(TryRecvError::Disconnected) => {
+                    stopped = !self.scene.done;
+                    break;
+                }
             }
-            self.scene.apply(ev);
-            n += 1;
-            if n > 256 {
-                break;
-            }
+        }
+        if stopped {
+            self.rx = None;
+            self.scene.done = true;
+            let m = format!("loading {} stopped unexpectedly: {} of {} files loaded", self.world.world, self.scene.loaded(), self.scene.total);
+            self.scene.messages.push(m.clone());
+            self.status = m;
         }
         if self.scene.done && self.rx.is_some() {
             self.rx = None;
@@ -358,7 +392,14 @@ impl App {
         let extent = (b.max[0] - b.min[0]).max(b.max[1] - b.min[1]);
         self.cam.pos = [c[0], c[1] - extent * 0.35, b.max[2] + extent * 0.25];
         self.cam.look_at([c[0], c[1], (b.min[2] + b.max[2]) * 0.5]);
+        self.fit_overview();
+    }
+
+    /// Frames the overview on what is loaded; a fit made while files still arrive is redone
+    /// the next time the overview opens.
+    fn fit_overview(&mut self) {
         self.overview = crate::fit_overview(&self.scene, self.aspect());
+        self.overview_fitted = self.scene.done;
     }
 
     fn aspect(&self) -> f32 {
@@ -369,44 +410,70 @@ impl App {
 
     fn fly_to(&mut self, p: [f32; 3]) {
         let (sy, cy) = self.cam.yaw.to_radians().sin_cos();
-        let d = 2500.0;
-        self.cam.pos = [p[0] - sy * d, p[1] - cy * d, p[2] + 1200.0];
+        let d = tunables::FLY_TO_BACK;
+        self.cam.pos = [p[0] - sy * d, p[1] - cy * d, p[2] + tunables::FLY_TO_UP];
         self.cam.look_at(p);
         self.in_overview = false;
     }
 
-    fn select(&mut self, hit: Option<Hit>) {
-        let Some(g) = &self.gfx else { return };
+    fn select(&mut self, queue: &wgpu::Queue, hit: Option<Hit>) {
         if let Some(q) = self
             .selection
             .and_then(|old| self.scene.quads.get_mut(old.quad).map(|q| (q, old.shape)))
         {
-            q.0.set_tint(&g.gpu.queue, q.1, [0.0; 4]);
+            q.0.set_tint(queue, q.1, [0.0; 4]);
         }
         if let Some(q) = hit.and_then(|h| self.scene.quads.get_mut(h.quad).map(|q| (q, h.shape))) {
-            q.0.set_tint(&g.gpu.queue, q.1, SELECT_TINT);
+            q.0.set_tint(queue, q.1, tunables::SELECT_TINT);
         }
         self.selection = hit;
     }
 
+    /// Starts the checks on their own thread (they take seconds on a large world); the report
+    /// arrives through [`App::poll_checks`].
     fn run_checks(&mut self) {
-        let t = Instant::now();
+        if self.checks.is_some() || !self.scene.done {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let files = self.cfg.files.clone();
+        let world = self.world.clone();
         let quads = self.scene.loaded_quads();
         let trees = self.scene.tree_data();
-        let report = checks::run(
-            self.cfg.files.as_ref(),
-            &self.world,
-            &quads,
-            &trees,
-            &Tolerances::default(),
-            self.cfg.load_order,
-        );
-        self.report_secs = t.elapsed().as_secs_f32();
-        self.status = format!(
-            "checks: {} errors, {} warnings, {} notes in {:.1} s",
-            report.summary.errors, report.summary.warnings, report.summary.infos, self.report_secs
-        );
-        self.report = Some(report);
+        let load_order = self.cfg.load_order;
+        let started = std::thread::Builder::new().name("lod checks".into()).spawn(move || {
+            let t = Instant::now();
+            let refs: Vec<&checks::LoadedQuad> = quads.iter().map(|q| q.as_ref()).collect();
+            let report = checks::run(files.as_ref(), &world, &refs, &trees, &Tolerances::default(), load_order);
+            let _ = tx.send((report, t.elapsed().as_secs_f32()));
+        });
+        match started {
+            Ok(_) => {
+                self.checks = Some(rx);
+                self.status = "running the checks".into();
+            }
+            Err(e) => self.status = format!("the checks did not start: {e}"),
+        }
+    }
+
+    fn poll_checks(&mut self) {
+        let Some(rx) = &self.checks else { return };
+        match rx.try_recv() {
+            Ok((report, secs)) => {
+                self.report_secs = secs;
+                self.status = format!(
+                    "checks: {} errors, {} warnings, {} notes in {:.1} s",
+                    report.summary.errors, report.summary.warnings, report.summary.infos, secs
+                );
+                self.report = Some(report);
+                self.checks = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.checks = None;
+                self.status = "the checks stopped unexpectedly".into();
+            }
+        }
     }
 
     fn view_params(&self) -> ViewParams {
@@ -454,10 +521,10 @@ impl App {
         if v.length_squared() > 0.0 {
             let mut s = self.speed;
             if k(KeyCode::ShiftLeft) || k(KeyCode::ShiftRight) {
-                s *= 5.0;
+                s *= tunables::FAST_FACTOR;
             }
             if k(KeyCode::ControlLeft) || k(KeyCode::ControlRight) {
-                s *= 0.2;
+                s *= tunables::SLOW_FACTOR;
             }
             let p = Vec3::from(self.cam.pos) + v.normalize() * s * dt;
             self.cam.pos = p.to_array();
@@ -490,9 +557,8 @@ impl App {
             KeyCode::Digit4 => self.settings.mode = LodMode::Single(32),
             KeyCode::KeyG => self.settings.mode = LodMode::Game { distance_mult: 1.0 },
             KeyCode::KeyM => {
-                if !self.in_overview && self.overview.half_height == Overview::default().half_height
-                {
-                    self.overview = crate::fit_overview(&self.scene, self.aspect());
+                if !self.in_overview && !self.overview_fitted {
+                    self.fit_overview();
                 }
                 self.in_overview = !self.in_overview;
                 self.set_mouse_look(false);
@@ -506,7 +572,9 @@ impl App {
             KeyCode::F12 => self.screenshot = true,
             KeyCode::F1 => self.show_help = !self.show_help,
             KeyCode::Escape => {
-                self.select(None);
+                if let Some(queue) = self.gfx.as_ref().map(|g| g.gpu.queue.clone()) {
+                    self.select(&queue, None);
+                }
                 self.set_mouse_look(false);
             }
             _ => {}
@@ -526,7 +594,7 @@ impl App {
         let ground = pick::pick(&self.scene, &visible, &|k, l| layers.shows(k, l), o, d)
             .map(|h| h.point[2])
             .unwrap_or(self.scene.bounds.center()[2]);
-        self.cam.pos = [x, y - 3000.0, ground + 1500.0];
+        self.cam.pos = [x, y - tunables::DROP_CAMERA_BACK, ground + tunables::DROP_CAMERA_UP];
         self.cam.look_at([x, y, ground]);
         self.in_overview = false;
     }
@@ -534,7 +602,9 @@ impl App {
     fn ui(&mut self, ctx: &egui::Context) {
         let mut switch: Option<(String, Option<String>)> = None;
         let mut fly: Option<[f32; 3]> = None;
+        let mut clear_selection = false;
         let mut copy: Option<String> = None;
+        let color = |c: [u8; 3]| egui::Color32::from_rgb(c[0], c[1], c[2]);
         egui::TopBottomPanel::top("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("{:.0} fps", self.fps));
@@ -695,7 +765,7 @@ impl App {
                     }
                     if ui.selectable_label(self.in_overview, "overview (M)").clicked() {
                         if !self.in_overview {
-                            self.overview = crate::fit_overview(&self.scene, self.aspect());
+                            self.fit_overview();
                         }
                         self.in_overview = true;
                     }
@@ -705,7 +775,7 @@ impl App {
                 });
                 ui.monospace(self.cam.format());
                 ui.add(egui::Slider::new(&mut self.cam.fov, 20.0..=120.0).text("fov"));
-                ui.add(egui::Slider::new(&mut self.speed, 100.0..=100000.0).logarithmic(true).text("speed"));
+                ui.add(egui::Slider::new(&mut self.speed, tunables::SPEED_RANGE.0..=tunables::SPEED_RANGE.1).logarithmic(true).text("speed"));
                 ui.horizontal(|ui| {
                     if ui.button("copy camera").clicked() {
                         copy = Some(self.cam.format());
@@ -725,7 +795,7 @@ impl App {
                 ui.separator();
                 ui.heading("Checks");
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(self.scene.done, egui::Button::new("run checks (C)")).clicked() {
+                    if ui.add_enabled(self.scene.done && self.checks.is_none(), egui::Button::new("run checks (C)")).clicked() {
                         self.run_checks();
                     }
                     if ui.button("screenshot (F12)").clicked() {
@@ -735,10 +805,16 @@ impl App {
                 if let Some(r) = &self.report {
                     ui.label(format!("{} errors, {} warnings, {} notes ({:.1} s)", r.summary.errors, r.summary.warnings, r.summary.infos, self.report_secs));
                 }
+                if self.checks.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("running the checks");
+                    });
+                }
                 if let Some(c) = &self.cache {
-                    let missing = c.missing();
-                    if !missing.is_empty() {
-                        ui.colored_label(egui::Color32::from_rgb(255, 120, 120), format!("{} textures missing", missing.len()));
+                    let missing = c.missing_count();
+                    if missing > 0 {
+                        ui.colored_label(color(tunables::COLOR_MISSING), format!("{missing} textures missing"));
                     }
                 }
                 if !self.scene.messages.is_empty() {
@@ -966,7 +1042,7 @@ impl App {
                                 }
                                 None => {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(255, 120, 120),
+                                        color(tunables::COLOR_MISSING),
                                         format!(
                                             "{}: {t}  MISSING",
                                             names.get(i).copied().unwrap_or("slot")
@@ -982,7 +1058,7 @@ impl App {
                                     ui.label(format!("{label}: {p}"));
                                 } else {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(255, 120, 120),
+                                        color(tunables::COLOR_MISSING),
                                         format!("{label}: {p}  MISSING"),
                                     );
                                 }
@@ -992,7 +1068,7 @@ impl App {
                         if !shown {
                             ui.label("(none)");
                         }
-                        if let (Some(d), true) = (&sh.textures.diffuse, true) {
+                        if let Some(d) = &sh.textures.diffuse {
                             ui.small(format!(
                                 "GPU diffuse {}x{}, {} mips{}, {:?}",
                                 d.width,
@@ -1015,7 +1091,7 @@ impl App {
                                 copy = Some(q.data.path.clone());
                             }
                             if ui.button("clear (Esc)").clicked() {
-                                fly = Some([f32::NAN; 3]);
+                                clear_selection = true;
                             }
                         });
                     });
@@ -1063,25 +1139,27 @@ impl App {
                             }
                         }
                     });
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let kind = self.issue_kind.to_ascii_lowercase();
-                        for (i, issue) in r
-                            .issues
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, i)| {
-                                i.severity >= self.issue_min
-                                    && (kind.is_empty() || i.kind.contains(&kind))
-                            })
-                            .take(2000)
-                        {
-                            let color = match issue.severity {
-                                Severity::Error => egui::Color32::from_rgb(255, 110, 110),
-                                Severity::Warning => egui::Color32::from_rgb(255, 200, 90),
+                    let kind = self.issue_kind.to_ascii_lowercase();
+                    let shown: Vec<&checks::Issue> = r
+                        .issues
+                        .iter()
+                        .filter(|i| {
+                            i.severity >= self.issue_min
+                                && (kind.is_empty() || i.kind.contains(&kind))
+                        })
+                        .take(tunables::MAX_ISSUE_ROWS)
+                        .collect();
+                    // Only the rows in view are laid out (a horizontal row is one widget high).
+                    let row_height = ui.spacing().interact_size.y;
+                    egui::ScrollArea::vertical().show_rows(ui, row_height, shown.len(), |ui, rows| {
+                        for issue in &shown[rows] {
+                            let severity_color = match issue.severity {
+                                Severity::Error => color(tunables::COLOR_ERROR),
+                                Severity::Warning => color(tunables::COLOR_WARNING),
                                 Severity::Info => egui::Color32::GRAY,
                             };
                             ui.horizontal(|ui| {
-                                ui.colored_label(color, issue.kind);
+                                ui.colored_label(severity_color, issue.kind);
                                 if let Some(p) = issue.position
                                     && ui.small_button("go").clicked()
                                 {
@@ -1089,7 +1167,6 @@ impl App {
                                 }
                                 ui.label(&issue.message);
                             });
-                            let _ = i;
                         }
                     });
                 });
@@ -1098,34 +1175,24 @@ impl App {
             ctx.copy_text(text);
             self.status = "copied".into();
         }
+        if clear_selection {
+            self.pending_select = Some(None);
+        }
         if let Some(p) = fly {
-            if p[0].is_nan() {
-                self.pending_select = Some(None);
-            } else {
-                self.fly_to(p);
-            }
+            self.fly_to(p);
         }
         if switch.is_some() {
             self.pending_switch = switch;
         }
     }
 
-    /// Applies what the UI pass asked for, once the graphics state is back in place.
-    fn apply_pending(&mut self) {
-        if let Some(sel) = self.pending_select.take() {
-            self.select(sel);
-        }
-        if let Some((w, s)) = self.pending_switch.take() {
-            self.switch_world(w, s);
-        }
-    }
-
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.25);
+        let dt = (now - self.last_frame).as_secs_f32().min(tunables::FRAME_DT_MAX);
         self.last_frame = now;
         self.fps = self.fps * 0.9 + (1.0 / dt.max(1e-4)) * 0.1;
         self.drain_loader();
+        self.poll_checks();
         self.move_camera(dt);
         let Some(mut g) = self.gfx.take() else { return };
         let (w, h) = (g.config.width, g.config.height);
@@ -1134,9 +1201,14 @@ impl App {
         let full = g.egui_ctx.run(raw, |ctx| self.ui(ctx));
         g.egui_state
             .handle_platform_output(&g.window, full.platform_output);
-        if self.pending_select.is_some() || self.pending_switch.is_some() {
+        // What the UI pass asked for.
+        if let Some(sel) = self.pending_select.take() {
+            self.select(&g.gpu.queue, sel);
+        }
+        if let Some((world, season)) = self.pending_switch.take() {
+            // The switch starts the loader on the graphics state.
             self.gfx = Some(g);
-            self.apply_pending();
+            self.switch_world(world, season);
             g = self.gfx.take().unwrap();
         }
         let jobs = g.egui_ctx.tessellate(full.shapes, full.pixels_per_point);
@@ -1152,9 +1224,7 @@ impl App {
             let (o, d) = view.ray(p.x as f32, p.y as f32, w as f32, h as f32);
             let layers = self.settings.layers;
             let hit = pick::pick(&self.scene, &visible, &|k, l| layers.shows(k, l), o, d);
-            self.gfx = Some(g);
-            self.select(hit);
-            g = self.gfx.take().unwrap();
+            self.select(&g.gpu.queue, hit);
             if let Some(hit) = hit {
                 let q = &self.scene.quads[hit.quad];
                 let sh = &q.shapes[hit.shape];
@@ -1349,6 +1419,12 @@ impl ApplicationHandler for App {
             }
             None => (false, false, false),
         };
+        // Without the focus the window redraws on events only (see `about_to_wait`).
+        if !matches!(event, WindowEvent::RedrawRequested)
+            && let Some(g) = &self.gfx
+        {
+            g.window.request_redraw();
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -1399,7 +1475,7 @@ impl ApplicationHandler for App {
                     let now = Instant::now();
                     let double = self
                         .last_click
-                        .is_some_and(|t| now.duration_since(t).as_millis() < 350);
+                        .is_some_and(|t| now.duration_since(t).as_millis() < tunables::DOUBLE_CLICK_MS);
                     self.last_click = Some(now);
                     if self.in_overview {
                         if double {
@@ -1418,10 +1494,10 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } if !wants_pointer => {
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / tunables::WHEEL_PIXELS_PER_STEP) as f32,
                 };
                 if self.in_overview {
-                    let factor = 1.15f32.powf(-steps);
+                    let factor = tunables::OVERVIEW_ZOOM_STEP.powf(-steps);
                     if let Some(g) = &self.gfx {
                         // Zoom about the cursor.
                         let (w, h) = (g.config.width as f32, g.config.height as f32);
@@ -1431,8 +1507,8 @@ impl ApplicationHandler for App {
                             w,
                             h,
                         );
-                        self.overview.half_height =
-                            (self.overview.half_height * factor).clamp(500.0, 5.0e6);
+                        self.overview.half_height = (self.overview.half_height * factor)
+                            .clamp(tunables::OVERVIEW_HALF_HEIGHT_RANGE.0, tunables::OVERVIEW_HALF_HEIGHT_RANGE.1);
                         let after = self.overview.world_at(
                             self.cursor.x as f32,
                             self.cursor.y as f32,
@@ -1443,13 +1519,17 @@ impl ApplicationHandler for App {
                         self.overview.center[1] += before[1] - after[1];
                     }
                 } else {
-                    self.speed = (self.speed * 1.25f32.powf(steps)).clamp(100.0, 100000.0);
+                    self.speed = (self.speed * tunables::SPEED_WHEEL_STEP.powf(steps)).clamp(tunables::SPEED_RANGE.0, tunables::SPEED_RANGE.1);
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.keys.clear();
-                self.set_mouse_look(false);
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.keys.clear();
+                    self.set_mouse_look(false);
+                }
             }
+            WindowEvent::Occluded(occluded) => self.occluded = occluded,
             _ => {}
         }
     }
@@ -1463,13 +1543,22 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta } = event
             && self.mouse_look
         {
-            self.cam.turn(delta.0 as f32, delta.1 as f32, 0.12);
+            self.cam.turn(delta.0 as f32, delta.1 as f32, tunables::MOUSE_SENSITIVITY);
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
+    /// Redraws continuously while the window is in front or something is still arriving
+    /// (files, a checks report, a screenshot); otherwise waits for the next event, which asks
+    /// for its own redraw, so a window in the background costs nothing.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let busy = self.rx.is_some() || self.checks.is_some() || self.screenshot;
+        if (self.focused && !self.occluded) || busy {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

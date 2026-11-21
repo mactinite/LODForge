@@ -132,7 +132,18 @@ pub fn full_model_refs(dir: &Path) -> HashSet<(String, u32)> {
 }
 
 /// Prefix of the ids copies use until they get their DynDOLOD.esm form id.
+///
+/// The value is also [`crate::plugin::COMPANION`]. The two never meet: a copy id names a
+/// reference in a worldspace's reference map and in the export, and is replaced by the copy's
+/// DynDOLOD.esm id before a record is built; `COMPANION` marks ids inside records being written.
+/// Both need a load-order byte no loaded plugin has, which is why the load order stops one full
+/// plugin short of the game's limit (`lodforge_esp::load_order::MAX_FULL_PLUGINS`).
 pub const COPY_ID_BASE: u32 = 0xFD00_0000;
+
+const _: () = {
+    assert!(COPY_ID_BASE >> 24 >= lodforge_esp::load_order::MAX_FULL_PLUGINS && COPY_ID_BASE >> 24 != crate::plugin::LIGHT_BYTE);
+    assert!(COPY_ID_BASE != crate::plugin::NEW);
+};
 
 pub fn is_copy(id: u32) -> bool {
     id & 0xFF00_0000 == COPY_ID_BASE
@@ -202,7 +213,7 @@ pub fn copies(
         .refs
         .iter()
         .filter_map(|(id, p)| {
-            let k = (plugin_of(*id), if *id >> 24 == 0xFE { *id & 0xFFF } else { *id & 0x00FF_FFFF });
+            let k = (plugin_of(*id), crate::plugin::local_id(*id));
             wanted.contains(&k).then_some((k, p))
         })
         .collect();
@@ -261,7 +272,7 @@ pub fn copies(
                 tr("mod_world_ignore");
                 continue;
             }
-            let local = if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
+            let local = crate::plugin::local_id(id);
             let matched = matches.get(&(plugin_of(id), local)).is_some_and(|ps| ps.iter().any(|(pp, pid)| !parent_removed(pp, *pid)));
             if matched {
                 tr("known pair");
@@ -299,7 +310,7 @@ pub fn with_copies(parent: &Worldspace, copies: &[ChildCopy]) -> Worldspace {
     let mut w = parent.clone();
     for c in copies {
         let mut p = c.placement.clone();
-        p.cell = Some(((p.position[0] / 4096.0).floor() as i32, (p.position[1] / 4096.0).floor() as i32));
+        p.cell = Some(crate::plugin::cell_of(p.position));
         w.refs.insert(c.copy_id, p);
     }
     w
@@ -317,7 +328,7 @@ pub fn matched_full_lod_refs(
     let owner = owners(lo);
     let identity = |id: u32| {
         owner.get(&owner_key(id)).map(|&i| {
-            let local = if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
+            let local = crate::plugin::local_id(id);
             (lo.plugins[i].plugin.name.to_ascii_lowercase(), local)
         })
     };
@@ -409,7 +420,7 @@ pub fn parent_duplicates(lo: &LoadOrder, parent: &Worldspace, child: &Worldspace
     let owner = owners(lo);
     let identity = |id: u32| {
         owner.get(&owner_key(id)).map(|&i| {
-            let local = if id >> 24 == 0xFE { id & 0xFFF } else { id & 0x00FF_FFFF };
+            let local = crate::plugin::local_id(id);
             (lo.plugins[i].plugin.name.to_ascii_lowercase(), local)
         })
     };
@@ -498,7 +509,7 @@ pub struct LandHeights<'a> {
 impl<'a> LandHeights<'a> {
     pub fn new(lo: &'a LoadOrder, world: &'a Worldspace) -> LandHeights<'a> {
         // WRLD DATA 0x08: no LOD water.
-        let default_water = world.default_heights.filter(|_| world.flags & 0x08 == 0).map(|d| d.1);
+        let default_water = world.default_heights.filter(|_| world.flags & crate::occlusion::WORLD_NO_LOD_WATER == 0).map(|d| d.1);
         LandHeights { lo, world, lands: world.land_by_cell(), default_water, cache: Default::default() }
     }
 
@@ -538,7 +549,7 @@ impl<'a> LandHeights<'a> {
             return None;
         }
         match self.world.cell_water.get(&cell) {
-            Some(&h) if h.abs() < 16_777_216.0 => Some(h),
+            Some(&h) if h.abs() < crate::occlusion::WATER_HEIGHT_LIMIT => Some(h),
             _ => self.default_water,
         }
     }
@@ -719,7 +730,7 @@ pub fn drop_floating(copies: Vec<ChildCopy>, bases: &HashMap<u32, Base>, parent_
                 continue;
             }
             let (below, over) = (foot[2] - rule.clearance, top + rule.clearance);
-            let cell = ((foot[0] / 4096.0).floor() as i32, (foot[1] / 4096.0).floor() as i32);
+            let cell = crate::plugin::cell_of(foot);
             let mut near = Vec::new();
             let held_by = grid.get(&cell).into_iter().flatten().copied().find(|&j| {
                 let s = &supports[j];

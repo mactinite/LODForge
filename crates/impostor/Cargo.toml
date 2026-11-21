@@ -7,6 +7,7 @@ description = "Hemi-octahedral tree impostor baker for the LODForge runtime"
 
 [dependencies]
 anyhow.workspace = true
+crc32fast = "1"
 glam.workspace = true
 lz4_flex.workspace = true
 rayon.workspace = true

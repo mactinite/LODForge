@@ -9,7 +9,7 @@
 //! The pipeline itself works from [`TerrainInput`]; this is for comparisons against the
 //! reference tools' own input and for building DynDOLOD's object LOD input.
 
-use crate::input::{GRID, TerrainCell, TerrainInput};
+use crate::input::{GRID, TerrainCell, TerrainInput, WATER_HEIGHT_LIMIT};
 
 pub const CELL_RECORD_LEN: usize = 16 + 4 + GRID * GRID + 3;
 pub const VHGT_LEN: usize = 4 + GRID * GRID + 3;
@@ -31,7 +31,7 @@ pub struct BinCell {
 impl BinCell {
     /// Water height, `None` for the "no water" marker.
     pub fn water(&self) -> Option<f32> {
-        (self.water_height.abs() < 16_777_216.0).then_some(self.water_height)
+        (self.water_height.abs() < WATER_HEIGHT_LIMIT).then_some(self.water_height)
     }
 
     pub fn to_terrain_cell(&self) -> TerrainCell {

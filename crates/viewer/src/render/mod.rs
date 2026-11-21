@@ -148,7 +148,6 @@ pub fn kind_index(k: ShapeKind) -> u32 {
         ShapeKind::Object => 2,
         ShapeKind::TreeBillboard => 3,
         ShapeKind::Grass => 4,
-        ShapeKind::Model => 5,
     }
 }
 
@@ -626,7 +625,6 @@ pub struct Renderer {
     pub layouts: Layouts,
     pub samples: u32,
     pub color_format: wgpu::TextureFormat,
-    pub wireframe_supported: bool,
     mesh_cull: wgpu::RenderPipeline,
     mesh_nocull: wgpu::RenderPipeline,
     mesh_blend: wgpu::RenderPipeline,
@@ -896,7 +894,6 @@ impl Renderer {
             layouts,
             samples,
             color_format,
-            wireframe_supported,
             mesh_cull,
             mesh_nocull,
             mesh_blend,
@@ -1144,7 +1141,6 @@ impl Renderer {
     }
 }
 
-/// Line segments of an axis-aligned box.
 fn globals_bind_group(
     device: &wgpu::Device,
     layouts: &Layouts,
@@ -1176,6 +1172,7 @@ fn globals_bind_group(
     })
 }
 
+/// Line segments of an axis-aligned box.
 pub fn box_lines(min: [f32; 3], max: [f32; 3], color: [u8; 4], out: &mut Vec<LineVertex>) {
     let c = |x: usize, y: usize, z: usize| LineVertex {
         pos: [
@@ -1205,6 +1202,17 @@ pub fn box_lines(min: [f32; 3], max: [f32; 3], color: [u8; 4], out: &mut Vec<Lin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shader text is only compiled when a window or a screenshot opens a device; this
+    /// catches a broken edit without one.
+    #[test]
+    fn shader_parses_and_validates() {
+        use wgpu::naga;
+        let module = naga::front::wgsl::parse_str(include_str!("shaders.wgsl")).expect("shaders.wgsl parses");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .expect("shaders.wgsl validates");
+    }
 
     #[test]
     fn layouts_match_struct_sizes() {

@@ -32,8 +32,6 @@ pub enum ShapeKind {
     TreeBillboard,
     /// Grass billboards inside object LOD (`grasspassthru`).
     Grass,
-    /// A model viewed on its own (grass `_lod1.nif`, LOD models).
-    Model,
 }
 
 impl ShapeKind {
@@ -44,7 +42,6 @@ impl ShapeKind {
             ShapeKind::Object => "object",
             ShapeKind::TreeBillboard => "tree billboard",
             ShapeKind::Grass => "grass",
-            ShapeKind::Model => "model",
         }
     }
 }
@@ -329,8 +326,6 @@ pub enum FileKind {
     Terrain,
     /// `.bto`: by shape name.
     Objects,
-    /// A standalone model.
-    Model,
 }
 
 fn classify(kind: FileKind, name: &str, under_root_index: usize) -> ShapeKind {
@@ -352,13 +347,7 @@ fn classify(kind: FileKind, name: &str, under_root_index: usize) -> ShapeKind {
                 ShapeKind::Object
             }
         }
-        FileKind::Model => ShapeKind::Model,
     }
-}
-
-/// Every shape of a parsed NIF in world space.
-pub fn shapes_of(nif: &Nif, kind: FileKind) -> Vec<ShapeMesh> {
-    shapes_with(nif, kind, Xform::IDENTITY)
 }
 
 /// Every shape of a parsed NIF, placed by `base` before the file's own transforms. Terrain LOD
@@ -563,7 +552,7 @@ mod tests {
     #[test]
     fn applies_transforms_and_reads_material() {
         let nif = bto_like();
-        let shapes = shapes_of(&nif, FileKind::Objects);
+        let shapes = shapes_with(&nif, FileKind::Objects, Xform::IDENTITY);
         assert_eq!(shapes.len(), 1);
         let s = &shapes[0];
         assert_eq!(s.positions[1], [8232.0, -4096.0, 0.0]);

@@ -22,13 +22,13 @@ pub fn run(a: &Args) -> Result<()> {
     let mut seasons: Vec<String> = Vec::new();
     for path in p.vfs.list_prefix("seasons\\") {
         let up = path.to_ascii_uppercase();
-        for s in ["SPR", "SUM", "AUT", "WIN"] {
+        for s in crate::profile::SEASON_CODES {
             if up.ends_with(&format!("{s}.INI")) && !seasons.iter().any(|x| x == s) {
                 seasons.push(s.into());
             }
         }
     }
-    seasons.sort_by_key(|s| ["SPR", "SUM", "AUT", "WIN"].iter().position(|x| x == s));
+    seasons.sort_by_key(|s| crate::profile::SEASON_CODES.iter().position(|x| x == s));
     // LODForge Runtime: its SKSE plugin in the load order, and the NGIO grass cache far grass reads.
     let runtime_plugin = p.vfs.exists(r"skse\plugins\lodforgeruntime.dll");
     let grass_cache = p.vfs.list_prefix("grass\\").iter().filter(|f| f.ends_with(".cgid")).count();

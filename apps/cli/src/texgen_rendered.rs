@@ -223,8 +223,9 @@ pub fn render_all(p: &crate::profile::Profile, gpu: &lodforge_gpu::Gpu, renderer
             if pbr && !has_pbr {
                 continue;
             }
-            let mut sc = scene.clone();
-            if pbr {
+            // The PBR twin draws a copy of the scene with its PBR textures.
+            let mut pbr_scene = pbr.then(|| scene.clone());
+            if let Some(sc) = &mut pbr_scene {
                 for m in &mut sc.meshes {
                     // `_p` is a parallax map in PBR naming: TexGen takes the plain `<stem>.dds`
                     // diffuse and the PBR `<stem>_n.dds` (golden dlc01icewallpbr_lod:
@@ -248,12 +249,13 @@ pub fn render_all(p: &crate::profile::Profile, gpu: &lodforge_gpu::Gpu, renderer
                     }
                 }
             }
-            let tex = lodforge_texgen::load_textures(&sc, |t| crate::texgen_billboards::load_texture(gpu, &p.vfs, t));
+            let sc = pbr_scene.as_ref().unwrap_or(&scene);
+            let tex = lodforge_texgen::load_textures(sc, |t| crate::texgen_billboards::load_texture(gpu, &p.vfs, t));
             let jobs = [
-                lodforge_texgen::Job { scene: &sc, textures: &tex, view, light: LIGHT, pass: lodforge_texgen::Pass::Diffuse },
-                lodforge_texgen::Job { scene: &sc, textures: &tex, view, light: LIGHT, pass: lodforge_texgen::Pass::Normal },
+                lodforge_texgen::Job { scene: sc, textures: &tex, view, light: LIGHT, pass: lodforge_texgen::Pass::Diffuse },
+                lodforge_texgen::Job { scene: sc, textures: &tex, view, light: LIGHT, pass: lodforge_texgen::Pass::Normal },
             ];
-            let mut imgs = renderer.render_many(gpu, &jobs).into_iter();
+            let mut imgs = renderer.try_render_many(gpu, &jobs).map_err(|e| anyhow::anyhow!("rendering {}: {e}", if pbr { pbr_dest(&path) } else { path.clone() }))?.into_iter();
             let (mut rgba, mut normal) = (imgs.next().unwrap_or_default(), imgs.next().unwrap_or_default());
             // Supersampled renders keep their soft coverage alpha (as tree billboards do).
             let finish = |img: &mut Vec<u8>| if lodforge_texgen::render::supersample() > 1 { lodforge_texgen::finish_alpha_soft(img, w) } else { lodforge_texgen::finish_alpha(img, w, 128) };

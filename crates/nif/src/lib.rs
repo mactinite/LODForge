@@ -29,8 +29,6 @@
 
 pub mod anim;
 mod reader;
-pub mod skin;
-pub use skin::SkinGeometry;
 pub mod writer;
 
 use std::collections::BTreeMap;
@@ -188,6 +186,39 @@ pub mod va {
     pub const FULL_PRECISION: u16 = 0x400;
 }
 
+/// Flag bits of the blocks LOD reads (nif.xml `SkyrimShaderPropertyFlags1` / `2`, the
+/// NiAlphaProperty flags and the NiAVObject flags), named once for every crate.
+pub mod flags {
+    /// BSLightingShaderProperty flags 1.
+    pub const SLSF1_SPECULAR: u32 = 1;
+    pub const SLSF1_SKINNED: u32 = 1 << 1;
+    pub const SLSF1_VERTEX_ALPHA: u32 = 1 << 3;
+    pub const SLSF1_ENVIRONMENT_MAPPING: u32 = 1 << 7;
+    pub const SLSF1_PARALLAX: u32 = 1 << 11;
+    pub const SLSF1_EYE_ENVIRONMENT_MAPPING: u32 = 1 << 17;
+    pub const SLSF1_OWN_EMIT: u32 = 1 << 22;
+    pub const SLSF1_DECAL: u32 = 1 << 26;
+    pub const SLSF1_DYNAMIC_DECAL: u32 = 1 << 27;
+    pub const SLSF1_PARALLAX_OCCLUSION: u32 = 1 << 28;
+    /// BSLightingShaderProperty flags 2.
+    pub const SLSF2_DOUBLE_SIDED: u32 = 1 << 4;
+    pub const SLSF2_VERTEX_COLORS: u32 = 1 << 5;
+    pub const SLSF2_GLOW_MAP: u32 = 1 << 6;
+    pub const SLSF2_ENVMAP_LIGHT_FADE: u32 = 1 << 15;
+    pub const SLSF2_PBR: u32 = 1 << 23;
+    pub const SLSF2_MULTI_LAYER_PARALLAX: u32 = 1 << 24;
+    pub const SLSF2_SOFT_LIGHTING: u32 = 1 << 25;
+    pub const SLSF2_RIM_LIGHTING: u32 = 1 << 26;
+    pub const SLSF2_BACK_LIGHTING: u32 = 1 << 27;
+    /// NiAlphaProperty flags: alpha blending and alpha testing enabled.
+    pub const ALPHA_BLEND: u16 = 1;
+    pub const ALPHA_TEST: u16 = 0x200;
+    /// NiAVObject flags: hidden.
+    pub const AV_HIDDEN: u32 = 1;
+    /// Alpha-test threshold the game uses for LOD and the usual NiAlphaProperty one.
+    pub const DEFAULT_ALPHA_THRESHOLD: u8 = 128;
+}
+
 /// Decoded BSVertexDesc (nif.xml bitfield `BSVertexDesc`, u64): nibbles for the vertex data size
 /// in dwords (bits 0..3), dynamic vertex size (4..7), UV1 / UV2 / normal / tangent / colour /
 /// skinning / landscape / eye data offsets in dwords (8..39), and the attribute flags
@@ -198,22 +229,6 @@ pub struct VertexDesc(pub u64);
 impl VertexDesc {
     pub fn stride(self) -> usize {
         (self.0 & 0xF) as usize * 4
-    }
-    fn offset(self, shift: u32) -> usize {
-        ((self.0 >> shift) & 0xF) as usize * 4
-    }
-    /// Stored offset nibbles; may be stale in shipped files, prefer [VertexDesc::layout].
-    pub fn uv_offset(self) -> usize {
-        self.offset(8)
-    }
-    pub fn normal_offset(self) -> usize {
-        self.offset(16)
-    }
-    pub fn tangent_offset(self) -> usize {
-        self.offset(20)
-    }
-    pub fn color_offset(self) -> usize {
-        self.offset(24)
     }
     /// Attribute offsets derived from the flags, in SSE order: position+W (16), UV (4), UV2 (4),
     /// normal+bitangent Y (4), tangent+bitangent Z (4), colour (4), skin (12), eye (4).
@@ -538,11 +553,12 @@ impl Nif {
     }
 
     /// Type name of block `index`: the header's entry if the block came from a parsed file,
-    /// otherwise [`Block::default_type_name`]. Panics if `index` is out of range.
+    /// otherwise [`Block::default_type_name`]. `"Unknown"` for an index out of range (block
+    /// references read from a file are not validated).
     pub fn block_type(&self, index: usize) -> &str {
         match self.header.block_type_index.get(index).and_then(|&t| self.header.block_types.get(t as usize)) {
             Some(t) => t,
-            None => self.blocks[index].default_type_name().unwrap_or("Unknown"),
+            None => self.blocks.get(index).and_then(Block::default_type_name).unwrap_or("Unknown"),
         }
     }
 
@@ -1074,6 +1090,23 @@ pub fn data_folder_start(path: &str, folder: &str) -> Option<usize> {
     None
 }
 
+/// A texture-set entry as a Data-relative lower-case path with backslashes, from the
+/// `textures\` folder on (a leading `data\` or `SkyrimHD\build\PC\data\` and the like is dropped;
+/// a path without the folder gets the prefix). Empty for an empty slot.
+pub fn texture_path(t: &str) -> String {
+    let t = t.replace('/', "\\").to_ascii_lowercase();
+    let t = t.trim_start_matches('\\');
+    let t = match data_folder_start(t, "textures") {
+        Some(p) => &t[p..],
+        None => t,
+    };
+    if t.is_empty() || t.starts_with("textures\\") { t.to_string() } else { format!("textures\\{t}") }
+}
+
+/// Deepest node nesting the scene walkers follow. Shipped models stay far below it; a file whose
+/// child references form a cycle would otherwise recurse until the stack overflows.
+pub const MAX_NODE_DEPTH: usize = 256;
+
 /// IEEE 754 half to f32.
 pub fn half_to_f32(h: u16) -> f32 {
     let sign = u32::from(h >> 15) << 31;
@@ -1180,10 +1213,6 @@ mod tests {
         // pos(16) uv@16 normal@20 tangent@24 color@28, stride 32: nibbles 8 | uv 4 | normal 5 | tangent 6 | color 7.
         let d = VertexDesc(0x0765_0408 | (u64::from(va::VERTEX | va::UVS | va::NORMALS | va::TANGENTS | va::COLORS) << 44));
         assert_eq!(d.stride(), 32);
-        assert_eq!(d.color_offset(), 28);
-        assert_eq!(d.uv_offset(), 16);
-        assert_eq!(d.normal_offset(), 20);
-        assert_eq!(d.tangent_offset(), 24);
         assert!(d.has(va::COLORS));
         let l = d.layout();
         assert_eq!((l.uv, l.normal, l.tangent, l.color, l.size), (Some(16), Some(20), Some(24), Some(28), 32));
@@ -1278,8 +1307,8 @@ mod tests {
     #[test]
     fn stale_offsets_use_flags() {
         // From vanilla dlc2horker01.nif: no UV flag, but the stored nibbles still count a UV slot.
+        // The stored tangent nibble is 6 (byte 24), which is wrong.
         let d = VertexDesc(0x0001_9000_0065_0406);
-        assert_eq!(d.tangent_offset(), 24); // stored, wrong
         let l = d.layout();
         assert_eq!((l.position, l.uv, l.normal, l.tangent, l.size), (Some(0), None, Some(16), Some(20), 24));
         assert_eq!(l.size, d.stride());

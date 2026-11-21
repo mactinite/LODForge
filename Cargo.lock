@@ -2694,6 +2694,7 @@ name = "lodforge-impostor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "glam",
  "lodforge-dds",
  "lodforge-gpu",
@@ -2782,6 +2783,7 @@ dependencies = [
 name = "lodforge-treelod"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "lodforge-esp",
  "lodforge-objlod",
 ]

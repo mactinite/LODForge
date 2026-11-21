@@ -20,7 +20,7 @@ use lodforge_instances::statics::StaticsFile;
 
 use crate::dyndolod_build::Config;
 use crate::instances::FormNames;
-use crate::profile::Profile;
+use crate::profile::{PARENT_USE_LAND, PARENT_USE_LOD, Profile, cell_at};
 
 /// One worldspace's input, from its export.
 pub struct DynWorld<'a> {
@@ -104,6 +104,9 @@ pub fn world_bounds(bounds: [i16; 6], pos: [f32; 3], rot: [f32; 3], scale: f32) 
     out
 }
 
+/// The glow LOD brightness the runtime applies (`DHDR`).
+const GLOW_MULTIPLE: f32 = 1.75;
+
 fn grid_flags(g: Grid, large: bool) -> u32 {
     match g {
         // Only large references stay on FarGrid; the others are downgraded to NearGrid.
@@ -173,18 +176,18 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
     let dir = crate::instances::out_dir(out);
     std::fs::create_dir_all(&dir)?;
     let mut rep = Report::default();
-    let near: u32 = c.num("NearGrid", 11);
-    let far: u32 = c.num("FarGrid", 21);
-    let height: f32 = c.num("TerrainUndersideHeight", 500.0);
+    let near: u32 = c.num("NearGrid", crate::dyndolod_build::DEFAULT_NEAR_GRID);
+    let far: u32 = c.num("FarGrid", crate::dyndolod_build::DEFAULT_FAR_GRID);
+    let height: f32 = c.num("TerrainUndersideHeight", crate::dyndolod_build::DEFAULT_UNDERSIDE_HEIGHT);
     let matches = lodforge_dyndolod::childworld::known_matches(&c.dir);
     for w in worlds {
         let world = w.world;
         let mut f = DynFile::new(Common { world: world.editor_id.clone(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("near_grid={near}\nfar_grid={far}"), token: crate::instances::build_token() });
         let sw = crate::dyndolod_build::south_west(p, &world.editor_id);
         let world_ref = names.split(world.form_id).map(|(n, l)| f.form(n, l)).unwrap_or_default();
-        let lod_world = if world.parent_flags & 0x02 != 0 { world.parent.and_then(|pid| all_worlds.iter().find(|x| x.form_id == pid)).map_or(world.editor_id.clone(), |x| x.editor_id.clone()) } else { world.editor_id.clone() };
-        f.header = DynHeader { world: world_ref, south_west: (sw.0 as i16, sw.1 as i16), near_grid: near as u8, far_grid: far as u8, glow_multiple: 1.75, lod_world, flags: if wf.large_refs_instanced { HDR_LARGE_REFS_INSTANCED } else { 0 } };
-        let in_child = all_worlds.iter().any(|x| x.parent == Some(world.form_id) && x.parent_flags & 0x02 != 0);
+        let lod_world = if world.parent_flags & PARENT_USE_LOD != 0 { world.parent.and_then(|pid| all_worlds.iter().find(|x| x.form_id == pid)).map_or(world.editor_id.clone(), |x| x.editor_id.clone()) } else { world.editor_id.clone() };
+        f.header = DynHeader { world: world_ref, south_west: (sw.0 as i16, sw.1 as i16), near_grid: near as u8, far_grid: far as u8, glow_multiple: GLOW_MULTIPLE, lod_world, flags: if wf.large_refs_instanced { HDR_LARGE_REFS_INSTANCED } else { 0 } };
+        let in_child = all_worlds.iter().any(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD != 0);
         let mut dyn_ids = HashSet::new();
         for d in w.dynamic {
             let Some(r) = world.refs.get(&d.ref_id) else { continue };
@@ -283,8 +286,8 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
         for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id)) {
             let Some((n, l)) = names.split(x.form_id) else { continue };
             let (bounds, _) = crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id);
-            let mut flags = if x.parent_flags & 0x02 != 0 { CHILD_USES_PARENT_LOD } else { 0 };
-            if x.parent_flags & 0x01 != 0 {
+            let mut flags = if x.parent_flags & PARENT_USE_LOD != 0 { CHILD_USES_PARENT_LOD } else { 0 };
+            if x.parent_flags & PARENT_USE_LAND != 0 {
                 flags |= CHILD_USES_PARENT_LAND;
             }
             if bounds.is_some() {
@@ -297,7 +300,7 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
         if undersides.contains(&world.editor_id) {
             let e = &world.editor_id;
             let mut list = vec![world.form_id];
-            list.extend(all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & 1 != 0).map(|x| x.form_id));
+            list.extend(all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LAND != 0).map(|x| x.form_id));
             let worlds_ = list.into_iter().filter_map(|id| names.split(id)).map(|(n, l)| (n.to_string(), l)).collect::<Vec<_>>();
             let worlds_ = worlds_.into_iter().map(|(n, l)| f.form(&n, l)).collect();
             f.underside = Some(Underside { model: format!("meshes\\terrain\\{e}\\{e}_underside.nif").to_ascii_lowercase(), height, worlds: worlds_ });
@@ -319,7 +322,7 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
             if r.is_persistent() {
                 lod |= LRG_PERSISTENT;
             }
-            if r.flags & 0x800 != 0 || r.enable_parent {
+            if r.flags & crate::profile::REF_INITIALLY_DISABLED != 0 || r.enable_parent {
                 lod |= LRG_DISABLED;
             }
             if i != 0 {
@@ -337,7 +340,7 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
         // (`[Markers]`), in this world and its child worlds with their own LOD.
         if wf.workarounds {
             let mut ids: Vec<u32> = lodforge_dyndolod::largerefs::marker_cells(&p.load_order, world, &c.bases).into_iter().flat_map(|m| m.persistent).collect();
-            for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & 0x02 == 0) {
+            for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD == 0) {
                 if crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id).0.is_some() {
                     ids.extend(lodforge_dyndolod::largerefs::marker_cells(&p.load_order, x, &c.bases).into_iter().flat_map(|m| m.persistent));
                 }
@@ -362,18 +365,24 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
         let iset = crate::runtime_dyn::impostor_set(p, impostor_root, &world.editor_id);
         let impostor_fp = iset.as_ref().map(crate::runtime_dyn::impostor_fingerprint).unwrap_or_else(|| "none".into());
         let impostors: HashMap<u32, u32> = iset.map(|s| s.base_index).unwrap_or_default();
+        // Copy id -> the child world it came from, the original reference and its base (the
+        // first entry of a copy id, as a search through the list would find it).
+        let mut copy_of: HashMap<u32, Vec<(u32, u32, u32)>> = HashMap::new();
+        for (cp, _) in w.child_copies {
+            copy_of.entry(cp.copy_id).or_default().push((cp.child_world, cp.ref_id, cp.placement.base));
+        }
         let in_child_dynamic: HashSet<u32> = if in_child { w.dynamic.iter().filter(|d| !d.replace).map(|d| d.ref_id).collect() } else { HashSet::new() };
-        for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & 0x02 != 0) {
+        for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD != 0) {
             let Some(b) = crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id).0 else { continue };
             let dups = lodforge_dyndolod::childworld::parent_duplicates(&p.load_order, world, x, &c.bases, &matches);
             let mut cf = DynFile::new(Common { world: x.editor_id.clone(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("parent_copies_of={}\nbounds={},{},{},{}\nimpostor_set={impostor_fp}", world.editor_id, b.0, b.1, b.2, b.3), token: crate::instances::build_token() });
             let xr = names.split(x.form_id).map(|(n, l)| cf.form(n, l)).unwrap_or_default();
-            cf.header = DynHeader { world: xr, south_west: f.header.south_west, near_grid: near as u8, far_grid: far as u8, glow_multiple: 1.75, lod_world: world.editor_id.clone(), flags: 0 };
+            cf.header = DynHeader { world: xr, south_west: f.header.south_west, near_grid: near as u8, far_grid: far as u8, glow_multiple: GLOW_MULTIPLE, lod_world: world.editor_id.clone(), flags: 0 };
             // (twins, city copies, trees with an impostor type, trees without a mesh or type,
             // copies in child cells outside the bounds)
             let mut counts = (0usize, 0usize, 0usize, 0usize, 0usize);
             for l in w.lines {
-                let cell = ((l.position[0] / 4096.0).floor() as i32, (l.position[1] / 4096.0).floor() as i32);
+                let cell = cell_at(l.position);
                 let inside = cell.0 >= b.0 && cell.0 <= b.2 && cell.1 >= b.1 && cell.1 <= b.3;
                 if (!inside && !x.cells.contains_key(&cell)) || in_child_dynamic.contains(&l.ref_id) || l.columns[..3].iter().all(|c| c.is_empty()) {
                     continue;
@@ -406,12 +415,11 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
                     }
                     counts.4 += 1;
                 }
-                let l = &lodforge_dyndolod::export::RefLine { columns, ..l.clone() };
                 // The original: a parent reference, or for the city's own content copied into the
                 // parent, the child reference itself (hidden while its 3D is loaded, as any item).
                 let (orig, base_id) = if lodforge_dyndolod::childworld::is_copy(l.ref_id) {
-                    match w.child_copies.iter().find(|(cp, _)| cp.copy_id == l.ref_id && cp.child_world == x.form_id) {
-                        Some((cp, _)) => (cp.ref_id, cp.placement.base),
+                    match copy_of.get(&l.ref_id).and_then(|v| v.iter().find(|(child, _, _)| *child == x.form_id)) {
+                        Some(&(_, ref_id, base)) => (ref_id, base),
                         None => continue,
                     }
                 } else {
@@ -420,8 +428,8 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
                 let (Some((on, ol)), Some((bn, bl))) = (names.split(orig), names.split(base_id)) else { continue };
                 let twin = dups.get(&l.ref_id).and_then(|&t| names.split(t));
                 let base = c.bases.get(&base_id);
-                let first = if l.columns[0].ends_with(".nif") { l.columns[0].as_str() } else { "" };
-                let m = model_entry(&mut cf, first, &l.columns, false, base, w.variants.and_then(|v| v.get(&l.ref_id)));
+                let first = if columns[0].ends_with(".nif") { columns[0].as_str() } else { "" };
+                let m = model_entry(&mut cf, first, &columns, false, base, w.variants.and_then(|v| v.get(&l.ref_id)));
                 let mut flags = GRID_NEAR | PARENT_COPY | INITIALLY_ENABLED;
                 let is_tree = base.is_some_and(lodforge_dyndolod::assign::is_tree);
                 if is_tree {
@@ -555,10 +563,11 @@ pub fn info(a: &InfoArgs) -> Result<()> {
         }
         let (mut found, mut variant) = (0, 0);
         for i in &items {
-            let k = (f.common.plugins[usize::from(i.original.plugin)].to_ascii_lowercase(), i.original.form);
+            let Some(plugin) = f.common.plugins.get(usize::from(i.original.plugin)) else { continue };
+            let k = (plugin.to_ascii_lowercase(), i.original.form);
             let Some(&m) = inst.get(&k) else { continue };
             found += 1;
-            let me = &st.meshes[m];
+            let Some(me) = st.meshes.get(m) else { continue };
             if !me.textures.is_empty() || me.classes.iter().any(|&c| c != 0) {
                 variant += 1;
                 if variant <= 12 {
@@ -568,19 +577,21 @@ pub fn info(a: &InfoArgs) -> Result<()> {
         }
         println!("statics: {found} items instanced there at LOD4, {variant} with textures or classes the item does not carry");
     }
+    // A plugin index the file's plugin table does not have (a damaged file) prints as `?`.
+    let plugin_name = |index: u16| f.common.plugins.get(usize::from(index)).map_or("?", String::as_str);
     for want in &a.item {
-        let form = u32::from_str_radix(want.trim().trim_start_matches("0x"), 16).unwrap_or(0) & 0x00FF_FFFF;
+        let form = u32::from_str_radix(want.trim().trim_start_matches("0x"), 16).with_context(|| format!("--item {want}: expected a form id in hex"))? & 0x00FF_FFFF;
         for i in items.iter().filter(|i| i.original.form == form) {
-            let m = &f.models[i.model as usize];
-            println!("item {}:{:06X} flags {:#x} twin {}:{:06X} impostor {} model #{} {:?} lod {:?} pack {:?}", f.common.plugins[usize::from(i.original.plugin)], i.original.form, i.flags, f.common.plugins.get(usize::from(i.direct_parent.plugin)).map_or("-", String::as_str), i.direct_parent.form, i.impostor, i.model, m.model, m.lod, m.pack);
+            let Some(m) = f.models.get(i.model as usize) else { continue };
+            println!("item {}:{:06X} flags {:#x} twin {}:{:06X} impostor {} model #{} {:?} lod {:?} pack {:?}", plugin_name(i.original.plugin), i.original.form, i.flags, f.common.plugins.get(usize::from(i.direct_parent.plugin)).map_or("-", String::as_str), i.direct_parent.form, i.impostor, i.model, m.model, m.lod, m.pack);
             for s in 0..4 {
                 println!("  slot {s}: textures {:?} classes {:?}", m.textures[s], m.classes[s]);
             }
         }
     }
     for i in items.iter().take(a.items) {
-        let m = &f.models[i.model as usize];
-        println!("  {}:{:06X} at ({:.0},{:.0},{:.0}) flags {:#x} parent {}:{:06X} model {} pack {:?}", f.common.plugins[usize::from(i.original.plugin)], i.original.form, i.pos[0], i.pos[1], i.pos[2], i.flags, f.common.plugins.get(usize::from(i.parent.plugin)).map_or("-", String::as_str), i.parent.form, m.model, m.pack);
+        let Some(m) = f.models.get(i.model as usize) else { continue };
+        println!("  {}:{:06X} at ({:.0},{:.0},{:.0}) flags {:#x} parent {}:{:06X} model {} pack {:?}", plugin_name(i.original.plugin), i.original.form, i.pos[0], i.pos[1], i.pos[2], i.flags, f.common.plugins.get(usize::from(i.parent.plugin)).map_or("-", String::as_str), i.parent.form, m.model, m.pack);
     }
     Ok(())
 }
@@ -626,12 +637,12 @@ pub fn variants(p: &Profile, s: &crate::dyndolod_build::SeasonExport, lines: &[l
 /// The export lines of `world` inside the bounds of a child worldspace that uses its LOD (the
 /// parent copies' candidates).
 pub fn child_bound_lines(c: &Config, all_worlds: &[Worldspace], world: &Worldspace, lines: &[lodforge_dyndolod::export::RefLine]) -> Vec<lodforge_dyndolod::export::RefLine> {
-    let children: Vec<(Option<(i32, i32, i32, i32)>, &Worldspace)> = all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & 0x02 != 0).map(|x| (crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id).0, x)).filter(|(b, _)| b.is_some()).collect();
+    let children: Vec<(Option<(i32, i32, i32, i32)>, &Worldspace)> = all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD != 0).map(|x| (crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id).0, x)).filter(|(b, _)| b.is_some()).collect();
     // Inside a child's bounds, or in any cell the child has (the engine hides the parent's LOD there).
     lines
         .iter()
         .filter(|l| {
-            let (x, y) = ((l.position[0] / 4096.0).floor() as i32, (l.position[1] / 4096.0).floor() as i32);
+            let (x, y) = cell_at(l.position);
             children.iter().any(|(b, w)| b.is_some_and(|b| x >= b.0 && x <= b.2 && y >= b.1 && y <= b.3) || w.cells.contains_key(&(x, y)))
         })
         .cloned()

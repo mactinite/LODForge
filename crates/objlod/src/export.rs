@@ -5,8 +5,6 @@
 //! header carries (options are header keys in the DynDOLOD dialect and command-line switches of
 //! the xLODGen run otherwise) and whether a 17th LOD32 column exists.
 
-use std::collections::HashMap;
-
 /// Which tool wrote the export (spec 1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dialect {
@@ -52,6 +50,9 @@ pub struct StaticRef {
     pub line: usize,
 }
 
+/// The material column's suffix for large references, lower case.
+const LARGE_REF_SUFFIX: &str = "-largeref";
+
 impl StaticRef {
     pub fn cell(&self) -> (i32, i32) {
         (self.cell_x, self.cell_y)
@@ -59,13 +60,17 @@ impl StaticRef {
 
     /// `-LargeRef` in the material column (spec 2.4).
     pub fn is_large_ref(&self) -> bool {
-        self.material_name.to_ascii_lowercase().ends_with("-largeref")
+        self.material_name.to_ascii_lowercase().ends_with(LARGE_REF_SUFFIX)
     }
 
     /// The material column without the `-LargeRef` suffix.
     pub fn material(&self) -> &str {
         let m = &self.material_name;
-        if m.len() >= 9 && m[m.len() - 9..].eq_ignore_ascii_case("-largeref") { &m[..m.len() - 9] } else { m }
+        // `get`: the cut may lie inside a character of a non-ASCII name.
+        match m.len().checked_sub(LARGE_REF_SUFFIX.len()).and_then(|at| Some((at, m.get(at..)?))) {
+            Some((at, tail)) if tail.eq_ignore_ascii_case(LARGE_REF_SUFFIX) => &m[..at],
+            _ => m,
+        }
     }
 
     /// The LOD model of level index `k` (0 = LOD4 .. 3 = LOD32), `None` when the column is empty.
@@ -76,8 +81,7 @@ impl StaticRef {
 
     /// Fills `cell_x` / `cell_y` from the position.
     pub fn update_cell(&mut self) {
-        self.cell_x = (self.x / 4096.0).floor() as i32;
-        self.cell_y = (self.y / 4096.0).floor() as i32;
+        (self.cell_x, self.cell_y) = crate::grid::cell_of(self.x, self.y);
     }
 }
 
@@ -290,23 +294,6 @@ impl ExportFile {
         self.setting(key)?.trim().parse().ok()
     }
 
-    /// The distinct LOD model paths named by the reference lines, lower case.
-    pub fn model_paths(&self) -> Vec<String> {
-        let mut seen: HashMap<String, ()> = HashMap::new();
-        let mut out = Vec::new();
-        for s in &self.statics {
-            for m in &s.models {
-                if m.is_empty() {
-                    continue;
-                }
-                let l = m.to_ascii_lowercase();
-                if seen.insert(l.clone(), ()).is_none() {
-                    out.push(l);
-                }
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -339,7 +326,9 @@ mod tests {
         assert_eq!(s.model(0), Some("Meshes\\LOD\\Farmhouse\\Farmhouse02_LOD.nif"));
         assert_eq!(s.model(2), None);
         assert_eq!(s.model(3), None);
-        assert_eq!(e.model_paths().len(), 1);
+        // A name whose last nine bytes start inside a character is not a large reference.
+        let odd = StaticRef { material_name: "\u{e4}largeref".into(), ..Default::default() };
+        assert_eq!((odd.material(), odd.is_large_ref()), ("\u{e4}largeref", false));
     }
 
     #[test]
