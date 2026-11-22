@@ -109,7 +109,7 @@ Reviewed 2026-10-19, statuses updated 2026-10-20.
 | Origin / affected code | Evidence | Status |
 |---|---|---|
 | xEdit (TES5Edit) MPL-2.0 ports: [treelod](../crates/treelod/src/lib.rs), [atlas_build.rs](../crates/objlod/src/atlas_build.rs), [source.rs](../crates/objlod/src/source.rs) | TES5Edit commit `9fb016884bec138ea6c7b872cec831537d464c3e`; [wbLOD.pas header](https://github.com/TES5Edit/TES5Edit/blob/9fb016884bec138ea6c7b872cec831537d464c3e/Core/wbLOD.pas) says MPL-2.0, plain. | **Kept.** MPL 2.0 §3.3; the files carry MPL-2.0 headers, `crates/treelod` declares `license = "MPL-2.0"`, THIRD-PARTY-NOTICES part 1.2. These writers also define the export and atlas-map formats the rewritten object LOD reads. |
-| LODGen 3.1.8 / 3.0.36 ports (former objlod, btr, nif writer/BTR assembly, CLI atlas and grass-billboard pieces) | Shipped `DynDOLOD-LICENSE.txt`: MPL 1.1. | **Replaced** (B1 `b96c5b9`, B2 `c5b4f4e`). Kept from the old crate because their origin is not LODGen: [delaunay.rs](../crates/objlod/src/delaunay.rs) (s-hull.org C# release, beerware; notice kept). The .NET-numerics shim and its fixtures were deleted. Terra 0.7 (public domain) is the basis of the new mesher; Forsyth's published algorithm the basis of `vcache.rs`. |
+| LODGen 3.1.8 / 3.0.36 ports (former objlod, btr, nif writer/BTR assembly, CLI atlas and grass-billboard pieces) | Shipped `DynDOLOD-LICENSE.txt`: MPL 1.1. | **Replaced** (B1 `b96c5b9`, B2 `c5b4f4e`). `delaunay.rs` (s-hull.org C# release, beerware) was first kept from the old crate because its origin is not LODGen; it was removed on 2026-11-21 (`e809f80`) because nothing called it, and its notice left `THIRD-PARTY-NOTICES.txt` with it. The .NET-numerics shim and its fixtures were deleted. Terra 0.7 (public domain) is the basis of the new mesher. `vcache.rs` (Forsyth's published algorithm, written from its description) was removed in the same commit, unused. |
 | DynDOLOD occlusion internals (former `occlusion.rs`, Ghidra on `DynDOLODx64.exe`) | The only `[decomp]` area of the DynDOLOD spec. | **Replaced** (`7cac5ed`): clean-room module from [occlusion-spec.md](re/occlusion-spec.md) and AnvilLOD's `Occlusion/*.cs`; harness PASS, block Jaccard 0.875–0.883, in-game sweep without LOD holes (spec 12.3). |
 | TexGen shaders (former `billboard.wgsl`) | Shipped GLSL, no OSI-compatible grant. | **Replaced** (`f79eb6e`) from a functional spec; the old file was never opened by the implementer. [stitch.rs](../crates/texgen/src/stitch.rs) and the un-premultiply/bleed code were assessed as independent and stay. |
 | Shape ordering in DynDOLOD side files ([sidefiles.rs](../crates/dyndolod/src/sidefiles.rs)) | DynDOLOD's AltTextures/VC side files index shapes in a model traversal order. | **Interoperability; kept.** Re-verified from golden side files and NIF trees ([object-lod-spec.md](re/object-lod-spec.md) 7.3); comments reworded to the observed format fact. |
@@ -268,7 +268,8 @@ their sources on demand. Their license texts and notices ship in the archive
       (2026-10-20); `grep -rn "LODGen's"` reviewed, remaining mentions are
       format or compatibility statements.
 - [x] AnvilLOD-derived files carry CageTV's copyright and GPL notice with
-      modification marks; xEdit files keep MPL-2.0 notices; s-hull notice kept.
+      modification marks; xEdit files keep MPL-2.0 notices; the s-hull port was
+      removed with its notice on 2026-11-21 (no s-hull code remains).
 - [x] `LICENSE` (GPL-3.0 text) at the root; `license = "GPL-3.0-only"` inherited
       by every crate (treelod: `MPL-2.0`); SPDX headers on crate roots;
       `THIRD-PARTY-NOTICES.txt` and `licenses/` complete and generated.

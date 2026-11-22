@@ -991,7 +991,8 @@ Tamriel, default season, settings of 2.6:
   `grow_box` / `center` / `radius`, `terrain_bin::decode_cell` with a `[col][row]` 33 x 33
   height array, `VertexDesc::with_attributes`) is written here from the spec; the `[col][row]`
   order of the compatibility record follows the layout suggested in 2.2 and should be verified
-  by the stage B2 session before it relies on it.
+  by the stage B2 session before it relies on it. (`vcache.rs` was removed on 2026-11-21: after
+  the stage B2 rewrite nothing called it, and its credit left `THIRD-PARTY-NOTICES.txt` with it.)
 - Modules written (all new text): `crates/nif/src/writer.rs` (serializer, two-phase encoding),
   `crates/btr/src/{input,settings,quadedge,greedy,profile,mesh,bounds,btr,terrain_bin,
   underside,compare}.rs`, `crates/btr/src/export.rs` (reworked onto `TerrainInput`),

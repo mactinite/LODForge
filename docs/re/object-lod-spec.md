@@ -921,7 +921,8 @@ starting; `git rm` them in the rewrite branch):
 
 - `crates/objlod/src/`: `lib.rs`, `export.rs`, `build.rs`, `shape.rs`, `reuv.rs`, `atlas.rs`,
   `flat.rs`, `grass.rs`, `geometry.rs`, `terrain.rs`, `objheight.rs`, `math.rs` (everything
-  except `delaunay.rs`, `atlas_build.rs`, `source.rs`).
+  except `delaunay.rs`, `atlas_build.rs`, `source.rs`). (`delaunay.rs`, the s-hull.org port,
+  was removed on 2026-11-21: nothing called it.)
 - `apps/cli/src/dyndolod_build.rs`, the LODGen-mirroring functions: `atlas` (atlas planning in
   "LODGen's walk order"), `flat_textures`, `iclod_line`, `grass_header`, `complex_grass_flat`,
   `terrain_bin` (writes the `TerrainData` `.bin`, a LODGen-private format), `grass_lod1_nif`.
@@ -1072,7 +1073,7 @@ with a clear message instead of panicking; `grass_header`, `complex_grass_flat`,
 This spec (sections 1-3, 8, 9.2, 9.5, 10 in full; 4-7 for the stubs' scope);
 `docs/licensing.md`, `docs/reimplementation-plan.md`, `docs/re/terrain-lod-spec.md` section 8;
 the sibling sessions' hand-over notes. Our code: `crates/objlod/src/{source,atlas_build,
-delaunay}.rs` (kept), `crates/nif/src/lib.rs` (data model, reader entry points) and
+delaunay}.rs` (kept; `delaunay.rs` removed 2026-11-21, unused), `crates/nif/src/lib.rs` (data model, reader entry points) and
 `writer.rs` (the B1 writer's API and doc header), `crates/btr/src/{lib,bounds,terrain_bin,
 export,input,settings}.rs` (API; `decode_cell` verified to store `heights[col][row]` =
 `[x][y]`), `crates/esp` (API grep), `crates/dyndolod/src/{lib,export,lodmodels,assign,bases,

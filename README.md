@@ -210,8 +210,8 @@ clean-room re-implementations written from the specifications in
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) with their license texts
 under [licenses/](licenses/): AnvilLOD (GPL-3.0-only), three files ported from
 xEdit's `wbLOD.pas` (MPL-2.0, distributed inside this GPL work under MPL 2.0
-section 3.3), the s-hull.org Delaunay triangulator (beerware), Terra 0.7
-(public domain), and the Rust dependencies (MIT, Apache-2.0 and similar).
+section 3.3), Terra 0.7 (public domain), the Intel ISPC Texture Compressor
+(MIT), and the Rust dependencies (MIT, Apache-2.0 and similar).
 
 **Not covered.** LODForge contains no code or assets from DynDOLOD, TexGen,
 xLODGen or Skyrim; it reads the LOD meshes, rule files and billboards installed

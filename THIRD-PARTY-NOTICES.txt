@@ -52,26 +52,14 @@ PART 1. SOURCE-LEVEL COMPONENTS INCORPORATED INTO LODFORGE
    three files under either the MPL-2.0 or the GPL-3.0. Their source form is
    this repository. Modifications are marked in the files.
 
-3. S-hull Delaunay triangulator - "contributors beerware license"
-   Copyright s-hull.org 2011; contributors: Phil Atkin, Dr Sinclair
-   http://www.s-hull.org/
-
-   crates/objlod/src/delaunay.rs is a Rust port of the s-hull.org C#
-   triangulator (the same component LODGen bundles, whose license file names
-   these terms). The notice is kept in the file header.
-
-4. Terra 0.7 - public domain
+3. Terra 0.7 - public domain
    Michael Garland and Paul Heckbert, https://mgarland.org/software/terra.html
 
    The greedy-insertion terrain mesher in crates/btr follows Terra's published
    algorithm and sources (GreedyInsert, Heap, Map, Subdivision, Quadedge),
    which the authors placed in the public domain. Credited, no license terms.
 
-5. "Linear-Speed Vertex Cache Optimisation" - algorithm credit
-   Tom Forsyth, 2006. crates/btr/src/vcache.rs implements the published
-   algorithm from its description; no code was copied.
-
-6. Intel ISPC Texture Compressor - MIT
+4. Intel ISPC Texture Compressor - MIT
    Copyright (c) 2016, Intel Corporation
    https://github.com/GameTechDev/ISPCTextureCompressor (ispc_texcomp/kernel.ispc)
 
@@ -97,7 +85,7 @@ PART 1. SOURCE-LEVEL COMPONENTS INCORPORATED INTO LODFORGE
      OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
      USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-7. NIF format specification (niftools nif.xml, commit 028cb35b)
+5. NIF format specification (niftools nif.xml, commit 028cb35b)
    https://github.com/niftools/nifxml
 
    Used as the specification for crates/nif's reader and writer. No text or
