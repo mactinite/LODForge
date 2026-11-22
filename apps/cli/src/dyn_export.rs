@@ -171,308 +171,62 @@ fn instanced(out: &Path, world: &str) -> Result<HashMap<(String, u32), u16>> {
     Ok(m)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Worldspace], undersides: &HashSet<String>, names: &FormNames, out: &Path, opts: lodforge_instances::WriteOptions, wf: WriteFlags, impostor_root: &Path) -> Result<Report> {
+/// What [`write`] works from.
+#[derive(Clone, Copy)]
+pub struct WriteParams<'a> {
+    pub p: &'a Profile,
+    pub c: &'a Config,
+    /// The worldspaces with an object LOD export, in build order.
+    pub worlds: &'a [DynWorld<'a>],
+    /// Every worldspace of the load order.
+    pub all_worlds: &'a [Worldspace],
+    /// Worldspaces whose terrain underside was built.
+    pub undersides: &'a HashSet<String>,
+    pub names: &'a FormNames,
+    /// The output (the files go to its runtime folder; its statics and trees files are read).
+    pub out: &'a Path,
+    pub opts: lodforge_instances::WriteOptions,
+    pub flags: WriteFlags,
+    /// The folder with `textures\LODForge\Impostors` (the impostor sets the tree items are
+    /// typed by).
+    pub impostor_root: &'a Path,
+}
+
+/// `NearGrid`, `FarGrid` and `TerrainUndersideHeight` of the configuration.
+#[derive(Clone, Copy)]
+struct Grids {
+    near: u32,
+    far: u32,
+    height: f32,
+}
+
+/// Writes the `.dyn.bin` of every worldspace in `q.worlds` and of the child worldspaces that use
+/// their LOD, then `Build.txt`.
+pub fn write(q: &WriteParams<'_>) -> Result<Report> {
+    let WriteParams { c, worlds, all_worlds, out, opts, flags: wf, .. } = *q;
     let dir = crate::instances::out_dir(out);
     std::fs::create_dir_all(&dir)?;
     let mut rep = Report::default();
-    let near: u32 = c.num("NearGrid", crate::dyndolod_build::DEFAULT_NEAR_GRID);
-    let far: u32 = c.num("FarGrid", crate::dyndolod_build::DEFAULT_FAR_GRID);
-    let height: f32 = c.num("TerrainUndersideHeight", crate::dyndolod_build::DEFAULT_UNDERSIDE_HEIGHT);
+    let g = Grids { near: c.num("NearGrid", crate::dyndolod_build::DEFAULT_NEAR_GRID), far: c.num("FarGrid", crate::dyndolod_build::DEFAULT_FAR_GRID), height: c.num("TerrainUndersideHeight", crate::dyndolod_build::DEFAULT_UNDERSIDE_HEIGHT) };
     let matches = lodforge_dyndolod::childworld::known_matches(&c.dir);
     for w in worlds {
         let world = w.world;
-        let mut f = DynFile::new(Common { world: world.editor_id.clone(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("near_grid={near}\nfar_grid={far}"), token: crate::instances::build_token() });
-        let sw = crate::dyndolod_build::south_west(p, &world.editor_id);
-        let world_ref = names.split(world.form_id).map(|(n, l)| f.form(n, l)).unwrap_or_default();
-        let lod_world = if world.parent_flags & PARENT_USE_LOD != 0 { world.parent.and_then(|pid| all_worlds.iter().find(|x| x.form_id == pid)).map_or(world.editor_id.clone(), |x| x.editor_id.clone()) } else { world.editor_id.clone() };
-        f.header = DynHeader { world: world_ref, south_west: (sw.0 as i16, sw.1 as i16), near_grid: near as u8, far_grid: far as u8, glow_multiple: GLOW_MULTIPLE, lod_world, flags: if wf.large_refs_instanced { HDR_LARGE_REFS_INSTANCED } else { 0 } };
+        let mut f = new_file(q, world, g);
         let in_child = all_worlds.iter().any(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD != 0);
-        let mut dyn_ids = HashSet::new();
-        for d in w.dynamic {
-            let Some(r) = world.refs.get(&d.ref_id) else { continue };
-            let (Some((on, ol)), Some((bn, bl))) = (names.split(d.ref_id), names.split(d.base)) else {
-                rep.unnamed += 1;
-                continue;
-            };
-            dyn_ids.insert(d.ref_id);
-            let full = d.replace || matches!(d.grid, Grid::NearFull | Grid::FarFull | Grid::NeverFadeFull);
-            let model = model_entry(&mut f, &d.model, &d.columns, full, c.bases.get(&d.base), None);
-            let mf = f.models[model as usize].flags;
-            let mut flags = grid_flags(d.grid, d.large);
-            for (on_, bit) in [(d.large, LARGE), (d.enable_parent != 0 && d.opposite_parent, OPPOSITE), (d.initially_enabled, INITIALLY_ENABLED), (d.replace, REPLACE), (d.persistent, PERSISTENT), (full, FULL), (mf & MODEL_ANIMATED != 0, ANIMATED), (mf & MODEL_GLOW != 0, GLOW), (in_child && !d.replace, IN_CHILD_WORLDS)] {
-                if on_ {
-                    flags |= bit;
-                }
-            }
-            if c.bases.get(&d.base).is_some_and(|b| &b.signature == b"DOOR") {
-                flags |= DOOR;
-            }
-            flags |= glow_level(&d.model) << GLOW_LEVEL_SHIFT;
-            if world.parent.is_some() {
-                flags |= FROM_CHILD_WORLD;
-            }
-            let parent = if d.enable_parent != 0 { names.split(d.enable_parent) } else { None };
-            // The direct parent too when the chain has more links (a script can toggle a middle one).
-            let direct = if d.enable_parent != 0 && r.enable_parent && r.enable_parent_id != d.enable_parent { names.split(r.enable_parent_id) } else { None };
-            if direct.is_some() && r.enable_parent_flags & 1 != 0 {
-                flags |= DIRECT_OPPOSITE;
-            }
-            let cell = r.cell.map_or_else(|| cell_of(r.position), |(x, y)| (x as i16, y as i16));
-            f.add(r.position, r.rotation, if r.has_scale { r.scale } else { 1.0 }, (on, ol), parent, model, flags, cell, (bn, bl), direct);
-            if direct.is_some() {
-                rep.direct_parents += 1;
-            }
-            if d.replace {
-                let o = f.form(on, ol);
-                f.disabled.push(o);
-            }
-            rep.items += 1;
-        }
-        // Seasonal models: the DMDL entry each original uses in a season where it changes.
-        for (code, map) in w.seasonal {
-            let mut v = Vec::new();
-            for d in w.dynamic {
-                let Some((b2, m2)) = map.get(&d.ref_id) else { continue };
-                if *b2 == d.base && m2.eq_ignore_ascii_case(&d.model) {
-                    continue;
-                }
-                let Some((on, ol)) = names.split(d.ref_id) else { continue };
-                let full = d.replace || matches!(d.grid, Grid::NearFull | Grid::FarFull | Grid::NeverFadeFull);
-                let m = model_entry(&mut f, m2, &Default::default(), full, c.bases.get(b2), None);
-                v.push((f.form(on, ol), m));
-            }
-            if !v.is_empty() {
-                f.seasons.push((code.to_string(), v));
-            }
-        }
-        // Child-world copies: drawn while their cell is attached in this world.
-        for (cp, model) in w.child_copies {
-            let pl = &cp.placement;
-            let (Some((on, ol)), Some((bn, bl))) = (names.split(cp.ref_id), names.split(pl.base)) else {
-                rep.unnamed += 1;
-                continue;
-            };
-            let full = cp.full_model;
-            let m = model_entry(&mut f, if full { c.bases.get(&pl.base).map_or(model.as_str(), |b| b.model.as_str()) } else { model }, &Default::default(), full, c.bases.get(&pl.base), None);
-            let mut flags = GRID_NEAR | CHILD_COPY | INITIALLY_ENABLED;
-            if cp.large {
-                flags |= LARGE;
-            }
-            if full {
-                flags |= FULL;
-            }
-            f.add(pl.position, pl.rotation, if pl.has_scale { pl.scale } else { 1.0 }, (on, ol), None, m, flags, cell_of(pl.position), (bn, bl), None);
-            rep.copies += 1;
-        }
-        // Persistent Is Full LOD references whose LOD this build provides: the runtime clears the
-        // flag (DynDOLOD does it with plugin overrides) and resets them.
-        let mut lod_refs: Vec<u32> = w.lod_refs.to_vec();
-        lod_refs.extend(w.dynamic.iter().filter(|d| !d.replace).map(|d| d.ref_id));
-        for id in lodforge_dyndolod::largerefs::revert_refs(world, &lod_refs) {
-            if let Some((n, l)) = names.split(id) {
-                let r = f.form(n, l);
-                f.resets.push(r);
-            }
-        }
-        let mut bases: Vec<u32> = w.lod_bases.iter().copied().filter(|b| c.bases.get(b).is_some_and(|b| b.flags & 0x8000 == 0)).collect();
-        bases.sort_unstable();
-        for b in bases {
-            if let Some((n, l)) = names.split(b) {
-                let r = f.form(n, l);
-                f.bases.push(r);
-            }
-        }
-        for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id)) {
-            let Some((n, l)) = names.split(x.form_id) else { continue };
-            let (bounds, _) = crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id);
-            let mut flags = if x.parent_flags & PARENT_USE_LOD != 0 { CHILD_USES_PARENT_LOD } else { 0 };
-            if x.parent_flags & PARENT_USE_LAND != 0 {
-                flags |= CHILD_USES_PARENT_LAND;
-            }
-            if bounds.is_some() {
-                flags |= CHILD_HAS_BOUNDS;
-            }
-            let b = bounds.map_or([0; 4], |b| [b.0 as i16, b.1 as i16, b.2 as i16, b.3 as i16]);
-            let wr = f.form(n, l);
-            f.child_worlds.push(ChildWorld { world: wr, flags, bounds: b, editor_id: x.editor_id.clone() });
-        }
-        if undersides.contains(&world.editor_id) {
-            let e = &world.editor_id;
-            let mut list = vec![world.form_id];
-            list.extend(all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LAND != 0).map(|x| x.form_id));
-            let worlds_ = list.into_iter().filter_map(|id| names.split(id)).map(|(n, l)| (n.to_string(), l)).collect::<Vec<_>>();
-            let worlds_ = worlds_.into_iter().map(|(n, l)| f.form(&n, l)).collect();
-            f.underside = Some(Underside { model: format!("meshes\\terrain\\{e}\\{e}_underside.nif").to_ascii_lowercase(), height, worlds: worlds_ });
-        }
+        let dyn_ids = add_dynamic_items(q, w, in_child, &mut f, &mut rep);
+        add_seasonal_models(q, w, &mut f);
+        add_child_copies(q, w, &mut f, &mut rep);
+        add_lists(q, w, g.height, &mut f);
         // Large references and where their LOD lives.
         let inst = instanced(out, &world.editor_id)?;
-        let mut large: Vec<(&u32, &(i32, i32))> = world.large_ref_cells.iter().collect();
-        large.sort();
-        for (&id, &cell) in large {
-            let Some(r) = world.refs.get(&id) else { continue };
-            let Some((n, l)) = names.split(id) else { continue };
-            let i = inst.get(&(n.to_ascii_lowercase(), l)).copied().unwrap_or(0);
-            let cols = w.large_columns.and_then(|m| m.get(&id)).copied().unwrap_or(0);
-            // A level is merged when the export has a column there and it was not instanced.
-            let mut lod = i | (cols & !(i >> 3) & 7);
-            if dyn_ids.contains(&id) {
-                lod |= LRG_DYN;
-            }
-            if r.is_persistent() {
-                lod |= LRG_PERSISTENT;
-            }
-            if r.flags & crate::profile::REF_INITIALLY_DISABLED != 0 || r.enable_parent {
-                lod |= LRG_DISABLED;
-            }
-            if i != 0 {
-                rep.large_instanced += 1;
-            } else if lod & 7 != 0 {
-                rep.large_merged += 1;
-            }
-            let base = c.bases.get(&r.base);
-            let bounds = base.map_or([r.position[0], r.position[1], r.position[2], r.position[0], r.position[1], r.position[2]], |b| world_bounds(b.bounds, r.position, r.rotation, if r.has_scale { r.scale } else { 1.0 }));
-            let reference = f.form(n, l);
-            f.large.entry((cell.0 as i16, cell.1 as i16)).or_default().push(LargeRef { reference, lod, bounds });
-            rep.large += 1;
-        }
-        // DynDOLOD's large-reference workaround: the persistent large references its markers toggle
-        // (`[Markers]`), in this world and its child worlds with their own LOD.
+        add_large_refs(q, w, &inst, &dyn_ids, &mut f, &mut rep);
         if wf.workarounds {
-            let mut ids: Vec<u32> = lodforge_dyndolod::largerefs::marker_cells(&p.load_order, world, &c.bases).into_iter().flat_map(|m| m.persistent).collect();
-            for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD == 0) {
-                if crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id).0.is_some() {
-                    ids.extend(lodforge_dyndolod::largerefs::marker_cells(&p.load_order, x, &c.bases).into_iter().flat_map(|m| m.persistent));
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            for id in ids {
-                if let Some((n, l)) = names.split(id) {
-                    let r = f.form(n, l);
-                    f.migration.push(r);
-                }
-            }
+            add_migration(q, world, &mut f);
         }
         rep.migration += f.migration.len();
         rep.resets += f.resets.len();
         rep.disabled += f.disabled.len();
-        // Parent copies for the child worldspaces that use this world's LOD (walled cities).
-        // Billboard trees there are in no `.trees.bin` (they stay in the parent's `.bto`): their
-        // items carry the impostor type of their base.
-        // The parent's trees drawn as impostors (`.trees.bin`, default season).
-        let parent_trees: HashSet<(String, u32)> = std::fs::read(dir.join(format!("{}.trees.bin", world.editor_id))).ok().and_then(|b| lodforge_instances::trees::TreeFile::from_bytes(&b).ok()).map(|t| t.cells.values().flatten().filter_map(|r| t.common.plugins.get(usize::from(r.plugin)).map(|n| (n.to_ascii_lowercase(), r.form))).collect()).unwrap_or_default();
-        let iset = crate::runtime_dyn::impostor_set(p, impostor_root, &world.editor_id);
-        let impostor_fp = iset.as_ref().map(crate::runtime_dyn::impostor_fingerprint).unwrap_or_else(|| "none".into());
-        let impostors: HashMap<u32, u32> = iset.map(|s| s.base_index).unwrap_or_default();
-        // Copy id -> the child world it came from, the original reference and its base (the
-        // first entry of a copy id, as a search through the list would find it).
-        let mut copy_of: HashMap<u32, Vec<(u32, u32, u32)>> = HashMap::new();
-        for (cp, _) in w.child_copies {
-            copy_of.entry(cp.copy_id).or_default().push((cp.child_world, cp.ref_id, cp.placement.base));
-        }
-        let in_child_dynamic: HashSet<u32> = if in_child { w.dynamic.iter().filter(|d| !d.replace).map(|d| d.ref_id).collect() } else { HashSet::new() };
-        for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD != 0) {
-            let Some(b) = crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id).0 else { continue };
-            let dups = lodforge_dyndolod::childworld::parent_duplicates(&p.load_order, world, x, &c.bases, &matches);
-            let mut cf = DynFile::new(Common { world: x.editor_id.clone(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("parent_copies_of={}\nbounds={},{},{},{}\nimpostor_set={impostor_fp}", world.editor_id, b.0, b.1, b.2, b.3), token: crate::instances::build_token() });
-            let xr = names.split(x.form_id).map(|(n, l)| cf.form(n, l)).unwrap_or_default();
-            cf.header = DynHeader { world: xr, south_west: f.header.south_west, near_grid: near as u8, far_grid: far as u8, glow_multiple: GLOW_MULTIPLE, lod_world: world.editor_id.clone(), flags: 0 };
-            // (twins, city copies, trees with an impostor type, trees without a mesh or type,
-            // copies in child cells outside the bounds)
-            let mut counts = (0usize, 0usize, 0usize, 0usize, 0usize);
-            for l in w.lines {
-                let cell = cell_at(l.position);
-                let inside = cell.0 >= b.0 && cell.0 <= b.2 && cell.1 >= b.1 && cell.1 <= b.3;
-                if (!inside && !x.cells.contains_key(&cell)) || in_child_dynamic.contains(&l.ref_id) || l.columns[..3].iter().all(|c| c.is_empty()) {
-                    continue;
-                }
-                // Outside the bounds (a cell the child has beyond them) the runtime still draws the
-                // parent's own instances and impostors; only the levels merged into the parent's
-                // `.bto` (which the engine hides in the child's cells) need a copy.
-                // Instanced levels are cleared; the item stays (flag `parent_instanced`) even with none
-                // left, so the runtime knows the base: it shows the full model near the player and
-                // hides the parent's instances of the same `hash` meanwhile.
-                let mut columns = l.columns.clone();
-                let mut parent_instanced = false;
-                if !inside {
-                    let key = names.split(l.ref_id).map(|(n, lf)| (n.to_ascii_lowercase(), lf));
-                    // A tree the parent's `.trees.bin` draws: no LOD of its own here, but the item
-                    // (with its impostor type) lets the runtime treat it as a copy near the player.
-                    if key.as_ref().is_some_and(|k| parent_trees.contains(k)) {
-                        columns = Default::default();
-                        parent_instanced = true;
-                    }
-                    let bits = key.and_then(|k| inst.get(&k).copied()).unwrap_or(0);
-                    for (k, bit) in [(0, LRG_INST4), (1, LRG_INST8), (2, LRG_INST16)] {
-                        if bits & bit != 0 {
-                            columns[k].clear();
-                            parent_instanced = true;
-                        }
-                    }
-                    if !parent_instanced && columns[..3].iter().all(|c| c.is_empty()) {
-                        continue;
-                    }
-                    counts.4 += 1;
-                }
-                // The original: a parent reference, or for the city's own content copied into the
-                // parent, the child reference itself (hidden while its 3D is loaded, as any item).
-                let (orig, base_id) = if lodforge_dyndolod::childworld::is_copy(l.ref_id) {
-                    match copy_of.get(&l.ref_id).and_then(|v| v.iter().find(|(child, _, _)| *child == x.form_id)) {
-                        Some(&(_, ref_id, base)) => (ref_id, base),
-                        None => continue,
-                    }
-                } else {
-                    (l.ref_id, l.base)
-                };
-                let (Some((on, ol)), Some((bn, bl))) = (names.split(orig), names.split(base_id)) else { continue };
-                let twin = dups.get(&l.ref_id).and_then(|&t| names.split(t));
-                let base = c.bases.get(&base_id);
-                let first = if columns[0].ends_with(".nif") { columns[0].as_str() } else { "" };
-                let m = model_entry(&mut cf, first, &columns, false, base, w.variants.and_then(|v| v.get(&l.ref_id)));
-                let mut flags = GRID_NEAR | PARENT_COPY | INITIALLY_ENABLED;
-                let is_tree = base.is_some_and(lodforge_dyndolod::assign::is_tree);
-                if is_tree {
-                    flags |= TREE;
-                }
-                if world.large_ref_cells.contains_key(&l.ref_id) || x.large_ref_cells.contains_key(&orig) {
-                    flags |= LARGE;
-                }
-                if twin.is_some() {
-                    flags |= TWIN;
-                    counts.0 += 1;
-                }
-                if parent_instanced {
-                    flags |= PARENT_INSTANCED;
-                }
-                if orig != l.ref_id {
-                    counts.1 += 1;
-                }
-                let rot = l.rotation.map(|d| d.to_radians() as f32);
-                let rc = world.refs.get(&l.ref_id).or_else(|| x.refs.get(&orig)).and_then(|r| r.cell).map_or(cell_of(l.position), |(x, y)| (x as i16, y as i16));
-                let impostor = if is_tree { impostors.get(&base_id).map_or(0, |&t| t as u16 + 1) } else { 0 };
-                let it = cf.add(l.position, rot, l.scale, (on, ol), None, m, flags, rc, (bn, bl), twin);
-                it.impostor = impostor;
-                if is_tree && first.is_empty() {
-                    if impostor > 0 {
-                        counts.2 += 1;
-                    } else {
-                        counts.3 += 1;
-                    }
-                }
-            }
-            rep.child_copies_per_world.push((x.editor_id.clone(), cf.items(), counts.0, counts.1, counts.2, counts.3, counts.4));
-            if cf.items() == 0 {
-                continue;
-            }
-            cf.finish();
-            rep.models += cf.models.len();
-            let bytes = cf.to_bytes(opts)?;
-            let path = dir.join(cf.common.file_name(EXT));
-            std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
-            rep.files += 1;
-            rep.bytes += bytes.len();
-        }
+        write_parent_copies(q, w, f.header.south_west, &inst, in_child, g, &matches, &dir, &mut rep)?;
         if f.items() == 0 && f.large.is_empty() && f.underside.is_none() && f.resets.is_empty() && f.migration.is_empty() {
             continue;
         }
@@ -487,6 +241,338 @@ pub fn write(p: &Profile, c: &Config, worlds: &[DynWorld<'_>], all_worlds: &[Wor
     }
     crate::instances::write_build_txt(out)?;
     Ok(rep)
+}
+
+/// The file of `world` with its header.
+fn new_file(q: &WriteParams<'_>, world: &Worldspace, g: Grids) -> DynFile {
+    let WriteParams { p, all_worlds, names, flags: wf, .. } = *q;
+    let Grids { near, far, .. } = g;
+    let mut f = DynFile::new(Common { world: world.editor_id.clone(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("near_grid={near}\nfar_grid={far}"), token: crate::instances::build_token() });
+    let sw = crate::dyndolod_build::south_west(p, &world.editor_id);
+    let world_ref = names.split(world.form_id).map(|(n, l)| f.form(n, l)).unwrap_or_default();
+    let lod_world = if world.parent_flags & PARENT_USE_LOD != 0 { world.parent.and_then(|pid| all_worlds.iter().find(|x| x.form_id == pid)).map_or(world.editor_id.clone(), |x| x.editor_id.clone()) } else { world.editor_id.clone() };
+    f.header = DynHeader { world: world_ref, south_west: (sw.0 as i16, sw.1 as i16), near_grid: near as u8, far_grid: far as u8, glow_multiple: GLOW_MULTIPLE, lod_world, flags: if wf.large_refs_instanced { HDR_LARGE_REFS_INSTANCED } else { 0 } };
+    f
+}
+
+/// The dynamic LOD items of a worldspace (with the originals a replacing item disables); the
+/// load-order form ids of the references that got one.
+fn add_dynamic_items(q: &WriteParams<'_>, w: &DynWorld<'_>, in_child: bool, f: &mut DynFile, rep: &mut Report) -> HashSet<u32> {
+    let WriteParams { c, names, .. } = *q;
+    let world = w.world;
+    let mut dyn_ids = HashSet::new();
+    for d in w.dynamic {
+        let Some(r) = world.refs.get(&d.ref_id) else { continue };
+        let (Some((on, ol)), Some((bn, bl))) = (names.split(d.ref_id), names.split(d.base)) else {
+            rep.unnamed += 1;
+            continue;
+        };
+        dyn_ids.insert(d.ref_id);
+        let full = d.replace || matches!(d.grid, Grid::NearFull | Grid::FarFull | Grid::NeverFadeFull);
+        let model = model_entry(f, &d.model, &d.columns, full, c.bases.get(&d.base), None);
+        let mf = f.models[model as usize].flags;
+        let mut flags = grid_flags(d.grid, d.large);
+        for (on_, bit) in [(d.large, LARGE), (d.enable_parent != 0 && d.opposite_parent, OPPOSITE), (d.initially_enabled, INITIALLY_ENABLED), (d.replace, REPLACE), (d.persistent, PERSISTENT), (full, FULL), (mf & MODEL_ANIMATED != 0, ANIMATED), (mf & MODEL_GLOW != 0, GLOW), (in_child && !d.replace, IN_CHILD_WORLDS)] {
+            if on_ {
+                flags |= bit;
+            }
+        }
+        if c.bases.get(&d.base).is_some_and(|b| &b.signature == b"DOOR") {
+            flags |= DOOR;
+        }
+        flags |= glow_level(&d.model) << GLOW_LEVEL_SHIFT;
+        if world.parent.is_some() {
+            flags |= FROM_CHILD_WORLD;
+        }
+        let parent = if d.enable_parent != 0 { names.split(d.enable_parent) } else { None };
+        // The direct parent too when the chain has more links (a script can toggle a middle one).
+        let direct = if d.enable_parent != 0 && r.enable_parent && r.enable_parent_id != d.enable_parent { names.split(r.enable_parent_id) } else { None };
+        if direct.is_some() && r.enable_parent_flags & 1 != 0 {
+            flags |= DIRECT_OPPOSITE;
+        }
+        let cell = r.cell.map_or_else(|| cell_of(r.position), |(x, y)| (x as i16, y as i16));
+        f.add(r.position, r.rotation, if r.has_scale { r.scale } else { 1.0 }, (on, ol), parent, model, flags, cell, (bn, bl), direct);
+        if direct.is_some() {
+            rep.direct_parents += 1;
+        }
+        if d.replace {
+            let o = f.form(on, ol);
+            f.disabled.push(o);
+        }
+        rep.items += 1;
+    }
+    dyn_ids
+}
+
+/// Seasonal models: the DMDL entry each original uses in a season where it changes.
+fn add_seasonal_models(q: &WriteParams<'_>, w: &DynWorld<'_>, f: &mut DynFile) {
+    let WriteParams { c, names, .. } = *q;
+    for (code, map) in w.seasonal {
+        let mut v = Vec::new();
+        for d in w.dynamic {
+            let Some((b2, m2)) = map.get(&d.ref_id) else { continue };
+            if *b2 == d.base && m2.eq_ignore_ascii_case(&d.model) {
+                continue;
+            }
+            let Some((on, ol)) = names.split(d.ref_id) else { continue };
+            let full = d.replace || matches!(d.grid, Grid::NearFull | Grid::FarFull | Grid::NeverFadeFull);
+            let m = model_entry(f, m2, &Default::default(), full, c.bases.get(b2), None);
+            v.push((f.form(on, ol), m));
+        }
+        if !v.is_empty() {
+            f.seasons.push((code.to_string(), v));
+        }
+    }
+}
+
+/// Child-world copies: drawn while their cell is attached in this world.
+fn add_child_copies(q: &WriteParams<'_>, w: &DynWorld<'_>, f: &mut DynFile, rep: &mut Report) {
+    let WriteParams { c, names, .. } = *q;
+    for (cp, model) in w.child_copies {
+        let pl = &cp.placement;
+        let (Some((on, ol)), Some((bn, bl))) = (names.split(cp.ref_id), names.split(pl.base)) else {
+            rep.unnamed += 1;
+            continue;
+        };
+        let full = cp.full_model;
+        let m = model_entry(f, if full { c.bases.get(&pl.base).map_or(model.as_str(), |b| b.model.as_str()) } else { model }, &Default::default(), full, c.bases.get(&pl.base), None);
+        let mut flags = GRID_NEAR | CHILD_COPY | INITIALLY_ENABLED;
+        if cp.large {
+            flags |= LARGE;
+        }
+        if full {
+            flags |= FULL;
+        }
+        f.add(pl.position, pl.rotation, if pl.has_scale { pl.scale } else { 1.0 }, (on, ol), None, m, flags, cell_of(pl.position), (bn, bl), None);
+        rep.copies += 1;
+    }
+}
+
+/// The reset and base lists, the child worldspaces and the terrain underside of a worldspace.
+fn add_lists(q: &WriteParams<'_>, w: &DynWorld<'_>, height: f32, f: &mut DynFile) {
+    let WriteParams { c, all_worlds, undersides, names, .. } = *q;
+    let world = w.world;
+    // Persistent Is Full LOD references whose LOD this build provides: the runtime clears the
+    // flag (DynDOLOD does it with plugin overrides) and resets them.
+    let mut lod_refs: Vec<u32> = w.lod_refs.to_vec();
+    lod_refs.extend(w.dynamic.iter().filter(|d| !d.replace).map(|d| d.ref_id));
+    for id in lodforge_dyndolod::largerefs::revert_refs(world, &lod_refs) {
+        if let Some((n, l)) = names.split(id) {
+            let r = f.form(n, l);
+            f.resets.push(r);
+        }
+    }
+    let mut bases: Vec<u32> = w.lod_bases.iter().copied().filter(|b| c.bases.get(b).is_some_and(|b| b.flags & 0x8000 == 0)).collect();
+    bases.sort_unstable();
+    for b in bases {
+        if let Some((n, l)) = names.split(b) {
+            let r = f.form(n, l);
+            f.bases.push(r);
+        }
+    }
+    for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id)) {
+        let Some((n, l)) = names.split(x.form_id) else { continue };
+        let (bounds, _) = crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id);
+        let mut flags = if x.parent_flags & PARENT_USE_LOD != 0 { CHILD_USES_PARENT_LOD } else { 0 };
+        if x.parent_flags & PARENT_USE_LAND != 0 {
+            flags |= CHILD_USES_PARENT_LAND;
+        }
+        if bounds.is_some() {
+            flags |= CHILD_HAS_BOUNDS;
+        }
+        let b = bounds.map_or([0; 4], |b| [b.0 as i16, b.1 as i16, b.2 as i16, b.3 as i16]);
+        let wr = f.form(n, l);
+        f.child_worlds.push(ChildWorld { world: wr, flags, bounds: b, editor_id: x.editor_id.clone() });
+    }
+    if undersides.contains(&world.editor_id) {
+        let e = &world.editor_id;
+        let mut list = vec![world.form_id];
+        list.extend(all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LAND != 0).map(|x| x.form_id));
+        let worlds_ = list.into_iter().filter_map(|id| names.split(id)).map(|(n, l)| (n.to_string(), l)).collect::<Vec<_>>();
+        let worlds_ = worlds_.into_iter().map(|(n, l)| f.form(&n, l)).collect();
+        f.underside = Some(Underside { model: format!("meshes\\terrain\\{e}\\{e}_underside.nif").to_ascii_lowercase(), height, worlds: worlds_ });
+    }
+}
+
+/// The large references of a worldspace and where their LOD lives: `inst` are the levels
+/// instanced in its statics file ([`instanced`]), `dyn_ids` the references with a dynamic item.
+fn add_large_refs(q: &WriteParams<'_>, w: &DynWorld<'_>, inst: &HashMap<(String, u32), u16>, dyn_ids: &HashSet<u32>, f: &mut DynFile, rep: &mut Report) {
+    let WriteParams { c, names, .. } = *q;
+    let world = w.world;
+    let mut large: Vec<(&u32, &(i32, i32))> = world.large_ref_cells.iter().collect();
+    large.sort();
+    for (&id, &cell) in large {
+        let Some(r) = world.refs.get(&id) else { continue };
+        let Some((n, l)) = names.split(id) else { continue };
+        let i = inst.get(&(n.to_ascii_lowercase(), l)).copied().unwrap_or(0);
+        let cols = w.large_columns.and_then(|m| m.get(&id)).copied().unwrap_or(0);
+        // A level is merged when the export has a column there and it was not instanced.
+        let mut lod = i | (cols & !(i >> 3) & 7);
+        if dyn_ids.contains(&id) {
+            lod |= LRG_DYN;
+        }
+        if r.is_persistent() {
+            lod |= LRG_PERSISTENT;
+        }
+        if r.flags & crate::profile::REF_INITIALLY_DISABLED != 0 || r.enable_parent {
+            lod |= LRG_DISABLED;
+        }
+        if i != 0 {
+            rep.large_instanced += 1;
+        } else if lod & 7 != 0 {
+            rep.large_merged += 1;
+        }
+        let base = c.bases.get(&r.base);
+        let bounds = base.map_or([r.position[0], r.position[1], r.position[2], r.position[0], r.position[1], r.position[2]], |b| world_bounds(b.bounds, r.position, r.rotation, if r.has_scale { r.scale } else { 1.0 }));
+        let reference = f.form(n, l);
+        f.large.entry((cell.0 as i16, cell.1 as i16)).or_default().push(LargeRef { reference, lod, bounds });
+        rep.large += 1;
+    }
+}
+
+/// DynDOLOD's large-reference workaround: the persistent large references its markers toggle
+/// (`[Markers]`), in this world and its child worlds with their own LOD.
+fn add_migration(q: &WriteParams<'_>, world: &Worldspace, f: &mut DynFile) {
+    let WriteParams { p, c, all_worlds, names, .. } = *q;
+    let mut ids: Vec<u32> = lodforge_dyndolod::largerefs::marker_cells(&p.load_order, world, &c.bases).into_iter().flat_map(|m| m.persistent).collect();
+    for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD == 0) {
+        if crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id).0.is_some() {
+            ids.extend(lodforge_dyndolod::largerefs::marker_cells(&p.load_order, x, &c.bases).into_iter().flat_map(|m| m.persistent));
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        if let Some((n, l)) = names.split(id) {
+            let r = f.form(n, l);
+            f.migration.push(r);
+        }
+    }
+}
+
+/// Parent copies for the child worldspaces that use this world's LOD (walled cities): one file
+/// per child worldspace with bounds, holding the parent's export lines inside them.
+/// Billboard trees there are in no `.trees.bin` (they stay in the parent's `.bto`): their
+/// items carry the impostor type of their base.
+#[allow(clippy::too_many_arguments)]
+fn write_parent_copies(q: &WriteParams<'_>, w: &DynWorld<'_>, south_west: (i16, i16), inst: &HashMap<(String, u32), u16>, in_child: bool, g: Grids, matches: &HashMap<(String, u32), Vec<(String, u32)>>, dir: &Path, rep: &mut Report) -> Result<()> {
+    let WriteParams { p, c, all_worlds, names, opts, impostor_root, .. } = *q;
+    let Grids { near, far, .. } = g;
+    let world = w.world;
+    // The parent's trees drawn as impostors (`.trees.bin`, default season).
+    let parent_trees: HashSet<(String, u32)> = std::fs::read(dir.join(format!("{}.trees.bin", world.editor_id))).ok().and_then(|b| lodforge_instances::trees::TreeFile::from_bytes(&b).ok()).map(|t| t.cells.values().flatten().filter_map(|r| t.common.plugins.get(usize::from(r.plugin)).map(|n| (n.to_ascii_lowercase(), r.form))).collect()).unwrap_or_default();
+    let iset = crate::runtime_dyn::impostor_set(p, impostor_root, &world.editor_id);
+    let impostor_fp = iset.as_ref().map(crate::runtime_dyn::impostor_fingerprint).unwrap_or_else(|| "none".into());
+    let impostors: HashMap<u32, u32> = iset.map(|s| s.base_index).unwrap_or_default();
+    // Copy id -> the child world it came from, the original reference and its base (the
+    // first entry of a copy id, as a search through the list would find it).
+    let mut copy_of: HashMap<u32, Vec<(u32, u32, u32)>> = HashMap::new();
+    for (cp, _) in w.child_copies {
+        copy_of.entry(cp.copy_id).or_default().push((cp.child_world, cp.ref_id, cp.placement.base));
+    }
+    let in_child_dynamic: HashSet<u32> = if in_child { w.dynamic.iter().filter(|d| !d.replace).map(|d| d.ref_id).collect() } else { HashSet::new() };
+    for x in all_worlds.iter().filter(|x| x.parent == Some(world.form_id) && x.parent_flags & PARENT_USE_LOD != 0) {
+        let Some(b) = crate::dyndolod_build::child_config(c, &x.editor_id, &world.editor_id).0 else { continue };
+        let dups = lodforge_dyndolod::childworld::parent_duplicates(&p.load_order, world, x, &c.bases, &matches);
+        let mut cf = DynFile::new(Common { world: x.editor_id.clone(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("parent_copies_of={}\nbounds={},{},{},{}\nimpostor_set={impostor_fp}", world.editor_id, b.0, b.1, b.2, b.3), token: crate::instances::build_token() });
+        let xr = names.split(x.form_id).map(|(n, l)| cf.form(n, l)).unwrap_or_default();
+        cf.header = DynHeader { world: xr, south_west, near_grid: near as u8, far_grid: far as u8, glow_multiple: GLOW_MULTIPLE, lod_world: world.editor_id.clone(), flags: 0 };
+        // (twins, city copies, trees with an impostor type, trees without a mesh or type,
+        // copies in child cells outside the bounds)
+        let mut counts = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for l in w.lines {
+            let cell = cell_at(l.position);
+            let inside = cell.0 >= b.0 && cell.0 <= b.2 && cell.1 >= b.1 && cell.1 <= b.3;
+            if (!inside && !x.cells.contains_key(&cell)) || in_child_dynamic.contains(&l.ref_id) || l.columns[..3].iter().all(|c| c.is_empty()) {
+                continue;
+            }
+            // Outside the bounds (a cell the child has beyond them) the runtime still draws the
+            // parent's own instances and impostors; only the levels merged into the parent's
+            // `.bto` (which the engine hides in the child's cells) need a copy.
+            // Instanced levels are cleared; the item stays (flag `parent_instanced`) even with none
+            // left, so the runtime knows the base: it shows the full model near the player and
+            // hides the parent's instances of the same `hash` meanwhile.
+            let mut columns = l.columns.clone();
+            let mut parent_instanced = false;
+            if !inside {
+                let key = names.split(l.ref_id).map(|(n, lf)| (n.to_ascii_lowercase(), lf));
+                // A tree the parent's `.trees.bin` draws: no LOD of its own here, but the item
+                // (with its impostor type) lets the runtime treat it as a copy near the player.
+                if key.as_ref().is_some_and(|k| parent_trees.contains(k)) {
+                    columns = Default::default();
+                    parent_instanced = true;
+                }
+                let bits = key.and_then(|k| inst.get(&k).copied()).unwrap_or(0);
+                for (k, bit) in [(0, LRG_INST4), (1, LRG_INST8), (2, LRG_INST16)] {
+                    if bits & bit != 0 {
+                        columns[k].clear();
+                        parent_instanced = true;
+                    }
+                }
+                if !parent_instanced && columns[..3].iter().all(|c| c.is_empty()) {
+                    continue;
+                }
+                counts.4 += 1;
+            }
+            // The original: a parent reference, or for the city's own content copied into the
+            // parent, the child reference itself (hidden while its 3D is loaded, as any item).
+            let (orig, base_id) = if lodforge_dyndolod::childworld::is_copy(l.ref_id) {
+                match copy_of.get(&l.ref_id).and_then(|v| v.iter().find(|(child, _, _)| *child == x.form_id)) {
+                    Some(&(_, ref_id, base)) => (ref_id, base),
+                    None => continue,
+                }
+            } else {
+                (l.ref_id, l.base)
+            };
+            let (Some((on, ol)), Some((bn, bl))) = (names.split(orig), names.split(base_id)) else { continue };
+            let twin = dups.get(&l.ref_id).and_then(|&t| names.split(t));
+            let base = c.bases.get(&base_id);
+            let first = if columns[0].ends_with(".nif") { columns[0].as_str() } else { "" };
+            let m = model_entry(&mut cf, first, &columns, false, base, w.variants.and_then(|v| v.get(&l.ref_id)));
+            let mut flags = GRID_NEAR | PARENT_COPY | INITIALLY_ENABLED;
+            let is_tree = base.is_some_and(lodforge_dyndolod::assign::is_tree);
+            if is_tree {
+                flags |= TREE;
+            }
+            if world.large_ref_cells.contains_key(&l.ref_id) || x.large_ref_cells.contains_key(&orig) {
+                flags |= LARGE;
+            }
+            if twin.is_some() {
+                flags |= TWIN;
+                counts.0 += 1;
+            }
+            if parent_instanced {
+                flags |= PARENT_INSTANCED;
+            }
+            if orig != l.ref_id {
+                counts.1 += 1;
+            }
+            let rot = l.rotation.map(|d| d.to_radians() as f32);
+            let rc = world.refs.get(&l.ref_id).or_else(|| x.refs.get(&orig)).and_then(|r| r.cell).map_or(cell_of(l.position), |(x, y)| (x as i16, y as i16));
+            let impostor = if is_tree { impostors.get(&base_id).map_or(0, |&t| t as u16 + 1) } else { 0 };
+            let it = cf.add(l.position, rot, l.scale, (on, ol), None, m, flags, rc, (bn, bl), twin);
+            it.impostor = impostor;
+            if is_tree && first.is_empty() {
+                if impostor > 0 {
+                    counts.2 += 1;
+                } else {
+                    counts.3 += 1;
+                }
+            }
+        }
+        rep.child_copies_per_world.push((x.editor_id.clone(), cf.items(), counts.0, counts.1, counts.2, counts.3, counts.4));
+        if cf.items() == 0 {
+            continue;
+        }
+        cf.finish();
+        rep.models += cf.models.len();
+        let bytes = cf.to_bytes(opts)?;
+        let path = dir.join(cf.common.file_name(EXT));
+        std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+        rep.files += 1;
+        rep.bytes += bytes.len();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

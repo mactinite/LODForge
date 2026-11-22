@@ -12,20 +12,24 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use lodforge_nif::parse;
 
 use crate::btr::{Btr, file_name};
+use crate::geometry::{block_origin, rasterize_triangle};
 use crate::input::{CELL_STEPS, GRID, STEP_UNITS, TerrainCell, TerrainInput};
+use crate::once_map::OnceMap;
 use crate::settings::LEVELS;
 
 /// Cells per block: a block is the LOD4 quad a cell lies in.
 const BLOCK: i32 = 4;
 /// Barycentric tolerance, in grid units, so that points on a shared edge count as inside.
 const EPS: f64 = 1e-6;
+/// Doubled area, in grid units, below which a triangle covers no grid point.
+const MIN_AREA: f64 = 1e-9;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FillReport {
@@ -79,14 +83,6 @@ impl FillReport {
     }
 }
 
-/// South-west cell of the level-`level` lattice quad holding `cell`.
-fn quad_of(cell: (i32, i32), sw: (i32, i32), level: i32) -> (i32, i32) {
-    (
-        sw.0 + (cell.0 - sw.0).div_euclid(level) * level,
-        sw.1 + (cell.1 - sw.1).div_euclid(level) * level,
-    )
-}
-
 /// Fills every cell without LAND inside the `input.max_level` quads that intersect the exported
 /// cells. `has_land(cell)` says whether the load order has a LAND record for the cell; `read(path)`
 /// gives a Data-relative file's bytes (`meshes\terrain\<World>\<World>.<L>.<x>.<y>.btr`), the
@@ -106,7 +102,7 @@ pub fn from_lod_meshes(
             for cx in qx..qx + top {
                 if !has_land((cx, cy)) {
                     blocks
-                        .entry(quad_of((cx, cy), sw, BLOCK))
+                        .entry(block_origin((cx, cy), sw, BLOCK))
                         .or_default()
                         .push((cx, cy));
                 }
@@ -121,7 +117,7 @@ pub fn from_lod_meshes(
     let default_land = input.default_land;
     let mut blocks: Vec<_> = blocks.into_iter().collect();
     blocks.sort_by_key(|(b, _)| (b.1, b.0));
-    let coarse = CoarseMeshes { world: &world, read, meshes: Mutex::new(HashMap::new()), unreadable: AtomicUsize::new(0) };
+    let coarse = CoarseMeshes { world: &world, read, meshes: OnceMap::new(), unreadable: AtomicUsize::new(0) };
     let results: Vec<BlockResult> = blocks
         .par_iter()
         .map(|(block, cells)| fill_block(&world, sw, *block, cells, &levels, default_land, read, &coarse))
@@ -184,24 +180,23 @@ fn mesh_path(world: &str, level: i32, q: (i32, i32)) -> String {
 struct CoarseMeshes<'a> {
     world: &'a str,
     read: &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync),
-    #[allow(clippy::type_complexity)]
-    meshes: Mutex<HashMap<(i32, i32, i32), Arc<OnceLock<Option<Btr>>>>>,
+    meshes: OnceMap<(i32, i32, i32), Arc<Option<Btr>>>,
     /// Files that exist but are not laid out like a BTR, each counted once.
     unreadable: AtomicUsize,
 }
 
 impl CoarseMeshes<'_> {
-    fn get(&self, level: i32, q: (i32, i32)) -> Arc<OnceLock<Option<Btr>>> {
-        let slot = self.meshes.lock().unwrap().entry((level, q.0, q.1)).or_default().clone();
-        slot.get_or_init(|| {
-            let bytes = (self.read)(&mesh_path(self.world, level, q))?;
-            let btr = parse(&bytes).ok().and_then(|nif| Btr::from_nif(&nif));
-            if btr.is_none() {
-                self.unreadable.fetch_add(1, Ordering::Relaxed);
-            }
-            btr
-        });
-        slot
+    fn get(&self, level: i32, q: (i32, i32)) -> Arc<Option<Btr>> {
+        self.meshes.get_or_init(&(level, q.0, q.1), || {
+            Arc::new((|| {
+                let bytes = (self.read)(&mesh_path(self.world, level, q))?;
+                let btr = parse(&bytes).ok().and_then(|nif| Btr::from_nif(&nif));
+                if btr.is_none() {
+                    self.unreadable.fetch_add(1, Ordering::Relaxed);
+                }
+                btr
+            })())
+        })
     }
 }
 
@@ -221,11 +216,11 @@ fn fill_block(
     let (x0, y0) = (block.0 * CELL_STEPS, block.1 * CELL_STEPS);
     let mut unreadable = 0;
     for &level in levels {
-        let q = quad_of(block, sw, level);
+        let q = block_origin(block, sw, level);
         let (own, shared);
         let btr: &Btr = if level > BLOCK {
             shared = coarse.get(level, q);
-            match shared.get().and_then(Option::as_ref) {
+            match shared.as_ref() {
                 Some(b) => b,
                 None => continue,
             }
@@ -294,11 +289,7 @@ pub(crate) fn rasterize(
             p[2] as f64 * scale + btr.z_shift as f64,
         )
     };
-    let (xmin, ymin) = (origin.0 as f64, origin.1 as f64);
-    let (xmax, ymax) = (
-        (origin.0 + n as i32 - 1) as f64,
-        (origin.1 + n as i32 - 1) as f64,
-    );
+    let window = (origin, (origin.0 + n as i32 - 1, origin.1 + n as i32 - 1));
     let mut out = vec![None; n * n];
     let pos = &btr.land.positions;
     for t in &btr.land.triangles {
@@ -310,28 +301,14 @@ pub(crate) fn rasterize(
             continue;
         };
         let (a, b, c) = (to_grid(pa), to_grid(pb), to_grid(pc));
-        let d = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-        if d.abs() < 1e-9 {
-            continue; // skirt or degenerate: no area on the ground
-        }
-        let bx0 = a.0.min(b.0).min(c.0).max(xmin).ceil() as i32;
-        let bx1 = a.0.max(b.0).max(c.0).min(xmax).floor() as i32;
-        let by0 = a.1.min(b.1).min(c.1).max(ymin).ceil() as i32;
-        let by1 = a.1.max(b.1).max(c.1).min(ymax).floor() as i32;
-        for gy in by0..=by1 {
-            for gx in bx0..=bx1 {
-                let (px, py) = (gx as f64, gy as f64);
-                let l0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / d;
-                let l1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / d;
-                let l2 = 1.0 - l0 - l1;
-                if l0 >= -EPS && l1 >= -EPS && l2 >= -EPS {
-                    let i = (gy - origin.1) as usize * n + (gx - origin.0) as usize;
-                    if out[i].is_none() {
-                        out[i] = Some((l0 * a.2 + l1 * b.2 + l2 * c.2) as f32);
-                    }
-                }
+        // A skirt or a degenerate triangle has no area on the ground; the first triangle over a
+        // point keeps it.
+        rasterize_triangle((a.0, a.1), (b.0, b.1), (c.0, c.1), window, EPS, MIN_AREA, |gx, gy, [l0, l1, l2]| {
+            let i = (gy - origin.1) as usize * n + (gx - origin.0) as usize;
+            if out[i].is_none() {
+                out[i] = Some((l0 * a.2 + l1 * b.2 + l2 * c.2) as f32);
             }
-        }
+        });
     }
     out
 }

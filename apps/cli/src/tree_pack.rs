@@ -271,22 +271,33 @@ pub fn build_statics(p: &Profile, out: &Path, s: &Settings, write: WriteOptions)
     Ok(rep)
 }
 
-/// A mesh pack of `models` (with their shapes' resolved diffuse/normal in part order; an empty
-/// list resolves the textures the model names) written to `out` as `file_name` with pages under
-/// `page_base`. Returns the report and model -> pack mesh.
-pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &Settings, write: WriteOptions, page_base: &str, file_name: &str, load: &dyn Fn(&str) -> Option<lodforge_objlod::mesh::LodMesh>) -> Result<(Report, HashMap<String, u32>)> {
-    let dir = crate::instances::out_dir(out);
-    std::fs::create_dir_all(&dir)?;
-    let mut rep = Report { models: models.len(), ..Default::default() };
+/// One part of a pack model with its atlas tile key and LOD material class.
+struct Part {
+    part: lodforge_objlod::mesh::MeshPart,
+    key: String,
+    class: u8,
+    whiten: bool,
+    /// Drawn on a draw page with this snow material (snow-class parts of baked models).
+    snow: Option<lodforge_instances::statics::Snow>,
+}
+
+/// A pack model's parts: (pack key, model, parts).
+type LoadedModel = (String, String, Vec<Part>);
+
+/// Where and how a pack is made.
+#[derive(Clone, Copy)]
+struct PackCtx<'a> {
+    p: &'a Profile,
+    out: &'a Path,
+    s: &'a Settings,
+    page_base: &'a str,
+}
+
+/// Loads the pack models: every part with a texture gets its tile key and class (tiled UVs
+/// re-cut into one repeat). Returns the models and the tile size per (class, tile key).
+fn load_parts(cx: &PackCtx<'_>, models: &BTreeMap<String, PackModel>, load: &dyn Fn(&str) -> Option<lodforge_objlod::mesh::LodMesh>, rep: &mut Report) -> (Vec<LoadedModel>, BTreeMap<(u8, String), (u32, u32)>) {
+    let PackCtx { p, s, .. } = *cx;
     let mut textures = crate::instances::TextureIndex::default();
-    struct Part {
-        part: lodforge_objlod::mesh::MeshPart,
-        key: String,
-        class: u8,
-        whiten: bool,
-        /// Drawn on a draw page with this snow material (snow-class parts of baked models).
-        snow: Option<lodforge_instances::statics::Snow>,
-    }
     let mut loaded: Vec<(String, String, Vec<Part>)> = Vec::new();
     let mut sizes: BTreeMap<(u8, String), (u32, u32)> = BTreeMap::new();
     let t_load = Instant::now();
@@ -381,12 +392,15 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
         slow.sort_by(|a, b| b.0.total_cmp(&a.0));
         eprintln!("  pack: {} models loaded in {:.1} s; slowest: {:?}", models.len(), t_load.elapsed().as_secs_f64(), &slow[..slow.len().min(8)]);
     }
-    rep.textures = sizes.len();
-    // Atlas: the object LOD planner and renderer, largest tiles first; one page family per LOD
-    // material class (`<stem>[_Snow|_SnowHD|_Ash|_AshHD]_Alpha[NN].dds`).
+    (loaded, sizes)
+}
+
+/// Lays the tiles out on atlas pages (one page family per LOD material class), renders and
+/// writes the pages and adds them to `pack`. Returns (class, texture key) -> (pack page, tile).
+fn build_pages(cx: &PackCtx<'_>, loaded: &[LoadedModel], sizes: &BTreeMap<(u8, String), (u32, u32)>, pack: &mut MeshPack, rep: &mut Report) -> Result<HashMap<(u8, String), (u16, lodforge_objlod::atlas_build::AtlasEntry)>> {
+    let PackCtx { p, out, s, page_base } = *cx;
     let gpu = lodforge_gpu::Gpu::shared()?;
     let formats = crate::object_atlas::Formats { diffuse: crate::object_atlas::Encoding::Bc7, alpha_diffuse: crate::object_atlas::Encoding::Bc7, normal: crate::object_atlas::Encoding::Bc7, mips: u32::MAX, alpha_fill: true };
-    let mut pack = MeshPack { common: Common { world: String::new(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("tile_cap={}\npage={}\nalpha_threshold={ALPHA_THRESHOLD}", s.tile_cap, s.page), token: crate::instances::build_token() }, ..Default::default() };
     // (class, texture key) -> (pack page, tile).
     let mut entry: HashMap<(u8, String), (u16, lodforge_objlod::atlas_build::AtlasEntry)> = HashMap::new();
     let classes: std::collections::BTreeSet<u8> = sizes.keys().map(|(c, _)| *c).collect();
@@ -395,7 +409,7 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
     // groups are packed whole onto page sets: a material's textures share a page instead of
     // spreading over several.
     let mut tex_snow: HashMap<(u8, String), HashMap<String, usize>> = HashMap::new();
-    for (_, _, parts) in &loaded {
+    for (_, _, parts) in loaded {
         for p in parts {
             *tex_snow.entry((p.class, p.key.clone())).or_default().entry(p.snow.map(|s| s.key()).unwrap_or_default()).or_default() += p.part.triangles.len().max(1);
         }
@@ -467,6 +481,12 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
         }
         }
     }
+    Ok(entry)
+}
+
+/// Merges each model's parts into one pack mesh with atlas UVs (snow parts on draw pages with
+/// their base's snow material). Returns pack key -> pack mesh.
+fn build_meshes(loaded: Vec<LoadedModel>, entry: &HashMap<(u8, String), (u16, lodforge_objlod::atlas_build::AtlasEntry)>, pack: &mut MeshPack, rep: &mut Report) -> HashMap<String, u32> {
     let mut mesh_of: HashMap<String, u32> = HashMap::new();
     // (atlas page, snow material) -> draw page: the atlas page again (same textures) whose proxy
     // gets the snow material.
@@ -528,6 +548,24 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
             mesh_of.insert(key, pack.add_mesh(input));
         }
     }
+    mesh_of
+}
+
+/// A mesh pack of `models` (with their shapes' resolved diffuse/normal in part order; an empty
+/// list resolves the textures the model names) written to `out` as `file_name` with pages under
+/// `page_base`. Returns the report and model -> pack mesh.
+pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &Settings, write: WriteOptions, page_base: &str, file_name: &str, load: &dyn Fn(&str) -> Option<lodforge_objlod::mesh::LodMesh>) -> Result<(Report, HashMap<String, u32>)> {
+    let dir = crate::instances::out_dir(out);
+    std::fs::create_dir_all(&dir)?;
+    let mut rep = Report { models: models.len(), ..Default::default() };
+    let cx = PackCtx { p, out, s, page_base };
+    let (loaded, sizes) = load_parts(&cx, models, load, &mut rep);
+    rep.textures = sizes.len();
+    // Atlas: the object LOD planner and renderer, largest tiles first; one page family per LOD
+    // material class (`<stem>[_Snow|_SnowHD|_Ash|_AshHD]_Alpha[NN].dds`).
+    let mut pack = MeshPack { common: Common { world: String::new(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("tile_cap={}\npage={}\nalpha_threshold={ALPHA_THRESHOLD}", s.tile_cap, s.page), token: crate::instances::build_token() }, ..Default::default() };
+    let entry = build_pages(&cx, &loaded, &sizes, &mut pack, &mut rep)?;
+    let mesh_of = build_meshes(loaded, &entry, &mut pack, &mut rep);
     rep.meshes = pack.meshes.len();
     rep.vertices = pack.vertices.len();
     rep.triangles = pack.meshes.iter().map(|m| m.triangles as usize).sum();

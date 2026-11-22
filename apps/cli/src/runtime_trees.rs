@@ -29,11 +29,13 @@ pub struct Args {
     pub worlds: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     pub seasons: Vec<String>,
-    /// Rule preset of the build the output came from (default Medium, as `build`).
-    #[arg(long, default_value = "Medium")]
-    pub preset: String,
-    #[arg(long, default_value = "Low")]
-    pub child_parent: String,
+    /// Rule preset of the build the output came from (default: the one its `Build.txt` records,
+    /// else Medium, as `build`).
+    #[arg(long)]
+    pub preset: Option<String>,
+    /// "Child > parent" setting of that build (default: the one its `Build.txt` records, else Low).
+    #[arg(long)]
+    pub child_parent: Option<String>,
     /// zstd level for the sections (0 = uncompressed).
     #[arg(long, default_value_t = 3)]
     pub zstd: i32,
@@ -87,8 +89,17 @@ pub fn run(a: &Args) -> Result<()> {
         a.worlds.clone()
     };
     let dir = a.profile.dyndolod_config_dir();
-    let mut c = crate::dyndolod_build::Config::load(&p, &dir, &a.preset, false)?;
-    c.ultra = true;
+    // The configuration the output was built with (its `Build.txt`; the defaults for an output
+    // that records none), with what the command line names; the trees are always in the export.
+    let mut settings = crate::dyndolod_build::BuildSettings::of_output(if has_build_txt(&out) { &out } else { &a.data });
+    if let Some(preset) = &a.preset {
+        settings.preset = preset.clone();
+    }
+    if let Some(child_parent) = &a.child_parent {
+        settings.child_parent = child_parent.clone();
+    }
+    settings.ultra = true;
+    let c = crate::dyndolod_build::Config::for_build(&p, &dir, &settings)?;
     let all = lodforge_esp::scan_worldspaces(&p.load_order)?;
     let seasons: Vec<lodforge_seasons::Season> = a.seasons.iter().filter_map(|s| crate::object_export::season_from_code(s)).collect();
     let names = crate::instances::FormNames::new(&p);
@@ -114,7 +125,7 @@ pub fn run(a: &Args) -> Result<()> {
         };
         let h = crate::dyndolod_build::header(&p, &c, ws, "", &a.profile.game_dir().join("Data"), "");
         let we = crate::dyndolod_build::with_resolver(&p, &c, |r| -> Result<_> {
-            let copies = crate::child_copies::for_world(&p, &c, r, &all, ws, &a.child_parent);
+            let copies = crate::child_copies::for_world(&p, &c, r, &all, ws, &settings.child_parent);
             crate::dyndolod_build::export_world(&p, &c, r, ws, &seasons, &h, &copies)
         })?;
         let set = if a.bake {

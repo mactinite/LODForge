@@ -4,6 +4,7 @@
 //! From a loaded scene and the viewing choices (levels, layers, shading, camera) to the draw
 //! list of one frame; shared by the window and the headless renderer.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,8 @@ use crate::lodselect::{self, LodDistances, LodMode};
 use crate::mesh::{FileKind, ShapeKind};
 use crate::pick::Hit;
 use crate::render::{
-    DrawShape, Frame, GlobalsGpu, KIND_COLORS, LEVEL_COLORS, LineVertex, Shading, box_lines,
+    DrawShape, Frame, GlobalsGpu, KIND_COLORS, LEVEL_COLORS, LineVertex, PACK_STATICS, PACK_TREES,
+    Shading, box_lines,
 };
 use crate::scene::Scene;
 use crate::tunables;
@@ -176,8 +178,145 @@ fn yes() -> bool {
     true
 }
 
-fn pack_draw(p: &crate::scene::GpuPack, frame: crate::runtime::PackFrame) -> crate::render::PackDraw<'_> {
-    crate::render::PackDraw { vbuf: &p.vbuf, ibuf: &p.ibuf, materials: &p.materials_bg, pages: p.pages.iter().map(|t| &t.bind_group).collect(), frame }
+/// A runtime mesh pack's draw. `slot` names the pack ([`crate::render::PACK_TREES`] /
+/// [`crate::render::PACK_STATICS`]); `revision` says when the instances last changed (`None`:
+/// unknown, upload them every frame).
+pub(crate) fn pack_draw<'a>(p: &'a crate::scene::GpuPack, frame: std::borrow::Cow<'a, crate::runtime::PackFrame>, slot: usize, revision: Option<u64>) -> crate::render::PackDraw<'a> {
+    crate::render::PackDraw { vbuf: &p.vbuf, ibuf: &p.ibuf, materials: &p.materials_bg, pages: p.pages.iter().map(|t| &t.bind_group).collect(), frame, slot, revision }
+}
+
+/// The frame without draws: clear colour and whether the weather's sky is drawn.
+pub(crate) fn empty_frame<'a>(s: &ViewSettings, view: &ViewParams) -> Frame<'a> {
+    Frame {
+        clear: [
+            f64::from(s.sky[0]),
+            f64::from(s.sky[1]),
+            f64::from(s.sky[2]),
+            1.0,
+        ],
+        sky: s.atmosphere && !view.ortho,
+        ..Default::default()
+    }
+}
+
+/// Outline of a drawn block, coloured by its level ("block outlines").
+pub(crate) fn grid_outline(q: &crate::scene::GpuQuad, out: &mut Vec<LineVertex>) {
+    let [x0, y0, x1, y1] = q.data.quad.rect();
+    let z = q.aabb.max[2] + 2.0;
+    let c = level_color(q.data.quad.level);
+    let p = |x: f32, y: f32| LineVertex {
+        pos: [x, y, z],
+        color: c,
+    };
+    out.extend([
+        p(x0, y0),
+        p(x1, y0),
+        p(x1, y0),
+        p(x1, y1),
+        p(x1, y1),
+        p(x0, y1),
+        p(x0, y1),
+        p(x0, y0),
+    ]);
+}
+
+/// One shape of a quad as a draw.
+pub(crate) fn draw_shape<'a>(q: &'a crate::scene::GpuQuad, sh: &'a crate::scene::GpuShape) -> DrawShape<'a> {
+    DrawShape {
+        vbuf: &q.vbuf,
+        ibuf: &q.ibuf,
+        materials: &q.materials_bg,
+        textures: &sh.textures.bind_group,
+        indices: sh.indices.clone(),
+        material_index: sh.material_index,
+        blend: sh.blend,
+        double_sided: sh.double_sided,
+    }
+}
+
+/// What groups the draws: blended last, double-sided after single-sided, then by texture bind
+/// group and vertex buffer (fewer rebinds).
+pub(crate) fn draw_order(d: &DrawShape<'_>) -> (bool, bool, usize, usize) {
+    (
+        d.blend,
+        d.double_sided,
+        d.textures as *const _ as usize,
+        d.vbuf as *const _ as usize,
+    )
+}
+
+/// The distance slider scales the runtime's distances as it scales the level switches.
+pub(crate) fn distance_mult(s: &ViewSettings) -> f32 {
+    match s.mode {
+        LodMode::Game { distance_mult } => distance_mult,
+        LodMode::Single(_) => 1.0,
+    }
+}
+
+/// The selected shape as a wireframe, with its stored bounds as boxes.
+pub(crate) fn selection_overlay<'a>(scene: &'a Scene, s: &ViewSettings, selection: Option<Hit>, frame: &mut Frame<'a>) {
+    if let Some(h) = selection {
+        if let Some(q) = scene.quads.get(h.quad) {
+            if let Some(sh) = q.shapes.get(h.shape) {
+                frame.wire.push(DrawShape {
+                    vbuf: &q.vbuf,
+                    ibuf: &q.ibuf,
+                    materials: &q.materials_bg,
+                    textures: &sh.textures.bind_group,
+                    indices: sh.indices.clone(),
+                    material_index: sh.material_index,
+                    blend: false,
+                    double_sided: true,
+                });
+                if s.bounds {
+                    box_lines(
+                        sh.aabb.min,
+                        sh.aabb.max,
+                        tunables::BOUNDS_COLOR,
+                        &mut frame.overlay,
+                    );
+                    if let Some(mb) = q.data.shapes.get(sh.cpu).and_then(|c| c.multibound) {
+                        box_lines(mb.min, mb.max, tunables::MULTIBOUND_COLOR, &mut frame.overlay);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The shader constants of a frame.
+pub(crate) fn globals(scene: &Scene, s: &ViewSettings, view: &ViewParams) -> GlobalsGpu {
+    let mult = distance_mult(s);
+    let (sa, ca) = s.sun_azimuth.to_radians().sin_cos();
+    let (se, ce) = s.sun_elevation.to_radians().sin_cos();
+    GlobalsGpu {
+        view_proj: view.view_proj().to_cols_array_2d(),
+        cam_pos: [
+            view.eye.x,
+            view.eye.y,
+            view.eye.z,
+            if view.ortho { 1.0 } else { 0.0 },
+        ],
+        sun_dir: [sa * ce, ca * ce, se, s.ambient],
+        params: [
+            s.shading.index(),
+            if s.normal_maps { 1.0 } else { 0.0 },
+            s.alpha_override.unwrap_or(-1.0),
+            if s.snow { 1.0 } else { 0.0 },
+        ],
+        level_colors: LEVEL_COLORS,
+        kind_colors: KIND_COLORS,
+        snow: s.snow_materials.gpu(),
+        inv_view_proj: view.view_proj().inverse().to_cols_array_2d(),
+        atmo: s.atmosphere_data.gpu(),
+        atmo_on: [if s.atmosphere && !view.ortho { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        rt: s.runtime.gpu(
+            &s.lod_distances,
+            mult,
+            scene.runtime.as_ref().is_some_and(|r| r.tree_pack.is_some()),
+            !view.ortho,
+        ),
+    }
 }
 
 /// Scene quad indices to draw for the camera's (x, y): terrain and object blocks of the levels
@@ -237,7 +376,9 @@ fn level_color(level: i32) -> [u8; 4] {
 }
 
 /// Builds the frame: frustum-culled shapes of the visible quads, the tree instances, grid and
-/// selection overlays, and the shader constants.
+/// selection overlays, and the shader constants. Everything is worked out anew on each call:
+/// the headless renderer draws one frame this way, and the window's retained
+/// [`crate::frameplan::FramePlan`] is tested to produce the same frame.
 pub fn build_frame<'a>(
     scene: &'a Scene,
     visible: &[usize],
@@ -246,16 +387,7 @@ pub fn build_frame<'a>(
     selection: Option<Hit>,
 ) -> (Frame<'a>, GlobalsGpu, FrameStats) {
     let planes = view.frustum();
-    let mut frame = Frame {
-        clear: [
-            f64::from(s.sky[0]),
-            f64::from(s.sky[1]),
-            f64::from(s.sky[2]),
-            1.0,
-        ],
-        sky: s.atmosphere && !view.ortho,
-        ..Default::default()
-    };
+    let mut frame = empty_frame(s, view);
     let mut stats = FrameStats::default();
     for &qi in visible {
         let q = &scene.quads[qi];
@@ -264,23 +396,7 @@ pub fn build_frame<'a>(
         }
         stats.quads += 1;
         if s.grid && !q.aabb.is_empty() {
-            let [x0, y0, x1, y1] = q.data.quad.rect();
-            let z = q.aabb.max[2] + 2.0;
-            let c = level_color(q.data.quad.level);
-            let p = |x: f32, y: f32| LineVertex {
-                pos: [x, y, z],
-                color: c,
-            };
-            frame.overlay.extend([
-                p(x0, y0),
-                p(x1, y0),
-                p(x1, y0),
-                p(x1, y1),
-                p(x1, y1),
-                p(x0, y1),
-                p(x0, y1),
-                p(x0, y0),
-            ]);
+            grid_outline(q, &mut frame.overlay);
         }
         for sh in &q.shapes {
             if !s.layers.shows(sh.kind, sh.large_ref)
@@ -291,27 +407,11 @@ pub fn build_frame<'a>(
             }
             stats.shapes += 1;
             stats.triangles += sh.triangles as usize;
-            frame.shapes.push(DrawShape {
-                vbuf: &q.vbuf,
-                ibuf: &q.ibuf,
-                materials: &q.materials_bg,
-                textures: &sh.textures.bind_group,
-                indices: sh.indices.clone(),
-                material_index: sh.material_index,
-                blend: sh.blend,
-                double_sided: sh.double_sided,
-            });
+            frame.shapes.push(draw_shape(q, sh));
         }
     }
     // Fewer texture rebinds: group by texture bind group.
-    frame.shapes.sort_by_key(|d| {
-        (
-            d.blend,
-            d.double_sided,
-            d.textures as *const _ as usize,
-            d.vbuf as *const _ as usize,
-        )
-    });
+    frame.shapes.sort_by_key(draw_order);
     if s.layers.trees && !s.layers.large_refs_only {
         if let Some(t) = &scene.trees {
             // The game draws tree LOD (`.btt`) only with the LOD4 blocks: where a block shows
@@ -324,11 +424,7 @@ pub fn build_frame<'a>(
             }
         }
     }
-    // The distance slider scales the runtime's distances as it scales the level switches.
-    let mult = match s.mode {
-        LodMode::Game { distance_mult } => distance_mult,
-        LodMode::Single(_) => 1.0,
-    };
+    let mult = distance_mult(s);
     let runtime_on = s.lod_source.runtime(scene.runtime.is_some());
     if let (true, Some(rt)) = (runtime_on, &scene.runtime) {
         let cam = view.eye;
@@ -346,73 +442,17 @@ pub fn build_frame<'a>(
             let f = crate::runtime::select_tree_meshes(&rt.trees, &p.meshes, &p.bounds, cam, &planes, end, s.runtime.mesh_tier_band);
             stats.tree_meshes = f.instances.len() as u32;
             stats.triangles += f.triangles as usize;
-            frame.packs.push(pack_draw(p, f));
+            frame.packs.push(pack_draw(p, Cow::Owned(f), PACK_TREES, None));
         }
         if let (true, Some(p)) = (s.layers.statics && s.layers.objects, &rt.static_pack) {
             let f = crate::runtime::select_statics(&rt.statics, &p.meshes, cam, &planes, s.mode, &s.lod_distances, s.runtime.static_band, s.layers.large_refs_only);
             stats.statics = f.instances.len() as u32;
             stats.triangles += f.triangles as usize;
-            frame.packs.push(pack_draw(p, f));
+            frame.packs.push(pack_draw(p, Cow::Owned(f), PACK_STATICS, None));
         }
     }
-    if let Some(h) = selection {
-        if let Some(q) = scene.quads.get(h.quad) {
-            if let Some(sh) = q.shapes.get(h.shape) {
-                frame.wire.push(DrawShape {
-                    vbuf: &q.vbuf,
-                    ibuf: &q.ibuf,
-                    materials: &q.materials_bg,
-                    textures: &sh.textures.bind_group,
-                    indices: sh.indices.clone(),
-                    material_index: sh.material_index,
-                    blend: false,
-                    double_sided: true,
-                });
-                if s.bounds {
-                    box_lines(
-                        sh.aabb.min,
-                        sh.aabb.max,
-                        tunables::BOUNDS_COLOR,
-                        &mut frame.overlay,
-                    );
-                    if let Some(mb) = q.data.shapes.get(sh.cpu).and_then(|c| c.multibound) {
-                        box_lines(mb.min, mb.max, tunables::MULTIBOUND_COLOR, &mut frame.overlay);
-                    }
-                }
-            }
-        }
-    }
-    let (sa, ca) = s.sun_azimuth.to_radians().sin_cos();
-    let (se, ce) = s.sun_elevation.to_radians().sin_cos();
-    let globals = GlobalsGpu {
-        view_proj: view.view_proj().to_cols_array_2d(),
-        cam_pos: [
-            view.eye.x,
-            view.eye.y,
-            view.eye.z,
-            if view.ortho { 1.0 } else { 0.0 },
-        ],
-        sun_dir: [sa * ce, ca * ce, se, s.ambient],
-        params: [
-            s.shading.index(),
-            if s.normal_maps { 1.0 } else { 0.0 },
-            s.alpha_override.unwrap_or(-1.0),
-            if s.snow { 1.0 } else { 0.0 },
-        ],
-        level_colors: LEVEL_COLORS,
-        kind_colors: KIND_COLORS,
-        snow: s.snow_materials.gpu(),
-        inv_view_proj: view.view_proj().inverse().to_cols_array_2d(),
-        atmo: s.atmosphere_data.gpu(),
-        atmo_on: [if s.atmosphere && !view.ortho { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-        rt: s.runtime.gpu(
-            &s.lod_distances,
-            mult,
-            scene.runtime.as_ref().is_some_and(|r| r.tree_pack.is_some()),
-            !view.ortho,
-        ),
-    };
-    (frame, globals, stats)
+    selection_overlay(scene, s, selection, &mut frame);
+    (frame, globals(scene, s, view), stats)
 }
 
 #[cfg(test)]

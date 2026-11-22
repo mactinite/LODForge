@@ -221,19 +221,18 @@ pub struct Output {
 /// Global DLL base-flag updates for emitted large-reference LOD. The DLL sets HasDistantLOD;
 /// it does not assign MNAM paths. Existing flags need no update.
 pub fn base_lod_section(lo: &LoadOrder, bases: &HashMap<u32, Base>, ids: impl IntoIterator<Item = u32>) -> Result<String, String> {
-    let owners = crate::bases::owners(lo);
     let mut lines = String::new();
     for id in ids.into_iter().collect::<std::collections::BTreeSet<_>>() {
         let base = bases.get(&id).ok_or_else(|| format!("missing LOD base {id:08X}"))?;
         if base.flags & HAS_DISTANT_LOD != 0 {
             continue;
         }
-        let owner = owners.get(&crate::bases::owner_key(id)).ok_or_else(|| format!("missing owner of LOD base {id:08X}"))?;
-        let local = crate::plugin::local_id(id);
+        let owner = lo.plugin_name(id).ok_or_else(|| format!("missing owner of LOD base {id:08X}"))?;
+        let local = LoadOrder::local_id(id);
         if local == 0 {
             return Err(format!("invalid zero local ID for LOD base {id:08X}"));
         }
-        lines.push_str(&format!("{local},{}\r\n", lo.plugins[*owner].plugin.name));
+        lines.push_str(&format!("{local},{owner}\r\n"));
     }
     Ok(format!("[Bases]\r\n{lines}"))
 }
@@ -599,6 +598,9 @@ pub struct MultiOutput {
     pub world_txts: Vec<(String, String)>,
     /// `(SPR, Seasons\DynDOLOD_SPR.ini)` per season with swaps.
     pub seasons: Vec<(String, String)>,
+    /// Warnings collected while the plugins were built ([`PluginBuilder::copy_warnings`] of
+    /// both, DynDOLOD.esm first): for the caller to print; the output is complete without them.
+    pub warnings: Vec<String>,
 }
 
 /// Earlier builds of DynDOLOD.esm and DynDOLOD.esp for rolling updates: their records keep their
@@ -632,69 +634,168 @@ pub fn build_worlds(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap
 /// the export ([`crate::export::tree_tilted`]).
 #[allow(clippy::too_many_arguments)]
 pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases: &HashMap<u32, Base>, near_grid: u32, far_grid: u32, token: &str, rolling: &Rolling<'_>, workarounds: Option<Workarounds>, swaps: Option<&SwapFn<'_>>, tree_max_tilt: f64) -> Result<MultiOutput, String> {
-    // DynDOLOD.esm: the keywords and the large-reference workarounds.
-    let mut esm = PluginBuilder::new(FIRST_OBJECT_ID);
-    esm.esm = true;
-    esm.author = "LODForge".into();
-    esm.description = description("DynDOLOD.esm", "Master to work around game breaking bugs.");
-    esm.add(Rec::new(b"KYWD", 0, NEW | KEYWORD_ID).field(b"EDID", zs(token)).field(b"CNAM", vec![0u8; 4]));
-    esm.add(Rec::new(b"KYWD", 0, NEW | VERSION_KEYWORD_ID).field(b"EDID", zs(VERSION)).field(b"CNAM", vec![0u8; 4]));
-    if let Some(p) = rolling.esm {
-        esm.resume(p);
-    }
-    esm.next_object_id = esm.next_object_id.max(rolling.esm_next_object_id);
-    if workarounds.is_some() {
-        // The marker base: an Is Marker STAT with MarkerX.nif, as DynDOLOD writes it.
-        esm.add(
-            Rec::new(b"STAT", crate::largerefs::BASE_IS_MARKER, NEW | DISCIPLE_MARKER_ID)
-                .field(b"EDID", zs("DynDOLOD_DiscipleMarker"))
-                .field(b"OBND", vec![0xEE, 0xFF, 0xEC, 0xFF, 0x00, 0x00, 0x12, 0x00, 0x12, 0x00, 0x10, 0x00])
-                .field(b"MODL", zs(MARKER_MODEL))
-                .field(b"DNAM", vec![0x00, 0x00, 0xB4, 0x42, 0, 0, 0, 0, 0, 0, 0, 0]),
-        );
-    }
-    // DynDOLOD.esp: keywords, framework, base copies, then the worldspaces.
-    let mut esp = PluginBuilder::new(FIRST_OBJECT_ID);
-    if let Some(p) = rolling.esp {
-        esp.resume(p);
-    }
-    esp.companion = Some("DynDOLOD.esm".into());
-    esp.author = "LODForge".into();
-    esp.description = description("DynDOLOD.esp", "Plugin to work around game breaking bugs.");
-    esp.add(Rec::new(b"KYWD", 0, NEW | KEYWORD_ID).field(b"EDID", zs(token)).field(b"CNAM", vec![0u8; 4]));
-    framework(&mut esp);
-    let master_base = NEW | MASTER_ACTIVATOR_ID;
-    let owners = crate::bases::owners(lo);
-    let plugin_name = |id: u32| -> (u32, String) { plugin_name_of(lo, &owners, id) };
-    let mut replacement_ids = HashMap::new();
+    // The passes, in the order that fixes the form ids (every `keyed_id` call below happens in
+    // the order it did when this was one function): the framework records of both plugins,
+    // the ids of the replacement references, then per worldspace its master reference,
+    // terrain underside, dynamic references (with their base copies and texture sets), child
+    // worldspace copies, large-reference workarounds, records and data file; last the child
+    // worldspace reverts and the shared data files.
+    let mut build = Build::new(lo, bases, token, rolling, workarounds, swaps, tree_max_tilt);
+    build.reserve_replacements(worlds)?;
     for wd in worlds {
-        for d in wd.dynamic.iter().filter(|d| d.replace) {
-            let (local, plugin) = plugin_name(d.ref_id);
-            let edid = reference_editor_id(&plugin, local, &wd.world.editor_id);
-            let id = esp.keyed_id(&record_key(b"REFR", &edid, ""));
-            if replacement_ids.insert(d.ref_id, id).is_some() {
-                return Err(format!("replacement {:08X}: selected in more than one world", d.ref_id));
-            }
+        build.world(wd)?;
+    }
+    build.merge_child_reverts()?;
+    let worlds_txt = worlds_text(worlds, token, near_grid, far_grid);
+    let Build { esm, esp, swaps, world_txts, .. } = build;
+    let seasons = season_texts(swaps);
+    let warnings = esm.copy_warnings().into_iter().map(|w| format!("DynDOLOD.esm: {w}")).chain(esp.copy_warnings().into_iter().map(|w| format!("DynDOLOD.esp: {w}"))).collect();
+    Ok(MultiOutput { esm: esm.write(lo), esp: esp.write(lo), worlds_txt, world_txts, seasons, warnings })
+}
+
+/// Season -> section -> (default copy, seasonal copy) swap lines.
+type SeasonSwaps = std::collections::BTreeMap<&'static str, std::collections::BTreeMap<&'static str, Vec<(u32, u32, String)>>>;
+
+/// The intermediate model of [`build_worlds_with_tilt`]: both plugins as they grow, and what
+/// the passes share.
+struct Build<'a> {
+    lo: &'a LoadOrder,
+    bases: &'a HashMap<u32, Base>,
+    owners: HashMap<u32, usize>,
+    token: &'a str,
+    workarounds: Option<Workarounds>,
+    tree_max_tilt: f64,
+    esm: PluginBuilder,
+    esp: PluginBuilder,
+    /// Original reference -> its replacement's DynDOLOD.esp id.
+    replacement_ids: HashMap<u32, u32>,
+    /// Base copies per (base, model) in DynDOLOD.esm, shared by all worldspaces and seasons.
+    copies: HashMap<(u32, String), u32>,
+    tex: TexSets<'a>,
+    swaps: SeasonSwaps,
+    /// (large, child worldspace) -> the worldspace and its revert records.
+    child_reverts: std::collections::BTreeMap<(bool, u32), (&'a Worldspace, Vec<Rec>)>,
+    world_txts: Vec<(String, String)>,
+}
+
+/// What the passes over one worldspace collect.
+#[derive(Default)]
+struct WorldParts {
+    /// DynDOLOD.esp persistent references.
+    persistent: Vec<Rec>,
+    /// DynDOLOD.esm persistent references (replaced originals, large-reference reverts).
+    esm_persistent: Vec<Rec>,
+    /// DynDOLOD.esm temporary references per cell (replaced originals, child copies).
+    copied: CopiedRefs,
+    /// `[Objects]`, `[Disabled]` and `[Resets]` lines, and the `[Markers]` lines.
+    objects: String,
+    disabled: String,
+    resets: String,
+    marker_lines: Vec<String>,
+}
+
+impl<'a> Build<'a> {
+    /// Both plugins with their framework records.
+    fn new(lo: &'a LoadOrder, bases: &'a HashMap<u32, Base>, token: &'a str, rolling: &Rolling<'_>, workarounds: Option<Workarounds>, swaps: Option<&'a SwapFn<'a>>, tree_max_tilt: f64) -> Build<'a> {
+        // DynDOLOD.esm: the keywords and the large-reference workarounds.
+        let mut esm = PluginBuilder::new(FIRST_OBJECT_ID);
+        esm.esm = true;
+        esm.author = "LODForge".into();
+        esm.description = description("DynDOLOD.esm", "Master to work around game breaking bugs.");
+        esm.add(Rec::new(b"KYWD", 0, NEW | KEYWORD_ID).field(b"EDID", zs(token)).field(b"CNAM", vec![0u8; 4]));
+        esm.add(Rec::new(b"KYWD", 0, NEW | VERSION_KEYWORD_ID).field(b"EDID", zs(VERSION)).field(b"CNAM", vec![0u8; 4]));
+        if let Some(p) = rolling.esm {
+            esm.resume(p);
+        }
+        esm.next_object_id = esm.next_object_id.max(rolling.esm_next_object_id);
+        if workarounds.is_some() {
+            // The marker base: an Is Marker STAT with MarkerX.nif, as DynDOLOD writes it.
+            esm.add(
+                Rec::new(b"STAT", crate::largerefs::BASE_IS_MARKER, NEW | DISCIPLE_MARKER_ID)
+                    .field(b"EDID", zs("DynDOLOD_DiscipleMarker"))
+                    .field(b"OBND", vec![0xEE, 0xFF, 0xEC, 0xFF, 0x00, 0x00, 0x12, 0x00, 0x12, 0x00, 0x10, 0x00])
+                    .field(b"MODL", zs(MARKER_MODEL))
+                    .field(b"DNAM", vec![0x00, 0x00, 0xB4, 0x42, 0, 0, 0, 0, 0, 0, 0, 0]),
+            );
+        }
+        // DynDOLOD.esp: keywords, framework, base copies, then the worldspaces.
+        let mut esp = PluginBuilder::new(FIRST_OBJECT_ID);
+        if let Some(p) = rolling.esp {
+            esp.resume(p);
+        }
+        esp.companion = Some("DynDOLOD.esm".into());
+        esp.author = "LODForge".into();
+        esp.description = description("DynDOLOD.esp", "Plugin to work around game breaking bugs.");
+        esp.add(Rec::new(b"KYWD", 0, NEW | KEYWORD_ID).field(b"EDID", zs(token)).field(b"CNAM", vec![0u8; 4]));
+        framework(&mut esp);
+        Build {
+            lo,
+            bases,
+            owners: crate::bases::owners(lo),
+            token,
+            workarounds,
+            tree_max_tilt,
+            esm,
+            esp,
+            replacement_ids: HashMap::new(),
+            copies: HashMap::new(),
+            tex: TexSets { swaps, ids: HashMap::new() },
+            swaps: SeasonSwaps::new(),
+            child_reverts: std::collections::BTreeMap::new(),
+            world_txts: Vec::new(),
         }
     }
-    // Base copies per (base, model) in DynDOLOD.esm, shared by all worldspaces and seasons.
-    let mut copies: HashMap<(u32, String), u32> = HashMap::new();
-    let mut tex = TexSets { swaps, ids: HashMap::new() };
-    // Season -> section -> (default copy, seasonal copy) swap lines.
-    let mut swaps: std::collections::BTreeMap<&'static str, std::collections::BTreeMap<&'static str, Vec<(u32, u32, String)>>> = std::collections::BTreeMap::new();
-    let mut world_txts = Vec::new();
-    let mut child_reverts = std::collections::BTreeMap::<(bool, u32), (&Worldspace, Vec<Rec>)>::new();
-    for wd in worlds {
-        let (world, dynamic, south_west) = (wd.world, wd.dynamic, wd.south_west);
-        let mut persistent = Vec::new();
+
+    /// The DynDOLOD.esp ids of the replacement references of every worldspace, before any
+    /// other reference: a dynamic reference may name a replacement as its enable parent.
+    fn reserve_replacements(&mut self, worlds: &[WorldDynamic<'_>]) -> Result<(), String> {
+        let (lo, owners) = (self.lo, &self.owners);
+        let plugin_name = |id: u32| -> (u32, String) { plugin_name_of(lo, owners, id) };
+        for wd in worlds {
+            for d in wd.dynamic.iter().filter(|d| d.replace) {
+                let (local, plugin) = plugin_name(d.ref_id);
+                let edid = reference_editor_id(&plugin, local, &wd.world.editor_id);
+                let id = self.esp.keyed_id(&record_key(b"REFR", &edid, ""));
+                if self.replacement_ids.insert(d.ref_id, id).is_some() {
+                    return Err(format!("replacement {:08X}: selected in more than one world", d.ref_id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One worldspace: every pass over it, then its records and data file.
+    fn world(&mut self, wd: &'a WorldDynamic<'a>) -> Result<(), String> {
+        let mut parts = WorldParts::default();
+        let master_ref = self.master_reference(wd.world, &mut parts);
+        self.underside(wd, &mut parts);
+        self.dynamic_references(wd, &mut parts)?;
+        self.child_copies(wd, &mut parts);
+        let mut copied = Some(std::mem::take(&mut parts.copied));
+        if let Some(wa) = self.workarounds {
+            self.large_reference_workarounds(wd, wa, &mut parts, &mut copied)?;
+        }
+        self.world_records(wd.world, &mut parts, copied);
+        self.world_text(wd, master_ref, &parts);
+        Ok(())
+    }
+
+    /// The worldspace's `<World>_ShesonObject` master reference; returns its id.
+    fn master_reference(&mut self, world: &Worldspace, parts: &mut WorldParts) -> u32 {
+        let master_base = NEW | MASTER_ACTIVATOR_ID;
         let master_edid = format!("{}_ShesonObject", world.editor_id);
-        let master_ref = esp.keyed_id(&record_key(b"REFR", &master_edid, ""));
-        persistent.push(Rec::new(b"REFR", MASTER_REF_FLAGS, master_ref).field(b"EDID", zs(&master_edid)).field(b"NAME", master_base.to_le_bytes().to_vec()).field(b"DATA", vec![0u8; 24]));
-        // Terrain underside (golden): DynDOLOD.esm MSTT `<W>_UNDERSIDE_DynDOLOD_BASERECORD` with the
-        // mesh; DynDOLOD.esp FLST `<W>_UNDERSIDE_DynDOLOD_LIST` (the worldspace and its child
-        // worldspaces) and a persistent, initially disabled, Is Full LOD REFR
-        // `<W>_UNDERSIDE_DynDOLOD_NOLOD` at (0, 0, -height) whose ObjectEnabler script enables it
-        // in those worldspaces.
+        let master_ref = self.esp.keyed_id(&record_key(b"REFR", &master_edid, ""));
+        parts.persistent.push(Rec::new(b"REFR", MASTER_REF_FLAGS, master_ref).field(b"EDID", zs(&master_edid)).field(b"NAME", master_base.to_le_bytes().to_vec()).field(b"DATA", vec![0u8; 24]));
+        master_ref
+    }
+
+    /// Terrain underside (golden): DynDOLOD.esm MSTT `<W>_UNDERSIDE_DynDOLOD_BASERECORD` with the
+    /// mesh; DynDOLOD.esp FLST `<W>_UNDERSIDE_DynDOLOD_LIST` (the worldspace and its child
+    /// worldspaces) and a persistent, initially disabled, Is Full LOD REFR
+    /// `<W>_UNDERSIDE_DynDOLOD_NOLOD` at (0, 0, -height) whose ObjectEnabler script enables it
+    /// in those worldspaces.
+    fn underside(&mut self, wd: &WorldDynamic<'_>, parts: &mut WorldParts) {
+        let (esm, esp, world) = (&mut self.esm, &mut self.esp, wd.world);
         if let Some((height, list_worlds)) = &wd.underside {
             let w = &world.editor_id;
             let (base_edid, base_model) = (format!("{w}_UNDERSIDE_DynDOLOD_BASERECORD"), format!("Terrain\\{w}\\{w}_Underside.nif"));
@@ -714,7 +815,7 @@ pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases
             data[8..12].copy_from_slice(&(-height).to_le_bytes());
             let nolod_edid = format!("{w}_UNDERSIDE_DynDOLOD_NOLOD");
             let nolod = esp.keyed_id(&record_key(b"REFR", &nolod_edid, ""));
-            persistent.push(
+            parts.persistent.push(
                 Rec::new(b"REFR", UNDERSIDE_REF_FLAGS, nolod)
                     .field(b"EDID", zs(&nolod_edid))
                     .field_ids(b"VMAD", vmad.bytes, &vmad.ids)
@@ -722,22 +823,29 @@ pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases
                     .field(b"DATA", data),
             );
         }
-        let mut objects = String::new();
-        let mut disabled = String::new();
-        let mut copied = CopiedRefs::default();
-        let mut esm_persistent = Vec::new();
+    }
+
+    /// The dynamic references: per reference its base copy (and the seasonal ones, with their
+    /// swap lines), its DynDOLOD.esp reference, the hidden original of a replacement, and its
+    /// `[Objects]` line.
+    fn dynamic_references(&mut self, wd: &WorldDynamic<'_>, parts: &mut WorldParts) -> Result<(), String> {
+        let (lo, owners, bases) = (self.lo, &self.owners, self.bases);
+        let plugin_name = |id: u32| -> (u32, String) { plugin_name_of(lo, owners, id) };
+        let (esm, esp, copies, tex, swaps, replacement_ids) = (&mut self.esm, &mut self.esp, &mut self.copies, &mut self.tex, &mut self.swaps, &self.replacement_ids);
+        let (world, dynamic) = (wd.world, wd.dynamic);
+        let WorldParts { persistent, esm_persistent, copied, objects, disabled, .. } = parts;
         let mut world_copyable: Option<bool> = None;
         for d in dynamic {
             let b = bases.get(&d.base).ok_or_else(|| format!("dynamic reference {:08X}: missing base {:08X}", d.ref_id, d.base))?;
             let r = world.refs.get(&d.ref_id).ok_or_else(|| format!("dynamic reference {:08X}: missing placement", d.ref_id))?;
-            let base_id = base_copy(&mut esm, &mut copies, &mut tex, b, &d.model);
+            let base_id = base_copy(esm, copies, tex, b, &d.model);
             for (code, map) in &wd.seasonal {
                 let Some((b2, m2)) = map.get(&d.ref_id) else { continue };
                 if *b2 == d.base && m2.eq_ignore_ascii_case(&d.model) {
                     continue;
                 }
                 let Some(sb) = bases.get(b2) else { continue };
-                let id2 = base_copy(&mut esm, &mut copies, &mut tex, sb, m2);
+                let id2 = base_copy(esm, copies, tex, sb, m2);
                 let list = swaps.entry(code).or_default().entry(season_section(&b.signature)).or_default();
                 if !list.iter().any(|(a, c, _)| *a == base_id && *c == id2) {
                     list.push((base_id, id2, format!("{}_DynDOLOD_BASERECORD|{}_DynDOLOD_BASERECORD", b.editor_id, sb.editor_id)));
@@ -823,10 +931,18 @@ pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases
                 flag(d.large),
             ));
         }
-        // Child worldspace copies (golden: DynDOLOD.esm REFR `<plugin>&<id>_DynDOLOD_CHILD`, a
-        // temporary reference in the parent's exterior cell at its position, of a base copy that
-        // shows the LOD model; no script, Visible When Distant kept). They go into the same
-        // DynDOLOD.esm WRLD override as the markers.
+        Ok(())
+    }
+
+    /// Child worldspace copies (golden: DynDOLOD.esm REFR `<plugin>&<id>_DynDOLOD_CHILD`, a
+    /// temporary reference in the parent's exterior cell at its position, of a base copy that
+    /// shows the LOD model; no script, Visible When Distant kept). They go into the same
+    /// DynDOLOD.esm WRLD override as the markers.
+    fn child_copies(&mut self, wd: &WorldDynamic<'_>, parts: &mut WorldParts) {
+        let (lo, owners, bases, tree_max_tilt) = (self.lo, &self.owners, self.bases, self.tree_max_tilt);
+        let plugin_name = |id: u32| -> (u32, String) { plugin_name_of(lo, owners, id) };
+        let (esm, copies, tex) = (&mut self.esm, &mut self.copies, &mut self.tex);
+        let (world, copied) = (wd.world, &mut parts.copied);
         for (cp, model) in &wd.child_copies {
             let p = &cp.placement;
             let Some(b) = bases.get(&p.base) else { continue };
@@ -835,7 +951,7 @@ pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases
                 continue;
             }
             // `childworldfull.txt` references keep their own base (the full model).
-            let base_id = if cp.full_model { p.base } else { base_copy(&mut esm, &mut copies, &mut tex, b, model) };
+            let base_id = if cp.full_model { p.base } else { base_copy(esm, copies, tex, b, model) };
             let (ol, op) = plugin_name(cp.ref_id);
             let mut data = Vec::with_capacity(24);
             for v in p.position.iter().chain(p.rotation.iter()) {
@@ -859,81 +975,100 @@ pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases
             }
             copied.cells.entry(grid).or_default().push(rec.field(b"DATA", data));
         }
-        let mut copied = Some(copied);
-        // Large-reference workarounds: Is Full LOD reverts ([Resets]) and the markers ([Markers]).
-        let mut resets = String::new();
-        let mut marker_lines: Vec<String> = Vec::new();
-        if let Some(wa) = workarounds {
-            let mut lod_refs: Vec<u32> = wd.lod_refs.to_vec();
-            lod_refs.extend(dynamic.iter().filter(|d| !d.replace).map(|d| d.ref_id));
-            for id in crate::largerefs::revert_refs(world, &lod_refs) {
-                let (ol, op) = plugin_name(id);
-                let tag = crate::plugin::plugin_tag(&op);
-                let Some(rec) = revert_record(lo, world, id, &format!("{tag}&{ol:06X}_DynDOLOD_REVERT")) else { continue };
-                if world.large_ref_cells.contains_key(&id) {
-                    esm_persistent.push(rec);
-                } else {
-                    persistent.push(rec);
-                }
-                resets.push_str(&format!("{ol},{op}\r\n"));
+    }
+
+    /// Large-reference workarounds: Is Full LOD reverts ([Resets]) and the markers ([Markers]),
+    /// with the worldspace's DynDOLOD.esm content (which takes `copied`).
+    fn large_reference_workarounds(&mut self, wd: &'a WorldDynamic<'a>, wa: Workarounds, parts: &mut WorldParts, copied: &mut Option<CopiedRefs>) -> Result<(), String> {
+        let (lo, owners, bases) = (self.lo, &self.owners, self.bases);
+        let plugin_name = |id: u32| -> (u32, String) { plugin_name_of(lo, owners, id) };
+        let (esm, replacement_ids, child_reverts) = (&mut self.esm, &self.replacement_ids, &mut self.child_reverts);
+        let (world, dynamic) = (wd.world, wd.dynamic);
+        let WorldParts { persistent, esm_persistent, resets, marker_lines, .. } = parts;
+        let mut lod_refs: Vec<u32> = wd.lod_refs.to_vec();
+        lod_refs.extend(dynamic.iter().filter(|d| !d.replace).map(|d| d.ref_id));
+        for id in crate::largerefs::revert_refs(world, &lod_refs) {
+            let (ol, op) = plugin_name(id);
+            let tag = crate::plugin::plugin_tag(&op);
+            let Some(rec) = revert_record(lo, world, id, &format!("{tag}&{ol:06X}_DynDOLOD_REVERT")) else { continue };
+            if world.large_ref_cells.contains_key(&id) {
+                esm_persistent.push(rec);
+            } else {
+                persistent.push(rec);
             }
-            // `world,plugin,x,y,marker,DynDOLOD.esm,count[,plugin;id]*`, one line per marker of
-            // this worldspace and of its child worldspaces with their own LOD.
-            let mut line = |w: &Worldspace, cells: &[crate::largerefs::MarkerCell], ids: &HashMap<(i32, i32), u32>| {
-                let (wl, wp) = plugin_name(w.form_id);
-                for m in cells {
-                    let Some(&mid) = ids.get(&m.grid) else { continue };
-                    let mut s = format!("{wl},{wp},{},{},{},DynDOLOD.esm,{}", m.grid.0, m.grid.1, mid & FULL_OBJECT_MASK, m.count);
-                    for &p in &m.persistent {
-                        let (pl, pp) = plugin_name(p);
-                        s.push_str(&format!(",{pp};{pl}"));
-                    }
-                    marker_lines.push(s);
+            resets.push_str(&format!("{ol},{op}\r\n"));
+        }
+        // `world,plugin,x,y,marker,DynDOLOD.esm,count[,plugin;id]*`, one line per marker of
+        // this worldspace and of its child worldspaces with their own LOD.
+        let mut line = |w: &Worldspace, cells: &[crate::largerefs::MarkerCell], ids: &HashMap<(i32, i32), u32>| {
+            let (wl, wp) = plugin_name(w.form_id);
+            for m in cells {
+                let Some(&mid) = ids.get(&m.grid) else { continue };
+                let mut s = format!("{wl},{wp},{},{},{},DynDOLOD.esm,{}", m.grid.0, m.grid.1, mid & FULL_OBJECT_MASK, m.count);
+                for &p in &m.persistent {
+                    let (pl, pp) = plugin_name(p);
+                    s.push_str(&format!(",{pp};{pl}"));
                 }
-            };
-            let cells = crate::largerefs::marker_cells(lo, world, bases);
-            let ids = esm_world(lo, &mut esm, world, None, &cells, std::mem::take(&mut esm_persistent), copied.take().unwrap_or_default());
-            line(world, &cells, &ids);
-            for ch in &wd.children {
-                for id in crate::largerefs::revert_refs(ch.world, &ch.revert_refs) {
-                    if replacement_ids.contains_key(&id) {
-                        continue;
-                    }
-                    let (ol, op) = plugin_name(id);
-                    let tag = crate::plugin::plugin_tag(&op);
-                    let rec = revert_record(lo, ch.world, id, &format!("{tag}&{ol:06X}_DynDOLOD_REVERT"))
-                        .ok_or_else(|| format!("child-world reset {id:08X}: cannot copy original reference"))?;
-                    let large = ch.world.large_ref_cells.contains_key(&id);
-                    child_reverts.entry((large, ch.world.form_id)).or_insert_with(|| (ch.world, Vec::new())).1.push(rec);
-                    resets.push_str(&format!("{ol},{op}\r\n"));
-                }
-                if ch.bounds.is_none() {
+                marker_lines.push(s);
+            }
+        };
+        let cells = crate::largerefs::marker_cells(lo, world, bases);
+        let ids = esm_world(lo, esm, world, None, &cells, std::mem::take(esm_persistent), copied.take().unwrap_or_default());
+        line(world, &cells, &ids);
+        for ch in &wd.children {
+            for id in crate::largerefs::revert_refs(ch.world, &ch.revert_refs) {
+                if replacement_ids.contains_key(&id) {
                     continue;
                 }
-                if ch.world.parent_flags & crate::occlusion::PARENT_USE_LOD == 0 {
-                    let cells = crate::largerefs::marker_cells(lo, ch.world, bases);
-                    let ids = esm_world(lo, &mut esm, ch.world, Some(world), &cells, Vec::new(), CopiedRefs::default());
-                    line(ch.world, &cells, &ids);
-                } else if let Some(b) = ch.bounds {
-                    // Children on the parent's LOD: markers the DLL is not told about (they make
-                    // the cells exist in DynDOLOD.esm, as DynDOLOD's do).
-                    let cells = crate::largerefs::child_marker_cells(ch.world, b, wa.margin, ch.no_navmesh_cells);
-                    esm_world(lo, &mut esm, ch.world, Some(world), &cells, Vec::new(), CopiedRefs::default());
-                }
+                let (ol, op) = plugin_name(id);
+                let tag = crate::plugin::plugin_tag(&op);
+                let rec = revert_record(lo, ch.world, id, &format!("{tag}&{ol:06X}_DynDOLOD_REVERT"))
+                    .ok_or_else(|| format!("child-world reset {id:08X}: cannot copy original reference"))?;
+                let large = ch.world.large_ref_cells.contains_key(&id);
+                child_reverts.entry((large, ch.world.form_id)).or_insert_with(|| (ch.world, Vec::new())).1.push(rec);
+                resets.push_str(&format!("{ol},{op}\r\n"));
             }
-            marker_lines.sort();
+            if ch.bounds.is_none() {
+                continue;
+            }
+            if ch.world.parent_flags & crate::occlusion::PARENT_USE_LOD == 0 {
+                let cells = crate::largerefs::marker_cells(lo, ch.world, bases);
+                let ids = esm_world(lo, esm, ch.world, Some(world), &cells, Vec::new(), CopiedRefs::default());
+                line(ch.world, &cells, &ids);
+            } else if let Some(b) = ch.bounds {
+                // Children on the parent's LOD: markers the DLL is not told about (they make
+                // the cells exist in DynDOLOD.esm, as DynDOLOD's do).
+                let cells = crate::largerefs::child_marker_cells(ch.world, b, wa.margin, ch.no_navmesh_cells);
+                esm_world(lo, esm, ch.world, Some(world), &cells, Vec::new(), CopiedRefs::default());
+            }
         }
+        marker_lines.sort();
+        Ok(())
+    }
+
+    /// The worldspace's DynDOLOD.esp override with its persistent references, and its
+    /// DynDOLOD.esm override where the workarounds did not write it.
+    fn world_records(&mut self, world: &Worldspace, parts: &mut WorldParts, mut copied: Option<CopiedRefs>) {
+        let lo = self.lo;
+        let persistent = std::mem::take(&mut parts.persistent);
+        let esm_persistent = std::mem::take(&mut parts.esm_persistent);
         if let (Some(wr), Some((_, pc))) = (world.world_record, world.persistent_cell)
             && let (Some(w), Some(c)) = (Rec::copy(lo, wr), Rec::copy(lo, pc))
         {
-            esp.worlds.push(WorldContent { world: w, persistent_cell: Some(c), persistent, cells: Vec::new() });
+            self.esp.worlds.push(WorldContent { world: w, persistent_cell: Some(c), persistent, cells: Vec::new() });
         }
         // Without the workarounds the copies still need their WRLD override.
         if let Some(c) = copied.take()
             && (!c.cells.is_empty() || !esm_persistent.is_empty())
         {
-            esm_world(lo, &mut esm, world, None, &[], esm_persistent, c);
+            esm_world(lo, &mut self.esm, world, None, &[], esm_persistent, c);
         }
+    }
+
+    /// `DynDOLOD_NG_<World>.txt`.
+    fn world_text(&mut self, wd: &WorldDynamic<'_>, master_ref: u32, parts: &WorldParts) {
+        let (world, south_west, token) = (wd.world, wd.south_west, self.token);
+        let WorldParts { objects, disabled, resets, marker_lines, .. } = parts;
         let markers: String = marker_lines.iter().map(|l| format!("{l}\r\n")).collect();
         let world_txt = format!(
             "[Config]\r\nbunchofnumbers={token}\r\nmaster={},DynDOLOD.esp\r\nx={}\r\ny={}\r\n[Objects]\r\n{objects}[Markers]\r\n{markers}[Disabled]\r\n{disabled}[Resets]\r\n{resets}",
@@ -941,33 +1076,47 @@ pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases
             south_west.0,
             south_west.1
         );
-        world_txts.push((world.editor_id.clone(), world_txt));
+        self.world_txts.push((world.editor_id.clone(), world_txt));
     }
-    for ((large, _), (world, records)) in child_reverts {
-        let target = if large { &mut esm } else { &mut esp };
-        let cell = world.persistent_cell.and_then(|(_, at)| Rec::copy(lo, at))
-            .ok_or_else(|| format!("child-world reset {}: missing persistent cell record", world.editor_id))?;
-        let content = if let Some(index) = target.worlds.iter().position(|w| w.world.form_id == world.form_id) {
-            &mut target.worlds[index]
-        } else {
-            let wr = world.world_record.and_then(|at| Rec::copy(lo, at))
-                .ok_or_else(|| format!("child-world reset {}: missing world record", world.editor_id))?;
-            target.worlds.push(WorldContent { world: wr, persistent_cell: None, persistent: Vec::new(), cells: Vec::new() });
-            target.worlds.last_mut().unwrap()
-        };
-        content.persistent_cell.get_or_insert(cell);
-        for rec in records {
-            if !content.persistent.iter().any(|r| r.form_id == rec.form_id) {
-                content.persistent.push(rec);
+
+    /// The child worldspace reverts, into the plugin that holds them (DynDOLOD.esm for large
+    /// references), merged into the worldspace's override where the plugin already has one.
+    fn merge_child_reverts(&mut self) -> Result<(), String> {
+        let lo = self.lo;
+        for ((large, _), (world, records)) in std::mem::take(&mut self.child_reverts) {
+            let target = if large { &mut self.esm } else { &mut self.esp };
+            let cell = world.persistent_cell.and_then(|(_, at)| Rec::copy(lo, at))
+                .ok_or_else(|| format!("child-world reset {}: missing persistent cell record", world.editor_id))?;
+            let content = if let Some(index) = target.worlds.iter().position(|w| w.world.form_id == world.form_id) {
+                &mut target.worlds[index]
+            } else {
+                let wr = world.world_record.and_then(|at| Rec::copy(lo, at))
+                    .ok_or_else(|| format!("child-world reset {}: missing world record", world.editor_id))?;
+                target.worlds.push(WorldContent { world: wr, persistent_cell: None, persistent: Vec::new(), cells: Vec::new() });
+                target.worlds.last_mut().unwrap()
+            };
+            content.persistent_cell.get_or_insert(cell);
+            for rec in records {
+                if !content.persistent.iter().any(|r| r.form_id == rec.form_id) {
+                    content.persistent.push(rec);
+                }
             }
         }
+        Ok(())
     }
+}
+
+/// `DynDOLOD_NG_Worlds.txt`.
+fn worlds_text(worlds: &[WorldDynamic<'_>], token: &str, near_grid: u32, far_grid: u32) -> String {
     let names: String = worlds.iter().map(|w| format!("{}\r\n", w.world.editor_id.to_ascii_lowercase())).collect();
-    let worlds_txt = format!(
+    format!(
         "[Config]\r\nbunchofnumbers={token}\r\nesmplugin=dyndolod.esm\r\nespplugin=dyndolod.esp\r\nglowmultiple={GLOW_MULTIPLE}\r\nneargrid={near_grid}\r\nfargrid={far_grid}\r\ndebug=false\r\n[Worlds]\r\n{names}"
-    );
-    // Seasons of Skyrim: `;<default EDID>|<seasonal EDID>` then `0x<id>~DynDOLOD.esm|0x<id>~DynDOLOD.esm`.
-    let seasons = swaps
+    )
+}
+
+/// Seasons of Skyrim: `;<default EDID>|<seasonal EDID>` then `0x<id>~DynDOLOD.esm|0x<id>~DynDOLOD.esm`.
+fn season_texts(swaps: SeasonSwaps) -> Vec<(String, String)> {
+    swaps
         .into_iter()
         .map(|(code, sections)| {
             let mut text = String::new();
@@ -979,14 +1128,35 @@ pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases
             }
             (code.to_string(), text)
         })
-        .collect();
-    Ok(MultiOutput { esm: esm.write(lo), esp: esp.write(lo), worlds_txt, world_txts, seasons })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugin::Previous;
+
+    /// FNV-1a 64 of everything a build writes (plugins and data files, each with its length).
+    fn digest(m: &MultiOutput) -> u64 {
+        let mut parts: Vec<&[u8]> = vec![&m.esm, &m.esp, m.worlds_txt.as_bytes()];
+        for (name, text) in m.world_txts.iter().chain(&m.seasons) {
+            parts.push(name.as_bytes());
+            parts.push(text.as_bytes());
+        }
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for p in parts {
+            for b in (p.len() as u64).to_le_bytes().iter().chain(p) {
+                h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        h
+    }
+
+    /// The output is byte for byte what the tree of commit e809f80 (review wave 1) wrote for
+    /// the same input: the digests below were taken there, before `build_worlds` was split.
+    fn pin(label: &str, m: &MultiOutput, expected: u64) {
+        assert_eq!(digest(m), expected, "{label}: the plugins or data files differ from the pinned build ({:#018X})", digest(m));
+    }
 
     #[test]
     fn texture_sets_for_base_copies() {
@@ -1181,6 +1351,7 @@ mod tests {
         for large in [false, true] {
             let wa = Some(Workarounds { margin: 3 });
             let out = build(child, large, wa, &Rolling::default()).unwrap();
+            pin("child reverts", &out, if large { 0xFB2F_DCC7_5D42_BB3E } else { 0xE5A4_AFB7_7F44_556F });
             assert!(out.world_txts[0].1.ends_with("[Resets]\r\n2336,Child.esm\r\n"));
             std::fs::write(dir.join("DynDOLOD.esm"), &out.esm).unwrap();
             std::fs::write(dir.join("DynDOLOD.esp"), &out.esp).unwrap();
@@ -1205,6 +1376,25 @@ mod tests {
             drop(generated);
         }
         let off = build(child, false, None, &Rolling::default()).unwrap();
+        pin("child reverts, no workarounds", &off, 0x4D26_C751_239A_00F0);
+        // Children with a childworld configuration (bounds): one with its own LOD and a large
+        // reference (markers the DLL is told about), one on the parent's LOD (marker cells, new
+        // CELL records), with a terrain underside and a seasonal model on the parent.
+        for (uses_parent_lod, expected) in [(false, 0x5434_1E4E_DF9D_9CD5u64), (true, 0xF05F_E0C5_F163_BD3D)] {
+            let mut child = child.clone();
+            child.large_ref_cells.insert(0x0100_0920, (0, 0));
+            child.large_ref_cells.insert(0x0100_0922, (0, 0));
+            child.parent_flags = if uses_parent_lod { 0x02 } else { 0 };
+            let seasonal = HashMap::from([(0x810u32, (0x800u32, "rock_winter_lod.nif".to_string()))]);
+            let inputs = [WorldDynamic {
+                world: parent, dynamic: &dynamic, south_west: (-2, 3), lod_refs: &[0x811],
+                children: vec![ChildWorld { world: &child, revert_refs: selected.clone(), bounds: Some((0, 0, 1, 1)), no_navmesh_cells: true }],
+                underside: Some((512.0, vec![parent.form_id, child.form_id])), seasonal: vec![("WIN", seasonal)], child_copies: Vec::new(), child_copy_ids: HashMap::new(),
+            }];
+            let out = build_worlds(&lo, &inputs, &bases, 11, 21, "TOKEN", &Rolling::default(), Some(Workarounds { margin: 1 }), None).unwrap();
+            assert!(!out.seasons.is_empty());
+            pin("child with bounds", &out, expected);
+        }
         assert!(off.world_txts[0].1.ends_with("[Resets]\r\n"));
         drop(lo);
         drop(original);
@@ -1290,6 +1480,7 @@ mod tests {
                 &bases, 11, 21, "TOKEN", rolling, wa, None,
             );
             let out = build(&world, &Rolling::default()).unwrap();
+            pin("replacements", &out, if wa.is_some() { 0x494F_E918_7C2A_6DED } else { 0x9379_CC74_C527_0592 });
             let header_end = 24 + u32::from_le_bytes(out.esm[4..8].try_into().unwrap()) as usize;
             let onam: Vec<u32> = lodforge_esp::fields(&out.esm[24..header_end])
                 .filter(|f| f.sig.0 == *b"ONAM")
@@ -1343,6 +1534,7 @@ mod tests {
         let lo = test_load_order(&dir, 4);
         let first: Vec<DynamicRef> = vec![dynamic(0x811, "lod\\rock_a.nif"), dynamic(0x812, "lod\\rock_b.nif"), dynamic(0x813, "lod\\rock_a.nif")];
         let a = run(&lo, &first, "TOKEN", &Rolling::default());
+        pin("rolling, first build", &a, 0x1A77_298A_EDF7_9E3E);
 
         // Same input on top of the first build: identical plugins and data files.
         let (pm, pp) = (Previous::read(&a.esm).unwrap(), Previous::read(&a.esp).unwrap());
@@ -1357,6 +1549,7 @@ mod tests {
         let mut more = vec![dynamic(0x810, "lod\\rock_c.nif")];
         more.extend(first.iter().map(|d| dynamic(d.ref_id, &d.model)));
         let c = run(&lo, &more, "TOKEN", &Rolling { esm: Some(&pm), esp: Some(&pp), esm_next_object_id: 0 });
+        pin("rolling, one more reference", &c, 0x5EB9_6982_0C11_4953);
         // (old, new, added count): the reference in DynDOLOD.esp, its base copy in DynDOLOD.esm.
         for (old, new, n) in [(&pp, Previous::read(&c.esp).unwrap(), 1), (&pm, Previous::read(&c.esm).unwrap(), 1)] {
             for (key, ids) in &old.ids {
@@ -1435,6 +1628,8 @@ mod tests {
         // its ids from the plugin builder, after the reserved one.
         let three = |m2: &str| vec![(copy(0, 0x810), model.clone()), (copy(1, 0x811), model.clone()), (copy(2, 0x812), m2.to_string())];
         let b = build(three("lod\\rock_c.nif"), map.clone(), &rolling);
+        pin("child copies, first build", &a, 0x1BFA_DC94_A25E_8529);
+        pin("child copies, three copies", &b, 0x995A_CB0B_69F1_B851);
         let bm = Previous::read(&b.esm).unwrap();
         assert_eq!(bm.ids[&key(0x810)][0], first);
         assert_eq!(bm.ids[&key(0x811)][0], pm.next_object_id);

@@ -104,7 +104,23 @@ pub fn visible(
     grid_sw: (i32, i32),
     top: i32,
 ) -> Vec<QuadId> {
-    match mode {
+    visible_with_margin(mode, distances, cam, present, grid_sw, top).0
+}
+
+/// [`visible`], and how far the camera can move from `cam` before any block could switch
+/// level: the smallest difference between a block's distance and its switch distance among the
+/// choices made (a block's distance changes by at most the camera's move). Infinite when the
+/// answer does not depend on the camera.
+pub fn visible_with_margin(
+    mode: LodMode,
+    distances: &LodDistances,
+    cam: [f32; 2],
+    present: &HashSet<QuadId>,
+    grid_sw: (i32, i32),
+    top: i32,
+) -> (Vec<QuadId>, f32) {
+    let mut margin = f32::INFINITY;
+    let quads = match mode {
         LodMode::Single(level) => present
             .iter()
             .filter(|q| q.level == level)
@@ -120,11 +136,12 @@ pub fn visible(
             roots.dedup();
             let mut out = Vec::new();
             for r in roots {
-                descend(r, cam, distances, distance_mult, present, &mut out);
+                descend(r, cam, distances, distance_mult, present, &mut out, &mut margin);
             }
             out
         }
-    }
+    };
+    (quads, margin)
 }
 
 fn descend(
@@ -134,11 +151,14 @@ fn descend(
     mult: f32,
     present: &HashSet<QuadId>,
     out: &mut Vec<QuadId>,
+    margin: &mut f32,
 ) {
     let here = present.contains(&q);
     if let Some(children) = q.children() {
         let child_level = q.level / 2;
-        let split = q.distance_xy(cam) < d.switch_distance(child_level) * mult;
+        let (distance, switch) = (q.distance_xy(cam), d.switch_distance(child_level) * mult);
+        let split = distance < switch;
+        *margin = margin.min((distance - switch).abs());
         // Split when the camera is close enough, or when this block is missing and finer ones
         // exist (a finer block beats a hole); never split into nothing.
         let finer = children
@@ -146,7 +166,7 @@ fn descend(
             .any(|c| present.contains(c) || has_descendant(*c, present));
         if finer && (split || !here) {
             for c in children {
-                descend(c, cam, d, mult, present, out);
+                descend(c, cam, d, mult, present, out, margin);
             }
             return;
         }
@@ -238,6 +258,32 @@ mod tests {
             32,
         );
         assert!(far.iter().all(|q| q.level == 32));
+    }
+
+    /// A camera that stays inside the margin sees the same arrangement.
+    #[test]
+    fn margin_bounds_the_moves_that_change_nothing() {
+        let p = grid(&[4, 8, 16, 32], 128);
+        let d = LodDistances::default();
+        let mode = LodMode::Game { distance_mult: 1.0 };
+        let mut within = 0;
+        for i in 0..400 {
+            let cam = [(i * 7919 % 600_000) as f32 - 40_000.0, (i * 104_729 % 600_000) as f32 - 40_000.0];
+            let (base, margin) = visible_with_margin(mode, &d, cam, &p, (0, 0), 32);
+            assert_eq!(base, visible(mode, &d, cam, &p, (0, 0), 32));
+            assert!(margin >= 0.0);
+            // Moves of 90% of the margin in eight directions.
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                let step = (margin - 1.0).max(0.0) * 0.9;
+                let moved = [cam[0] + a.cos() * step, cam[1] + a.sin() * step];
+                assert_eq!(visible(mode, &d, moved, &p, (0, 0), 32), base, "camera {cam:?} moved by {step}");
+                within += usize::from(step > 100.0);
+            }
+        }
+        assert!(within > 500, "{within}");
+        // One level everywhere does not depend on the camera.
+        assert_eq!(visible_with_margin(LodMode::Single(8), &d, [0.0, 0.0], &p, (0, 0), 32).1, f32::INFINITY);
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use lodforge_btr::once_map::OnceMap;
 use lodforge_nif::{Nif, Segment};
 use rayon::prelude::*;
 
@@ -231,6 +232,8 @@ pub struct ObjectLod<'a> {
     pub buckets: Buckets,
     /// Model path (lower case) -> the model, `None` when missing or unreadable.
     meshes: HashMap<String, Option<Arc<LodMesh>>>,
+    /// Placement recipes by variant of a model part, worked out once ([`ObjectLod::resolve_part`]).
+    recipes: OnceMap<RecipeKey, Arc<Recipe<'a>>>,
     /// Import warnings (one line each) and the paths that could not be read.
     pub warnings: Vec<String>,
     pub missing_models: Vec<String>,
@@ -304,7 +307,7 @@ impl<'a> ObjectLod<'a> {
         missing_models.sort();
         let flat_lod_flag = export.number("FlatLODLevelLODFlag").unwrap_or(0.0).max(0.0) as usize;
         let brightness = ["Crown", "Trunk", "FlatTrunk"].map(|n| ["R", "G", "B"].map(|c| export.number(&format!("{n}Brightness{c}")).or_else(|| export.number(&format!("{n}Brightness"))).unwrap_or(1.0).clamp(0.0, 1.0)));
-        ObjectLod { export, atlas, opts, grid, stats: Stats::default(), buckets, meshes, warnings, missing_models, flat_lod_flag, brightness }
+        ObjectLod { export, atlas, opts, grid, stats: Stats::default(), buckets, meshes, recipes: OnceMap::new(), warnings, missing_models, flat_lod_flag, brightness }
     }
 
     pub fn levels(&self) -> Vec<i32> {
@@ -337,7 +340,9 @@ impl<'a> ObjectLod<'a> {
         let origin = q.origin();
         let inv = 1.0 / q.level as f32;
         let segments = if q.level == 4 { LOD4_SEGMENTS } else { 1 };
-        let mut chunks: BTreeMap<String, Vec<Chunk>> = BTreeMap::new();
+        let mut chunker = Chunker::new(origin, inv, segments);
+        // The grass cache is read before any geometry is placed.
+        let grass_cells = self.load_grass(q);
         let (mut placed, mut missing, mut billboards, mut billboards_missing, mut alt_used, mut total_tris, mut culled) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut atlased, mut reuv_parts, mut vc_white, mut overshoot_parts) = (0usize, 0usize, 0usize, 0usize);
         let view = if self.opts.remove_unseen_faces { self.opts.terrain.as_deref().map(|t| t.view(q)) } else { None };
@@ -350,7 +355,6 @@ impl<'a> ObjectLod<'a> {
             })
         });
         let mut instances: Vec<crate::instancing::Instance> = Vec::new();
-        let mut scratch = Scratch::default();
         for (n, &ri) in refs.iter().enumerate() {
             let r: &StaticRef = &self.export.statics[ri];
             let Some(model) = r.model(k) else { continue };
@@ -384,14 +388,8 @@ impl<'a> ObjectLod<'a> {
                         let seg = if q.level == 4 { q.segment_of(r.cell()) } else { 0 };
                         let lod_flag = self.flat_lod_flag > 0 && crate::grid::level_index(q.level) + 1 >= self.flat_lod_flag;
                         let b = crate::billboard::build(r, ft, &model_l, self.atlas, lod_flag);
-                        let list = chunks.entry(b.material.key.clone()).or_default();
-                        if list.last().is_none_or(|c| !c.fits(b.part.positions.len(), b.part.triangles.len())) {
-                            if !list.is_empty() {
-                                Stats::add(&self.stats.splits, 1);
-                            }
-                            list.push(Chunk::new(b.material, segments, ColorRule::AnyArray));
-                        }
-                        culled += list.last_mut().unwrap().append(&Geometry::of(&b.part, b.part.colors.as_deref()), &Xform::IDENTITY, &Mat3::IDENTITY, origin, inv, seg, view.as_ref().map(|v| (v, &rule)), None, &mut scratch);
+                        let key = b.material.key.clone();
+                        culled += chunker.add(&key, || b.material, ColorRule::AnyArray, &Geometry::of(&b.part, b.part.colors.as_deref()), &Xform::IDENTITY, &Mat3::IDENTITY, seg, view.as_ref().map(|v| (v, &rule)), None);
                         total_tris += b.part.triangles.len();
                     }
                     None => billboards_missing += 1,
@@ -413,89 +411,28 @@ impl<'a> ObjectLod<'a> {
             let model_hd = self.opts.hd.mesh_masks.iter().any(|m| model_l.contains(m.as_str()));
             let ctx = Context { class: class.clone(), large_ref: r.is_large_ref(), level: q.level, passthru, hd: &self.opts.hd, model_hd };
             let seg = if q.level == 4 { q.segment_of(r.cell()) } else { 0 };
-            for part in &mesh.parts {
+            for (pi, part) in mesh.parts.iter().enumerate() {
                 let alt = self.opts.alt_textures.textures_for(&r.ref_id, part.index, &part.name);
                 if alt.is_some() {
                     alt_used += 1;
                 }
                 let textures = alt.unwrap_or(&part.textures[..]);
-                // Atlas remap (spec 5): the shape's texture key has a row and its UVs fit the
-                // tolerance; a tiled shape with a mini-atlas row is re-cut first.
-                let glow_slot = match &part.shader {
-                    ShaderSource::Lighting(l) if l.flags2 & crate::material::SLSF2_GLOW_MAP != 0 => textures.get(2).map(String::as_str).unwrap_or(""),
-                    _ => "",
-                };
-                let tol = self.opts.atlas_tolerance;
-                let normal_slot = textures.get(1).map(String::as_str).unwrap_or("");
-                let alpha = AtlasMap::alpha_suffix(part.alpha);
-                // HD shapes keep their full texture (no HD shape sits on an atlas page in the
-                // DynDOLOD golden2; `objHD-LargeRef` on `mountainslab02linear.dds` in 4.-20.0).
-                let hd_part = crate::material::is_hd(&ctx, textures);
-                let mut remap = if hd_part { None } else { self.atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &part.uvs, tol) };
-                // A passthru shape takes one row only (golden2 `Tamriel.4.-28.16.bto`: the
-                // passthru `farmwindowinterior01lod.dds` shape stays on TexGen's LOD texture
-                // although the map chains it onto the big page).
-                if passthru && let Some(m) = &mut remap {
-                    m.rows.truncate(1);
+                // Everything about the part that does not depend on where the reference stands
+                // (the prepared geometry, the atlas remap, the material, the colours) is worked
+                // out once per variant of the part and kept (`resolve_part`).
+                let whiten = part.colors.is_some() && self.opts.vc.verdict(&r.full_model, &part.name) == VcVerdict::White;
+                let key = RecipeKey { mesh: Arc::as_ptr(mesh) as usize, part: pi, alt: alt.map_or(0, |a| a.as_ptr() as usize), class: class.clone(), large_ref: ctx.large_ref, level: q.level, whiten };
+                let recipe = self.recipes.get_or_init(&key, || Arc::new(self.resolve_part(&model_l, part, textures, &ctx, whiten)));
+                // From here on `part` is the prepared part (re-cut or shifted) when there is one.
+                let part: &MeshPart = recipe.part.as_ref().unwrap_or(part);
+                let remap = recipe.remap.as_ref();
+                reuv_parts += usize::from(recipe.reuv);
+                overshoot_parts += usize::from(recipe.overshoot);
+                if recipe.repeat_tiled {
+                    Stats::add(&self.stats.repeat_tiled_parts, 1);
                 }
-                // Generated models whose UVs repeat: their repeat tile (crate::tiling), UVs
-                // shifted by whole repeats (and cut every MAX_REPEATS where they span more).
-                // Any UV past the tile counts (not the atlas tolerance): a generated shape that
-                // overshot into neighbouring tiles would bleed off the page at edge tiles.
-                let tiled: Option<MeshPart>;
-                let wants_tile = !hd_part && glow_slot.is_empty() && crate::tiling::is_generated_model(&model_l) && crate::reuv::needs_recut(&part.uvs, ATLAS_UV_SLACK);
-                let part = match wants_tile.then(|| crate::tiling::tile_repeats(&part.uvs)).flatten() {
-                    Some(reps) => match crate::tiling::prepare(part, reps) {
-                        Some(p) => {
-                            // One repeat once shifted: the ordinary row (with its mini-atlas chain).
-                            let found = if reps == (1, 1) { self.atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, ATLAS_UV_SLACK) } else { self.atlas.lookup_tiled(&textures[0], normal_slot, alpha, reps).map(|row| crate::atlas_map::Remap { rows: vec![row] }) };
-                            match found {
-                                Some(m) => {
-                                    remap = Some(m);
-                                    Stats::add(&self.stats.repeat_tiled_parts, 1);
-                                    tiled = Some(p);
-                                    tiled.as_ref().unwrap()
-                                }
-                                None => part,
-                            }
-                        }
-                        None => part,
-                    },
-                    None => part,
-                };
-                let recut: Option<MeshPart>;
-                let unit_scale = remap.as_ref().is_some_and(|m| m.rows[0].scale.is_none_or(|s| s == (1.0, 1.0)));
-                let part = if remap.is_none() && self.opts.reuv && self.atlas.lookup(&textures[0], normal_slot, glow_slot, alpha).is_some() && !part.name.to_ascii_lowercase().contains("noreuv") {
-                    // A part the cut would grow past one shape stays uncut on its own texture.
-                    recut = crate::reuv::try_recut(part);
-                    match recut.as_ref() {
-                        Some(p) => {
-                            reuv_parts += 1;
-                            remap = self.atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, tol);
-                            p
-                        }
-                        None => part,
-                    }
-                } else if remap.is_some() && self.opts.recut_overshoot && unit_scale && crate::reuv::needs_recut(&part.uvs, ATLAS_UV_SLACK) {
-                    // Overshooting the tile: cut at the tile edges, every piece wraps into 0..1
-                    // (a part the cut would grow past one shape is remapped as it is).
-                    recut = crate::reuv::try_recut(part);
-                    match recut.as_ref().and_then(|p| self.atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, tol).map(|m| (p, m))) {
-                        Some((p, mut m)) => {
-                            if passthru {
-                                m.rows.truncate(1);
-                            }
-                            remap = Some(m);
-                            overshoot_parts += 1;
-                            p
-                        }
-                        None => part,
-                    }
-                } else {
-                    part
-                };
                 if page_uv_trace()
-                    && let Some(m) = &remap
+                    && let Some(m) = remap
                 {
                     let out: Vec<[f32; 2]> = part.uvs.iter().map(|uv| m.apply(*uv)).filter(|p| p[0] < -0.001 || p[0] > 1.001 || p[1] < -0.001 || p[1] > 1.001).collect();
                     if !out.is_empty() {
@@ -503,66 +440,18 @@ impl<'a> ObjectLod<'a> {
                         eprintln!("page-uv-trace\t{model_l}\t{}\t{}\trows {:?}\tuv {lo:?}..{hi:?}\tout {}", part.name, textures[0], m.rows.iter().map(|r| (&r.key, r.scale)).collect::<Vec<_>>(), out.len());
                     }
                 }
-                let row = remap.as_ref().map(|r| r.last());
+                let row = remap.map(|r| r.last());
                 if row.is_some() {
                     atlased += 1;
                 }
-                // Vertex colours (spec 3.2 / 7.3, open question 4; settled on the DynDOLOD
-                // golden2 by the LODFORGE_TRACE_GOLDEN study, spec 12.2): the VC side file
-                // whitens the LOD shapes it lists `False` (RGB 255, alpha kept: the golden keeps
-                // alpha 96 / 101 / 127 under white RGB); unlisted shapes keep their colours. A
-                // part "has colour" when some RGB is not white after that; it "has an array"
-                // when the source has one. At LOD 4 the merged shape decides (`Chunk::finish`):
-                // a plain shape or an atlased snow shape is coloured when some part has colour,
-                // a snow / ash shape on its own texture when some part has an array (the HD snow
-                // mountains are white with alpha), and the parts without get opaque white. At
-                // LOD 8 and 16 the golden does not merge: colour presence is part of the key,
-                // per part (plain / atlased / HD / LOD 16: has colour; snow on its own texture at
-                // LOD 8: has an array), and the parts without lose their array.
-                // `colors` is what the part's vertices are written with: the part's own array, a
-                // changed copy of it, or none (the geometry is never copied for it).
+                vc_white += usize::from(whiten);
                 let source: &MeshPart = part;
-                let mut colors: Option<Cow<'_, [[u8; 4]]>> = part.colors.as_deref().map(Cow::Borrowed);
-                if let Some(c) = &colors
-                    && self.opts.vc.verdict(&r.full_model, &part.name) == VcVerdict::White
-                {
-                    vc_white += 1;
-                    colors = Some(Cow::Owned(c.iter().map(|v| [255, 255, 255, v[3]]).collect()));
-                }
-                // Tree LOD brightness (spec 3.2): `Crown / Trunk / FlatTrunk Brightness` multiply
-                // the colours of shapes named so; passthru shapes write alpha 255 (golden2
-                // `fxwatertile01` / `fxwhitewater01` passthru shapes: alpha 255 where the source
-                // has 58 / 229).
-                if let Some(c) = &colors {
-                    let lower = part.name.to_ascii_lowercase();
-                    let mul = if lower.contains("flattrunk") {
-                        Some(self.brightness[2])
-                    } else if lower.contains("trunk") {
-                        Some(self.brightness[1])
-                    } else if lower.contains("crown") {
-                        Some(self.brightness[0])
-                    } else {
-                        None
-                    }
-                    .filter(|m| *m != [1.0; 3]);
-                    let opaque = passthru && c.iter().any(|v| v[3] != 255);
-                    if mul.is_some() || opaque {
-                        let m = mul.unwrap_or([1.0; 3]);
-                        let scale = |v: u8, f: f32| ((f32::from(v) * f).round() as i32).clamp(0, 255) as u8;
-                        colors = Some(Cow::Owned(c.iter().map(|v| [scale(v[0], m[0]), scale(v[1], m[1]), scale(v[2], m[2]), if opaque { 255 } else { v[3] }]).collect()));
-                    }
-                }
-                let mut material = Material::for_part(part, textures, &ctx, row);
-                if q.level > 4 {
-                    let has_color = colors.as_ref().is_some_and(|c| c.iter().any(|v| v[0] != 255 || v[1] != 255 || v[2] != 255));
-                    let own_snow = class.is_snow_or_ash() && row.is_none() && !material.hd && q.level == 8;
-                    let presence = if own_snow { colors.is_some() } else { has_color };
-                    material.key.push_str(if presence { "|c1" } else { "|c0" });
-                    if !presence {
-                        colors = None;
-                    }
-                }
-                let colors = colors.as_deref();
+                let colors: Option<&[[u8; 4]]> = match &recipe.colors {
+                    ColorPolicy::Own => part.colors.as_deref(),
+                    ColorPolicy::Replaced(c) => Some(c),
+                    ColorPolicy::Stripped => None,
+                };
+                let material = &recipe.material;
                 if trace_colors() {
                     // Per part: the source colour array (before whitening), the VC verdict, the
                     // source shader's vertex-colour / vertex-alpha bits, our decision.
@@ -611,56 +500,32 @@ impl<'a> ObjectLod<'a> {
                         n, part.triangles.len(), row.map_or("own", |_| "atlas"), sample(0), sample(n / 2), sample(n.saturating_sub(1)), format!("{}	key={}", gold.unwrap_or_default(), material.key)
                     );
                 }
-                let list = chunks.entry(material.key.clone()).or_default();
-                let needs_new = match list.last() {
-                    Some(c) => !c.fits(part.positions.len(), part.triangles.len()),
-                    None => true,
-                };
-                if needs_new {
-                    if !list.is_empty() {
-                        Stats::add(&self.stats.splits, 1);
-                    }
-                    list.push(Chunk::new(material, segments, if class.is_snow_or_ash() && row.is_none() { ColorRule::AnyArray } else { ColorRule::AnyColor }));
-                }
-                let chunk = list.last_mut().unwrap();
-                culled += chunk.append(&Geometry::of(part, colors), &xform, &rot, origin, inv, seg, view.as_ref().map(|v| (v, &rule)), remap.as_ref(), &mut scratch);
+                culled += chunker.add(&material.key, || material.clone(), recipe.rule, &Geometry::of(part, colors), &xform, &rot, seg, view.as_ref().map(|v| (v, &rule)), remap);
                 total_tris += part.triangles.len();
             }
         }
         // Grass LOD (spec 6.2, `grass`): the cache instances of the quad's cells, one shape list
         // filled cell by cell, one segment per shape, split at the vertex limit.
-        if q.level == 4
-            && let Some(g) = &self.opts.grass
-        {
-            let mut grass_chunks: Vec<Chunk> = Vec::new();
+        if let Some(g) = self.opts.grass.as_ref().filter(|_| q.level == 4) {
             let (mut grass_count, mut unmapped) = (0usize, 0usize);
-            for cy in q.y..q.y + 4 {
-                for cx in q.x..q.x + 4 {
-                    let Some(cell) = crate::grass::read_cell(g, (cx, cy)) else { continue };
-                    for (gt, insts) in &cell {
-                        grass_count += insts.len();
-                        if gt.billboard_1.is_empty() {
-                            unmapped += insts.len();
-                            continue;
-                        }
-                        crate::grass::for_each_quad(g, self.atlas, gt, insts, |quad| {
-                            let tris = &crate::grass::QUAD_TRIANGLES;
-                            if grass_chunks.last().is_none_or(|c| !c.fits(quad.positions.len(), tris.len())) {
-                                grass_chunks.push(Chunk::new(crate::grass::material(self.atlas, &gt.billboard_1), 1, ColorRule::AnyArray));
-                            }
-                            let (normals, tangents, bitangents) = ([quad.normal; 4], [quad.tangent; 4], [quad.bitangent; 4]);
-                            let part = Geometry { positions: &quad.positions, uvs: &quad.uvs, normals: &normals, tangents: &tangents, bitangents: &bitangents, colors: Some(&quad.colors), triangles: tris };
-                            grass_chunks.last_mut().unwrap().append(&part, &Xform::IDENTITY, &Mat3::IDENTITY, origin, inv, 0, None, None, &mut scratch);
-                            total_tris += tris.len();
-                        });
+            for cell in &grass_cells {
+                for (gt, insts) in cell {
+                    grass_count += insts.len();
+                    if gt.billboard_1.is_empty() {
+                        unmapped += insts.len();
+                        continue;
                     }
+                    crate::grass::for_each_quad(g, self.atlas, gt, insts, |quad| {
+                        let tris = &crate::grass::QUAD_TRIANGLES;
+                        let (normals, tangents, bitangents) = ([quad.normal; 4], [quad.tangent; 4], [quad.bitangent; 4]);
+                        let part = Geometry { positions: &quad.positions, uvs: &quad.uvs, normals: &normals, tangents: &tangents, bitangents: &bitangents, colors: Some(&quad.colors), triangles: tris };
+                        chunker.add_grass(|| crate::grass::material(self.atlas, &gt.billboard_1), &part);
+                        total_tris += tris.len();
+                    });
                 }
             }
             Stats::add(&self.stats.grass_instances, grass_count);
             Stats::add(&self.stats.grass_unmapped, unmapped);
-            if !grass_chunks.is_empty() {
-                chunks.entry(format!("~grass|{}", crate::grass::NAME)).or_default().extend(grass_chunks);
-            }
         }
         Stats::add(&self.stats.placed, placed);
         Stats::add(&self.stats.missing_meshes, missing);
@@ -673,20 +538,44 @@ impl<'a> ObjectLod<'a> {
         Stats::add(&self.stats.reuv_parts, reuv_parts);
         Stats::add(&self.stats.overshoot_parts, overshoot_parts);
         Stats::add(&self.stats.vc_whitened, vc_white);
-        let mut shapes: Vec<BuiltShape> = Vec::new();
-        for list in chunks.into_values() {
-            for c in list {
-                if c.tri_count == 0 {
-                    continue;
+        Stats::add(&self.stats.splits, chunker.splits);
+        self.output(q, chunker, placed, instances)
+    }
+
+    /// The grass cache instances of the quad's cells, cell by cell (south to north, west to
+    /// east); empty above LOD4 and without grass inputs.
+    fn load_grass(&self, q: &Quad) -> Vec<Vec<(crate::grass::GrassType, Vec<crate::grass::Instance>)>> {
+        let mut cells = Vec::new();
+        if q.level == 4
+            && let Some(g) = &self.opts.grass
+        {
+            for cy in q.y..q.y + 4 {
+                for cx in q.x..q.x + 4 {
+                    let Some(cell) = crate::grass::read_cell(g, (cx, cy)) else { continue };
+                    cells.push(cell);
                 }
-                if c.material.passthru {
-                    Stats::add(&self.stats.passthru, 1);
-                }
-                if c.material.hd {
-                    Stats::add(&self.stats.hd_shapes, 1);
-                }
-                shapes.push(c.finish());
             }
+        }
+        cells
+    }
+
+    /// The output step: the chunks become shapes, the shapes a file (and, at LOD4, the cells of
+    /// the object height map). `None` for a quad without geometry and without placements.
+    fn output(&self, q: &Quad, chunker: Chunker, placed: usize, instances: Vec<crate::instancing::Instance>) -> Option<BuiltQuad> {
+        let k = crate::grid::level_index(q.level);
+        let origin = q.origin();
+        let mut shapes: Vec<BuiltShape> = Vec::new();
+        for c in chunker.finish() {
+            if c.tri_count == 0 {
+                continue;
+            }
+            if c.material.passthru {
+                Stats::add(&self.stats.passthru, 1);
+            }
+            if c.material.hd {
+                Stats::add(&self.stats.hd_shapes, 1);
+            }
+            shapes.push(c.finish());
         }
         // A quad whose references all lost their triangles still gets a file with the bare root
         // node (golden: `Tamriel.4.-20.40.bto`, 236 bytes).
@@ -705,6 +594,249 @@ impl<'a> ObjectLod<'a> {
         let shape_count = shapes.len();
         let nif = crate::bto::assemble(q, shapes);
         Some(BuiltQuad { quad: *q, nif, shapes: shape_count, triangles, vertices, heights, instances })
+    }
+}
+
+/// The chunker: the shape lists of a quad by material key, each list filled until a part no
+/// longer fits its last shape (65,535 vertices or triangles), and the grass shapes, which fill
+/// a list of their own quad by quad.
+struct Chunker {
+    chunks: BTreeMap<String, Vec<Chunk>>,
+    grass: Vec<Chunk>,
+    scratch: Scratch,
+    /// The quad's world origin and 1 / level: positions are stored block-local, level-scaled.
+    origin: [f32; 3],
+    inv: f32,
+    /// Triangle ranges per shape (16 at LOD4, else 1).
+    segments: usize,
+    /// Shapes started because the one before was full.
+    splits: usize,
+}
+
+impl Chunker {
+    fn new(origin: [f32; 3], inv: f32, segments: usize) -> Chunker {
+        Chunker { chunks: BTreeMap::new(), grass: Vec::new(), scratch: Scratch::default(), origin, inv, segments, splits: 0 }
+    }
+
+    /// Appends a part to the shape list of `key` (a new shape of `material()` when the list is
+    /// empty or its last shape is full); returns the triangles hidden under the terrain.
+    #[allow(clippy::too_many_arguments)]
+    fn add(&mut self, key: &str, material: impl FnOnce() -> Material, rule: ColorRule, part: &Geometry<'_>, xform: &Xform, rot: &Mat3, seg: usize, hidden: Option<(&TerrainView<'_, '_>, &HiddenRule)>, atlas: Option<&crate::atlas_map::Remap<'_>>) -> usize {
+        if !self.chunks.contains_key(key) {
+            self.chunks.insert(key.to_string(), Vec::new());
+        }
+        let list = self.chunks.get_mut(key).unwrap();
+        if list.last().is_none_or(|c| !c.fits(part.positions.len(), part.triangles.len())) {
+            if !list.is_empty() {
+                self.splits += 1;
+            }
+            list.push(Chunk::new(material(), self.segments, rule));
+        }
+        list.last_mut().unwrap().append(part, xform, rot, self.origin, self.inv, seg, hidden, atlas, &mut self.scratch)
+    }
+
+    /// Appends a grass quad (world space, one segment, never hidden) to the grass shapes.
+    fn add_grass(&mut self, material: impl FnOnce() -> Material, part: &Geometry<'_>) {
+        if self.grass.last().is_none_or(|c| !c.fits(part.positions.len(), part.triangles.len())) {
+            self.grass.push(Chunk::new(material(), 1, ColorRule::AnyArray));
+        }
+        self.grass.last_mut().unwrap().append(part, &Xform::IDENTITY, &Mat3::IDENTITY, self.origin, self.inv, 0, None, None, &mut self.scratch);
+    }
+
+    /// Every shape in output order: by material key, the grass shapes under their own key.
+    fn finish(mut self) -> impl Iterator<Item = Chunk> {
+        if !self.grass.is_empty() {
+            self.chunks.entry(format!("~grass|{}", crate::grass::NAME)).or_default().extend(self.grass);
+        }
+        self.chunks.into_values().flatten()
+    }
+}
+
+/// What a placement recipe depends on: the model's part, the texture set it is drawn with, the
+/// reference's material class and large-reference flag, the level, and the VC side file's
+/// verdict. (The model path, and with it the passthru and HD masks, follow from the mesh.)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RecipeKey {
+    /// Address of the loaded model (stable while the builder lives).
+    mesh: usize,
+    /// Position of the part in the model.
+    part: usize,
+    /// Address of the AltTextures entry's texture set, 0 for the part's own textures.
+    alt: usize,
+    class: MaterialClass,
+    large_ref: bool,
+    level: i32,
+    /// The VC side file whitens the part's colours.
+    whiten: bool,
+}
+
+/// The colours a part's vertices are written with.
+#[derive(Debug, Clone, PartialEq)]
+enum ColorPolicy {
+    /// The part's own array (or none when it has none).
+    Own,
+    /// A changed copy: VC whitening, tree brightness, opaque passthru alpha.
+    Replaced(Vec<[u8; 4]>),
+    /// The part loses its array (a part without colour presence above LOD 4).
+    Stripped,
+}
+
+/// How one variant of a model's part goes into the merged shapes, whatever the reference's
+/// transform ([`ObjectLod::resolve_part`]): the same for every placement with the same
+/// [`RecipeKey`].
+struct Recipe<'a> {
+    /// The part as it is appended when it had to be prepared (shifted onto a repeat tile or
+    /// re-cut at the tile edges); `None` for the model's part as loaded.
+    part: Option<MeshPart>,
+    /// The atlas rows its UVs go through.
+    remap: Option<crate::atlas_map::Remap<'a>>,
+    colors: ColorPolicy,
+    /// The material with its grouping key (the id of the shape list it joins).
+    material: Material,
+    /// How the merged shape decides its colour presence.
+    rule: ColorRule,
+    /// Counters of the build statistics this variant adds to per placement.
+    reuv: bool,
+    overshoot: bool,
+    repeat_tiled: bool,
+}
+
+impl<'a> ObjectLod<'a> {
+    /// The placement recipe of `part` of the model `model_l`, drawn with `textures` (its own or
+    /// an AltTextures entry) under `ctx`; `whiten` is the VC side file's verdict for it. Pure:
+    /// no statistics, no output, nothing of the reference but what `ctx` and `whiten` carry.
+    fn resolve_part(&self, model_l: &str, part: &MeshPart, textures: &[String], ctx: &Context<'_>, whiten: bool) -> Recipe<'a> {
+        let atlas: &'a AtlasMap = self.atlas;
+        let (class, passthru, level) = (&ctx.class, ctx.passthru, ctx.level);
+        let (mut reuv, mut overshoot, mut repeat_tiled) = (false, false, false);
+        // Atlas remap (spec 5): the shape's texture key has a row and its UVs fit the
+        // tolerance; a tiled shape with a mini-atlas row is re-cut first.
+        let glow_slot = match &part.shader {
+            ShaderSource::Lighting(l) if l.flags2 & crate::material::SLSF2_GLOW_MAP != 0 => textures.get(2).map(String::as_str).unwrap_or(""),
+            _ => "",
+        };
+        let tol = self.opts.atlas_tolerance;
+        let normal_slot = textures.get(1).map(String::as_str).unwrap_or("");
+        let alpha = AtlasMap::alpha_suffix(part.alpha);
+        // HD shapes keep their full texture (no HD shape sits on an atlas page in the
+        // DynDOLOD golden2; `objHD-LargeRef` on `mountainslab02linear.dds` in 4.-20.0).
+        let hd_part = crate::material::is_hd(ctx, textures);
+        let mut remap = if hd_part { None } else { atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &part.uvs, tol) };
+        // A passthru shape takes one row only (golden2 `Tamriel.4.-28.16.bto`: the
+        // passthru `farmwindowinterior01lod.dds` shape stays on TexGen's LOD texture
+        // although the map chains it onto the big page).
+        if passthru && let Some(m) = &mut remap {
+            m.rows.truncate(1);
+        }
+        // Generated models whose UVs repeat: their repeat tile (crate::tiling), UVs
+        // shifted by whole repeats (and cut every MAX_REPEATS where they span more).
+        // Any UV past the tile counts (not the atlas tolerance): a generated shape that
+        // overshot into neighbouring tiles would bleed off the page at edge tiles.
+        let mut tiled: Option<MeshPart> = None;
+        let wants_tile = !hd_part && glow_slot.is_empty() && crate::tiling::is_generated_model(model_l) && crate::reuv::needs_recut(&part.uvs, ATLAS_UV_SLACK);
+        if let Some(reps) = wants_tile.then(|| crate::tiling::tile_repeats(&part.uvs)).flatten()
+            && let Some(p) = crate::tiling::prepare(part, reps)
+        {
+            // One repeat once shifted: the ordinary row (with its mini-atlas chain).
+            let found = if reps == (1, 1) { atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, ATLAS_UV_SLACK) } else { atlas.lookup_tiled(&textures[0], normal_slot, alpha, reps).map(|row| crate::atlas_map::Remap { rows: vec![row] }) };
+            if let Some(m) = found {
+                remap = Some(m);
+                repeat_tiled = true;
+                tiled = Some(p);
+            }
+        }
+        let mut recut: Option<MeshPart> = None;
+        {
+            let part = tiled.as_ref().unwrap_or(part);
+            let unit_scale = remap.as_ref().is_some_and(|m| m.rows[0].scale.is_none_or(|s| s == (1.0, 1.0)));
+            if remap.is_none() && self.opts.reuv && atlas.lookup(&textures[0], normal_slot, glow_slot, alpha).is_some() && !part.name.to_ascii_lowercase().contains("noreuv") {
+                // A part the cut would grow past one shape stays uncut on its own texture.
+                if let Some(p) = crate::reuv::try_recut(part) {
+                    reuv = true;
+                    remap = atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, tol);
+                    recut = Some(p);
+                }
+            } else if remap.is_some() && self.opts.recut_overshoot && unit_scale && crate::reuv::needs_recut(&part.uvs, ATLAS_UV_SLACK) {
+                // Overshooting the tile: cut at the tile edges, every piece wraps into 0..1
+                // (a part the cut would grow past one shape is remapped as it is).
+                if let Some((p, mut m)) = crate::reuv::try_recut(part).and_then(|p| atlas.resolve(&textures[0], normal_slot, glow_slot, alpha, &p.uvs, tol).map(|m| (p, m))) {
+                    if passthru {
+                        m.rows.truncate(1);
+                    }
+                    remap = Some(m);
+                    overshoot = true;
+                    recut = Some(p);
+                }
+            }
+        }
+        // The part as appended: re-cut, else shifted onto its repeat tile, else as loaded.
+        let prepared = recut.or(tiled);
+        let (colors, material, rule) = {
+            let part = prepared.as_ref().unwrap_or(part);
+            let row = remap.as_ref().map(|r| r.last());
+            // Vertex colours (spec 3.2 / 7.3, open question 4; settled on the DynDOLOD
+            // golden2 by the LODFORGE_TRACE_GOLDEN study, spec 12.2): the VC side file
+            // whitens the LOD shapes it lists `False` (RGB 255, alpha kept: the golden keeps
+            // alpha 96 / 101 / 127 under white RGB); unlisted shapes keep their colours. A
+            // part "has colour" when some RGB is not white after that; it "has an array"
+            // when the source has one. At LOD 4 the merged shape decides (`Chunk::finish`):
+            // a plain shape or an atlased snow shape is coloured when some part has colour,
+            // a snow / ash shape on its own texture when some part has an array (the HD snow
+            // mountains are white with alpha), and the parts without get opaque white. At
+            // LOD 8 and 16 the golden does not merge: colour presence is part of the key,
+            // per part (plain / atlased / HD / LOD 16: has colour; snow on its own texture at
+            // LOD 8: has an array), and the parts without lose their array.
+            // `colors` is what the part's vertices are written with: the part's own array, a
+            // changed copy of it, or none (the geometry is never copied for it).
+            let mut colors: Option<Cow<'_, [[u8; 4]]>> = part.colors.as_deref().map(Cow::Borrowed);
+            if let Some(c) = &colors
+                && whiten
+            {
+                colors = Some(Cow::Owned(c.iter().map(|v| [255, 255, 255, v[3]]).collect()));
+            }
+            // Tree LOD brightness (spec 3.2): `Crown / Trunk / FlatTrunk Brightness` multiply
+            // the colours of shapes named so; passthru shapes write alpha 255 (golden2
+            // `fxwatertile01` / `fxwhitewater01` passthru shapes: alpha 255 where the source
+            // has 58 / 229).
+            if let Some(c) = &colors {
+                let lower = part.name.to_ascii_lowercase();
+                let mul = if lower.contains("flattrunk") {
+                    Some(self.brightness[2])
+                } else if lower.contains("trunk") {
+                    Some(self.brightness[1])
+                } else if lower.contains("crown") {
+                    Some(self.brightness[0])
+                } else {
+                    None
+                }
+                .filter(|m| *m != [1.0; 3]);
+                let opaque = passthru && c.iter().any(|v| v[3] != 255);
+                if mul.is_some() || opaque {
+                    let m = mul.unwrap_or([1.0; 3]);
+                    let scale = |v: u8, f: f32| ((f32::from(v) * f).round() as i32).clamp(0, 255) as u8;
+                    colors = Some(Cow::Owned(c.iter().map(|v| [scale(v[0], m[0]), scale(v[1], m[1]), scale(v[2], m[2]), if opaque { 255 } else { v[3] }]).collect()));
+                }
+            }
+            let mut material = Material::for_part(part, textures, ctx, row);
+            if level > 4 {
+                let has_color = colors.as_ref().is_some_and(|c| c.iter().any(|v| v[0] != 255 || v[1] != 255 || v[2] != 255));
+                let own_snow = class.is_snow_or_ash() && row.is_none() && !material.hd && level == 8;
+                let presence = if own_snow { colors.is_some() } else { has_color };
+                material.key.push_str(if presence { "|c1" } else { "|c0" });
+                if !presence {
+                    colors = None;
+                }
+            }
+            let policy = match colors {
+                Some(Cow::Owned(c)) => ColorPolicy::Replaced(c),
+                Some(Cow::Borrowed(_)) => ColorPolicy::Own,
+                None if part.colors.is_some() => ColorPolicy::Stripped,
+                None => ColorPolicy::Own,
+            };
+            let rule = if class.is_snow_or_ash() && row.is_none() { ColorRule::AnyArray } else { ColorRule::AnyColor };
+            (policy, material, rule)
+        };
+        Recipe { part: prepared, remap, colors, material, rule, reuv, overshoot, repeat_tiled }
     }
 }
 

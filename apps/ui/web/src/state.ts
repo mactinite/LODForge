@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { BuildEvent, BuildExit, COMMANDS, EVENTS, invoke, listen } from "./backend";
-import { Values, toArgs } from "./options";
-import { LogLine, classify } from "./stages";
+import { LogLine, Values, classify, toArgs } from "./catalog";
 
 /** A value kept in localStorage under `lodforge.<key>` (ignored when storage is unavailable). */
 export function useStored<T>(key: string, initial: T): [T, (v: T | ((p: T) => T)) => void] {

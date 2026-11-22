@@ -13,6 +13,7 @@ pub mod atmosphere;
 pub mod camera;
 pub mod checks;
 pub mod files;
+pub mod frameplan;
 pub mod headless;
 pub mod impostors;
 pub mod lodselect;

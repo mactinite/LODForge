@@ -4,7 +4,7 @@ import { BarChart } from "@mantine/charts";
 import { IconAlertTriangle, IconCheck, IconPlayerStop } from "@tabler/icons-react";
 
 import { BuildState, buildOk } from "../state";
-import { LogLine, STAGE_LABELS, stageLabel } from "../stages";
+import { LogLine, stageIsRuntime, stageLabel } from "../catalog";
 
 /** How often the elapsed time of a running build is redrawn (ms). */
 const ELAPSED_TICK_MS = 1000;
@@ -41,7 +41,7 @@ export function BuildPanel({ state, expected, onCancel }: { state: BuildState; e
   );
   // Running stages, for the line under the progress bar (the terrain lane runs beside the object stages).
   const running = state.stages.filter((s) => s.state === "running");
-  const runtimeMs = state.stages.filter((s) => STAGE_LABELS[s.stage]?.runtime && s.ms !== null).reduce((a, s) => a + (s.ms ?? 0), 0);
+  const runtimeMs = state.stages.filter((s) => stageIsRuntime(s.stage) && s.ms !== null).reduce((a, s) => a + (s.ms ?? 0), 0);
   if (!state.startedAt) return null;
   return (
     <Stack>
@@ -112,7 +112,7 @@ export function BuildPanel({ state, expected, onCancel }: { state: BuildState; e
                     <Table.Td>{s.world}</Table.Td>
                     <Table.Td>
                       {stageLabel(s.stage)}
-                      {STAGE_LABELS[s.stage]?.runtime && (
+                      {stageIsRuntime(s.stage) && (
                         <Badge size="xs" variant="light" color="teal" ml={6}>
                           runtime
                         </Badge>

@@ -79,9 +79,10 @@ pub struct OcclusionArgs {
     /// Worldspaces; default: every worldspace with object LOD files in `--out`.
     #[arg(long, value_delimiter = ',')]
     pub worlds: Vec<String>,
-    /// Rule preset of the build the output came from (default Medium, as `build`).
-    #[arg(long, default_value = "Medium")]
-    pub preset: String,
+    /// Rule preset of the build the output came from (default: the one its `Build.txt` records,
+    /// else Medium, as `build`).
+    #[arg(long)]
+    pub preset: Option<String>,
 }
 
 pub fn occlusion(a: &OcclusionArgs) -> Result<()> {
@@ -94,7 +95,13 @@ pub fn occlusion(a: &OcclusionArgs) -> Result<()> {
         p.vfs.add_loose_root(&a.out)?;
     }
     let dir = a.profile.dyndolod_config_dir();
-    let c = crate::dyndolod_build::Config::load(&p, &dir, &a.preset, false)?;
+    // The configuration the output was built with (its `Build.txt`; the defaults for an output
+    // that records none), with the preset the command line names.
+    let mut settings = crate::dyndolod_build::BuildSettings::of_output(&a.out);
+    if let Some(preset) = &a.preset {
+        settings.preset = preset.clone();
+    }
+    let c = crate::dyndolod_build::Config::for_build(&p, &dir, &settings)?;
     let worlds: Vec<String> = if a.worlds.is_empty() {
         let terrain = a.out.join("meshes").join("terrain");
         let mut v: Vec<String> = std::fs::read_dir(&terrain).with_context(|| format!("listing {}", terrain.display()))?.flatten().filter(|e| e.path().join("Objects").is_dir()).filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();

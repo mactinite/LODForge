@@ -24,6 +24,7 @@
 //! - skirts (3.8): a vertical quad under every border edge, depth per level;
 //! - water planes (3.9): one cell quad per cell whose water lies above its lowest height.
 
+use crate::geometry::rasterize_triangle;
 use crate::greedy::Greedy;
 use crate::input::{CELL_STEPS, CELL_UNITS, GRID, HeightField, STEP_UNITS};
 use crate::profile;
@@ -168,6 +169,9 @@ fn quadrant_bit(east: bool, north: bool) -> u8 {
 /// Width of the shore band of [`ShoreStats`] in grid steps (128 game units each).
 pub const SHORE_BAND: usize = 4;
 
+/// Barycentric tolerance of the [`ShoreStats`] surface sampling.
+const SHORE_EPS: f64 = 1e-9;
+
 /// [`ShoreStats`] of a quad: the mesh surface (triangles over grid points, heights `zmod`) is
 /// sampled at every grid point and compared with the source heights `z` and the water `water`
 /// (local units, NaN = no water).
@@ -176,26 +180,14 @@ fn shore_stats(n: usize, z: &[f32], water: &[f32], zmod: &[f32], points: &[(usiz
     for t in triangles {
         let p = t.map(|v| points[v as usize]);
         let h = p.map(|(i, j)| zmod[j * n + i]);
-        let (x0, x1) = (p.iter().map(|q| q.0).min().unwrap(), p.iter().map(|q| q.0).max().unwrap());
-        let (y0, y1) = (p.iter().map(|q| q.1).min().unwrap(), p.iter().map(|q| q.1).max().unwrap());
         let f = |a: (usize, usize)| (a.0 as f64, a.1 as f64);
         let (a, b, c) = (f(p[0]), f(p[1]), f(p[2]));
-        let det = (b.1 - c.1) * (a.0 - c.0) + (c.0 - b.0) * (a.1 - c.1);
-        if det == 0.0 {
-            continue;
-        }
-        for j in y0..=y1 {
-            for i in x0..=x1 {
-                let (x, y) = (i as f64, j as f64);
-                let l0 = ((b.1 - c.1) * (x - c.0) + (c.0 - b.0) * (y - c.1)) / det;
-                let l1 = ((c.1 - a.1) * (x - c.0) + (a.0 - c.0) * (y - c.1)) / det;
-                let l2 = 1.0 - l0 - l1;
-                if l0 < -1e-9 || l1 < -1e-9 || l2 < -1e-9 {
-                    continue;
-                }
-                surface[j * n + i] = (l0 * f64::from(h[0]) + l1 * f64::from(h[1]) + l2 * f64::from(h[2])) as f32;
-            }
-        }
+        // The corners are grid points, so the weights are exact quotients of integers; only a
+        // triangle of no area at all is skipped, and the last triangle over a point keeps it.
+        let whole = ((0, 0), (n as i32 - 1, n as i32 - 1));
+        rasterize_triangle(a, b, c, whole, SHORE_EPS, f64::MIN_POSITIVE, |i, j, [l0, l1, l2]| {
+            surface[j as usize * n + i as usize] = (l0 * f64::from(h[0]) + l1 * f64::from(h[1]) + l2 * f64::from(h[2])) as f32;
+        });
     }
     // Shore band: dry points near a wet one (separable max filter of the wet mask).
     let wet: Vec<bool> = (0..n * n).map(|k| !water[k].is_nan() && z[k] < water[k]).collect();
@@ -240,15 +232,65 @@ pub fn build_quad(
     qy: i32,
     covered: Coverage<'_>,
 ) -> Result<QuadMesh, String> {
+    build_quad_with(field, opts, qx, qy, covered, true)
+}
+
+/// [`build_quad`]; with `shore` false the [`ShoreStats`] are left at zero (the underside, which
+/// has no water and reports none).
+pub(crate) fn build_quad_with(
+    field: &HeightField<'_>,
+    opts: &QuadOptions,
+    qx: i32,
+    qy: i32,
+    covered: Coverage<'_>,
+    shore: bool,
+) -> Result<QuadMesh, String> {
     let level = opts.level;
     if level_index_checked(level).is_none() {
         return Err(format!("quad {level}.{qx}.{qy}: {level} is not a LOD level (4, 8, 16 or 32)"));
     }
-    let lvl = level as f32;
-    let cells = level as usize;
-    let n = cells * CELL_STEPS as usize + 1;
-    let step = STEP_UNITS / lvl;
+    let frame = Frame { level, qx, qy, lvl: level as f32, cells: level as usize, n: level as usize * CELL_STEPS as usize + 1 };
+    let samples = sample(field, opts, &frame);
+    let coverage = QuadCoverage::classify(&frame, covered);
+    let unseen = optimize_unseen(opts, &frame, &samples);
+    let mesh = triangulate(opts, &frame, &unseen, &coverage)?;
+    let mut land = emit_land(opts, &frame, &unseen.zmod, &mesh);
+    let shore = if shore { shore_stats(frame.n, &samples.z, &samples.water, &unseen.zmod, &mesh.grid_points, &mesh.triangles) } else { ShoreStats::default() };
+    emit_skirts(opts, &frame, &mesh.grid_points, &mut land)?;
+    let water = water_cells(field, opts, &frame);
+    Ok(QuadMesh {
+        level,
+        x: qx,
+        y: qy,
+        land,
+        water,
+        max_error: mesh.max_error,
+        budget_hit: mesh.budget_hit,
+        shore,
+    })
+}
 
+/// The quad being built: its level, its south-west cell and its grid.
+struct Frame {
+    level: i32,
+    qx: i32,
+    qy: i32,
+    /// The level as the divisor of heights (local units = game units / level).
+    lvl: f32,
+    /// Cells per side.
+    cells: usize,
+    /// Grid points per side.
+    n: usize,
+}
+
+/// Stage 1: heights and water per grid point, in local units (water NaN = none).
+struct Samples {
+    z: Vec<f32>,
+    water: Vec<f32>,
+}
+
+fn sample(field: &HeightField<'_>, opts: &QuadOptions, f: &Frame) -> Samples {
+    let (n, lvl, qx, qy) = (f.n, f.lvl, f.qx, f.qy);
     // Heights and water per grid point, in local units.
     let mut z = vec![0f32; n * n];
     let mut water = vec![f32::NAN; n * n];
@@ -264,55 +306,92 @@ pub fn build_quad(
             }
         }
     }
+    Samples { z, water }
+}
 
-    // Coverage per quadrant of the quad (2 x 2 per cell).
-    let qn = cells * 2;
-    let mut quadrant_covered = vec![true; qn * qn];
-    let mut any_uncovered = false;
-    for qj in 0..qn {
-        for qi in 0..qn {
-            let bit = quadrant_bit(qi % 2 == 1, qj % 2 == 1);
-            let c = covered(qx + (qi / 2) as i32, qy + (qj / 2) as i32, bit);
-            quadrant_covered[qj * qn + qi] = c;
-            any_uncovered |= !c;
+/// Where a grid point lies relative to the land quadrants that carry terrain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// Every quadrant touching the point is covered.
+    Covered,
+    /// On the boundary of an uncovered region.
+    Boundary,
+    /// Inside an uncovered region.
+    Uncovered,
+}
+
+/// Stage 2: which land quadrants of the quad carry terrain (2 x 2 per cell), and where the
+/// coverage of the neighbouring quads changes along the quad's border.
+struct QuadCoverage {
+    /// Grid points per side of the quad.
+    n: usize,
+    /// Quadrants per side.
+    qn: usize,
+    quadrant_covered: Vec<bool>,
+    any_uncovered: bool,
+    /// Per side (west, east, south, north) and quadrant line `k` (grid point k * 16).
+    neighbour_break: Vec<bool>,
+    any_break: bool,
+}
+
+impl QuadCoverage {
+    fn classify(f: &Frame, covered: Coverage<'_>) -> QuadCoverage {
+        let (n, cells, qx, qy) = (f.n, f.cells, f.qx, f.qy);
+        // Coverage per quadrant of the quad (2 x 2 per cell).
+        let qn = cells * 2;
+        let mut quadrant_covered = vec![true; qn * qn];
+        let mut any_uncovered = false;
+        for qj in 0..qn {
+            for qi in 0..qn {
+                let bit = quadrant_bit(qi % 2 == 1, qj % 2 == 1);
+                let c = covered(qx + (qi / 2) as i32, qy + (qj / 2) as i32, bit);
+                quadrant_covered[qj * qn + qi] = c;
+                any_uncovered |= !c;
+            }
         }
-    }
-    // Where the coverage of a neighbouring quad changes along this quad's border (one of the
-    // two quadrants across the border covered, the other not), the neighbour pre-inserts that
-    // border point as the end of its hole. This quad pre-inserts it too: then both sides hand
-    // the same fixed points to the border profile and select the same border vertices where both
-    // have land. Per side (west, east, south, north) and quadrant line `k` (grid point k * 16).
-    let quadrant_at = |qi: i64, qj: i64| -> bool {
-        let bit = quadrant_bit(qi.rem_euclid(2) == 1, qj.rem_euclid(2) == 1);
-        covered(qx + qi.div_euclid(2) as i32, qy + qj.div_euclid(2) as i32, bit)
-    };
-    let mut neighbour_break = vec![false; 4 * (qn + 1)];
-    let mut any_break = false;
-    for k in 1..qn {
-        let (a, b, far) = (k as i64 - 1, k as i64, qn as i64);
-        let sides = [
-            quadrant_at(-1, a) != quadrant_at(-1, b),
-            quadrant_at(far, a) != quadrant_at(far, b),
-            quadrant_at(a, -1) != quadrant_at(b, -1),
-            quadrant_at(a, far) != quadrant_at(b, far),
-        ];
-        for (side, &changes) in sides.iter().enumerate() {
-            neighbour_break[side * (qn + 1) + k] = changes;
-            any_break |= changes;
+        // Where the coverage of a neighbouring quad changes along this quad's border (one of the
+        // two quadrants across the border covered, the other not), the neighbour pre-inserts that
+        // border point as the end of its hole. This quad pre-inserts it too: then both sides hand
+        // the same fixed points to the border profile and select the same border vertices where both
+        // have land. Per side (west, east, south, north) and quadrant line `k` (grid point k * 16).
+        let quadrant_at = |qi: i64, qj: i64| -> bool {
+            let bit = quadrant_bit(qi.rem_euclid(2) == 1, qj.rem_euclid(2) == 1);
+            covered(qx + qi.div_euclid(2) as i32, qy + qj.div_euclid(2) as i32, bit)
+        };
+        let mut neighbour_break = vec![false; 4 * (qn + 1)];
+        let mut any_break = false;
+        for k in 1..qn {
+            let (a, b, far) = (k as i64 - 1, k as i64, qn as i64);
+            let sides = [
+                quadrant_at(-1, a) != quadrant_at(-1, b),
+                quadrant_at(far, a) != quadrant_at(far, b),
+                quadrant_at(a, -1) != quadrant_at(b, -1),
+                quadrant_at(a, far) != quadrant_at(b, far),
+            ];
+            for (side, &changes) in sides.iter().enumerate() {
+                neighbour_break[side * (qn + 1) + k] = changes;
+                any_break |= changes;
+            }
         }
+        QuadCoverage { n, qn, quadrant_covered, any_uncovered, neighbour_break, any_break }
     }
-    let on_neighbour_break = |i: usize, j: usize| -> bool {
-        if !any_break {
+
+    /// Whether the border point (i, j) is where a neighbouring quad's coverage changes.
+    fn on_neighbour_break(&self, i: usize, j: usize) -> bool {
+        let (n, qn, neighbour_break) = (self.n, self.qn, &self.neighbour_break);
+        if !self.any_break {
             return false;
         }
         let (last, per) = (n - 1, qn + 1);
         (j % QUADRANT_STEPS == 0 && ((i == 0 && neighbour_break[j / QUADRANT_STEPS]) || (i == last && neighbour_break[per + j / QUADRANT_STEPS])))
             || (i % QUADRANT_STEPS == 0 && ((j == 0 && neighbour_break[2 * per + i / QUADRANT_STEPS]) || (j == last && neighbour_break[3 * per + i / QUADRANT_STEPS])))
-    };
-    // Per grid point: 0 covered interior, 1 on the boundary of an uncovered region, 2 inside it.
-    let point_region = |i: usize, j: usize| -> u8 {
-        if !any_uncovered {
-            return 0;
+    }
+
+    /// Where the grid point (i, j) lies, by the quadrants of this quad that touch it.
+    fn point_region(&self, i: usize, j: usize) -> Region {
+        let (qn, quadrant_covered) = (self.qn, &self.quadrant_covered);
+        if !self.any_uncovered {
+            return Region::Covered;
         }
         let touching = |v: usize| -> (usize, usize) {
             let q = v / QUADRANT_STEPS;
@@ -333,12 +412,29 @@ pub fn build_quad(
             }
         }
         match (cov, unc) {
-            (_, false) => 0,
-            (true, true) => 1,
-            (false, true) => 2,
+            (_, false) => Region::Covered,
+            (true, true) => Region::Boundary,
+            (false, true) => Region::Uncovered,
         }
-    };
+    }
 
+    /// Whether the quadrant under the grid position (x, y) (a triangle's centroid) is covered.
+    fn covered_at(&self, x: f64, y: f64) -> bool {
+        let (qn, quadrant_covered) = (self.qn, &self.quadrant_covered);
+        let qi = (x / QUADRANT_STEPS as f64).floor() as usize;
+        let qj = (y / QUADRANT_STEPS as f64).floor() as usize;
+        quadrant_covered[qj.min(qn - 1) * qn + qi.min(qn - 1)]
+    }
+}
+
+/// Stage 3 (Optimize Unseen): the heights the mesh is built from and the deep-water mask.
+struct Unseen {
+    zmod: Vec<f32>,
+    deep: Vec<bool>,
+}
+
+fn optimize_unseen(opts: &QuadOptions, f: &Frame, s: &Samples) -> Unseen {
+    let (n, lvl, z, water) = (f.n, f.lvl, &s.z, &s.water);
     // Optimize Unseen: modified heights and the deep-water mask.
     let delta = if opts.ignore_water || opts.water_delta < 0.0 {
         None
@@ -372,7 +468,21 @@ pub fn build_quad(
             }
         }
     }
+    Unseen { zmod, deep }
+}
 
+/// Stage 4: the selected grid points and the triangles over them (indices into the points),
+/// without the triangles over uncovered quadrants.
+struct Triangulation {
+    grid_points: Vec<(usize, usize)>,
+    triangles: Vec<[u32; 3]>,
+    max_error: f64,
+    budget_hit: bool,
+}
+
+fn triangulate(opts: &QuadOptions, f: &Frame, unseen: &Unseen, coverage: &QuadCoverage) -> Result<Triangulation, String> {
+    let (level, qx, qy, cells, n) = (f.level, f.qx, f.qy, f.cells, f.n);
+    let (zmod, deep) = (&unseen.zmod, &unseen.deep);
     // Greedy problems: per cell at LOD4 with protected borders, else the whole quad.
     let per_cell = level == 4 && opts.protect_cell_borders;
     let problems: Vec<(usize, usize, usize)> = if per_cell {
@@ -404,7 +514,7 @@ pub fn build_quad(
         for j in 0..size {
             for i in 0..size {
                 let gi = (y0 + j) * n + x0 + i;
-                if deep[gi] || point_region(x0 + i, y0 + j) == 2 {
+                if deep[gi] || coverage.point_region(x0 + i, y0 + j) == Region::Uncovered {
                     g.ignore(i, j);
                 }
             }
@@ -413,9 +523,9 @@ pub fn build_quad(
         for j in 0..size {
             for i in 0..size {
                 let (gx, gy) = (x0 + i, y0 + j);
-                let region = point_region(gx, gy);
+                let region = coverage.point_region(gx, gy);
                 let on_lattice = gx % lattice == 0 && gy % lattice == 0;
-                if region == 1 || (region == 0 && (on_lattice || on_neighbour_break(gx, gy))) {
+                if region == Region::Boundary || (region == Region::Covered && (on_lattice || coverage.on_neighbour_break(gx, gy))) {
                     g.select(i, j);
                 }
             }
@@ -476,7 +586,7 @@ pub fn build_quad(
     }
 
     // Triangles over uncovered regions.
-    if any_uncovered {
+    if coverage.any_uncovered {
         triangles.retain(|t| {
             let (sx, sy) = t.iter().fold((0usize, 0usize), |(sx, sy), &v| {
                 (
@@ -484,9 +594,7 @@ pub fn build_quad(
                     sy + grid_points[v as usize].1,
                 )
             });
-            let qi = ((sx as f64 / 3.0) / QUADRANT_STEPS as f64).floor() as usize;
-            let qj = ((sy as f64 / 3.0) / QUADRANT_STEPS as f64).floor() as usize;
-            quadrant_covered[qj.min(qn - 1) * qn + qi.min(qn - 1)]
+            coverage.covered_at(sx as f64 / 3.0, sy as f64 / 3.0)
         });
         // Drop the vertices only the removed triangles used.
         let mut remap = vec![NONE; grid_points.len()];
@@ -509,23 +617,34 @@ pub fn build_quad(
             grid_points.len()
         ));
     }
+    Ok(Triangulation { grid_points, triangles, max_error, budget_hit })
+}
 
+/// Stage 5a: the land shape of the grid vertices and triangles (no skirts yet).
+fn emit_land(opts: &QuadOptions, f: &Frame, zmod: &[f32], mesh: &Triangulation) -> LandMesh {
+    let n = f.n;
+    let step = STEP_UNITS / f.lvl;
+    let (grid_points, triangles) = (&mesh.grid_points, &mesh.triangles);
     // Output geometry.
     let mut land = LandMesh::default();
-    for &(i, j) in &grid_points {
+    for &(i, j) in grid_points {
         let (x, y) = (i as f32 * step, j as f32 * step);
         land.positions.push([x, y, zmod[j * n + i]]);
         land.uvs.push([x / CELL_UNITS, 1.0 - y / CELL_UNITS]);
     }
     land.grid_vertices = grid_points.len();
-    for t in &triangles {
+    for t in triangles {
         let t = t.map(|v| v as u16);
         land.triangles
             .push(if opts.flip { [t[0], t[2], t[1]] } else { t });
     }
     land.grid_triangles = land.triangles.len();
-    let shore = shore_stats(n, &z, &water, &zmod, &grid_points, &triangles);
+    land
+}
 
+/// Stage 5b: the skirts, appended to the land shape.
+fn emit_skirts(opts: &QuadOptions, f: &Frame, grid_points: &[(usize, usize)], land: &mut LandMesh) -> Result<(), String> {
+    let (level, qx, qy, n) = (f.level, f.qx, f.qy, f.n);
     // Skirts: a vertical quad under every border edge, facing away from the quad; two new
     // vertices per edge (the observed convention: 128 skirt vertices for the 64 border edges of
     // a minimal LOD8+ quad, spec 3.6).
@@ -557,7 +676,7 @@ pub fn build_quad(
                         "quad {level}.{qx}.{qy}: skirt vertices exceed the u16 limit"
                     ));
                 }
-                let (a2, b2) = (lower(&mut land, a), lower(&mut land, b));
+                let (a2, b2) = (lower(land, a), lower(land, b));
                 land.triangles.push([a, a2, b]);
                 land.triangles.push([b, a2, b2]);
             }
@@ -569,7 +688,12 @@ pub fn build_quad(
             land.positions.len()
         ));
     }
+    Ok(())
+}
 
+/// Stage 6: the cells that get a water plane.
+fn water_cells(field: &HeightField<'_>, opts: &QuadOptions, f: &Frame) -> Vec<WaterCell> {
+    let (cells, lvl, qx, qy) = (f.cells, f.lvl, f.qx, f.qy);
     // Water planes.
     let mut water_cells = Vec::new();
     if !opts.ignore_water {
@@ -591,17 +715,7 @@ pub fn build_quad(
             }
         }
     }
-
-    Ok(QuadMesh {
-        level,
-        x: qx,
-        y: qy,
-        land,
-        water: water_cells,
-        max_error,
-        budget_hit,
-        shore,
-    })
+    water_cells
 }
 
 #[cfg(test)]

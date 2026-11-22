@@ -39,6 +39,15 @@ fn schema(record: &[u8; 4], field: &[u8; 4]) -> Option<Ids> {
     }
 }
 
+/// Subrecords of WRLD and CELL that hold no form id (xEdit's `wbDefinitionsTES5.pas`): with
+/// [`schema`] they are the whole of what a copied WRLD or CELL override is known to carry. A
+/// subrecord in neither is copied as stored, like these, but may hold a form id whose master
+/// index is then the source plugin's: [`Rec::unclassified_fields`] names it for a warning.
+const PLAIN_WRLD: &[&[u8; 4]] = &[
+    b"EDID", b"MHDT", b"FULL", b"WCTR", b"PNAM", b"NAM4", b"DNAM", b"ICON", b"MODL", b"MODT", b"MNAM", b"ONAM", b"NAMA", b"DATA", b"NAM0", b"NAM9", b"NNAM", b"XNAM", b"TNAM", b"UNAM", b"XWEM", b"OFST", b"CLSZ",
+];
+const PLAIN_CELL: &[&[u8; 4]] = &[b"EDID", b"FULL", b"DATA", b"XCLC", b"XCLL", b"TVDT", b"MHDT", b"LNAM", b"XCLW", b"XNAM", b"XWCN", b"XWCS", b"XWCU", b"XRNK", b"XWEM"];
+
 /// Form-id positions inside a subrecord.
 fn id_offsets(record: &[u8; 4], field: &[u8; 4], data: &[u8]) -> Vec<usize> {
     match schema(record, field) {
@@ -87,8 +96,38 @@ const _: () = {
     assert!(NEW != COMPANION);
 };
 
+/// What a form id inside a record being built stands for. Records hold plain `u32` ids with
+/// the kind in the load-order byte ([`NEW`], [`COMPANION`]); this is that byte read once, where
+/// ids are classified, instead of the masks repeated.
+///
+/// A child-worldspace copy id ([`crate::childworld::COPY_ID_BASE`]) carries the byte of
+/// [`COMPANION`]: it belongs to another id space (reference maps and the export, never a
+/// record), so it is told apart by where it is used ([`crate::childworld::is_copy`]), not here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    /// 0: no form.
+    Null,
+    /// A record of a loaded plugin (the load-order form id).
+    Loaded(u32),
+    /// A record the plugin being written defines (object id).
+    New(u32),
+    /// A record of the companion master (object id).
+    Companion(u32),
+}
+
+impl FormKind {
+    pub fn of(id: u32) -> FormKind {
+        match id & !FULL_OBJECT_MASK {
+            _ if id == 0 => FormKind::Null,
+            NEW => FormKind::New(id & FULL_OBJECT_MASK),
+            COMPANION => FormKind::Companion(id & FULL_OBJECT_MASK),
+            _ => FormKind::Loaded(id),
+        }
+    }
+}
+
 /// Load-order byte of every light plugin's form ids (`FE LLL OOO`).
-pub const LIGHT_BYTE: u32 = 0xFE;
+pub const LIGHT_BYTE: u32 = lodforge_esp::load_order::LIGHT_MOD_BYTE;
 /// Object id of a full plugin's form id.
 pub const FULL_OBJECT_MASK: u32 = 0x00FF_FFFF;
 /// Object id of a light plugin's form id.
@@ -97,7 +136,7 @@ pub const LIGHT_OBJECT_MASK: u32 = 0x0000_0FFF;
 /// The object id of a load-order form id inside its defining plugin: 12 bits for a light
 /// plugin's record, 24 bits otherwise.
 pub fn local_id(form_id: u32) -> u32 {
-    if form_id >> 24 == LIGHT_BYTE { form_id & LIGHT_OBJECT_MASK } else { form_id & FULL_OBJECT_MASK }
+    LoadOrder::local_id(form_id)
 }
 
 /// The exterior cell of a world position.
@@ -155,6 +194,24 @@ impl Rec {
             rec.fields.push((f.sig.0, d));
         }
         Some(rec)
+    }
+
+    /// Subrecords of a WRLD or CELL record that are neither in the form-id table nor known to
+    /// hold no form id, in record order (each once). Empty for other record types and for
+    /// every record made of known subrecords. The record is written the same either way.
+    pub fn unclassified_fields(&self) -> Vec<[u8; 4]> {
+        let plain = match &self.sig {
+            b"WRLD" => PLAIN_WRLD,
+            b"CELL" => PLAIN_CELL,
+            _ => return Vec::new(),
+        };
+        let mut out: Vec<[u8; 4]> = Vec::new();
+        for (s, _) in &self.fields {
+            if !plain.contains(&s) && schema(&self.sig, s).is_none() && !out.contains(s) {
+                out.push(*s);
+            }
+        }
+        out
     }
 
     /// Whether a copied REFR can be written as an override: every subrecord is either free of
@@ -330,10 +387,6 @@ impl Previous {
     }
 }
 
-fn owner_key(form_id: u32) -> u32 {
-    crate::bases::owner_key(form_id)
-}
-
 impl PluginBuilder {
     pub fn new(first_object_id: u32) -> PluginBuilder {
         PluginBuilder { version: 1.71, next_object_id: first_object_id, ..Default::default() }
@@ -368,6 +421,25 @@ impl PluginBuilder {
         self.top.entry(rec.sig).or_default().push(rec);
     }
 
+    /// Warnings about the copied WRLD and CELL overrides of this plugin: one line per
+    /// subrecord type that [`Rec::unclassified_fields`] names, with the number of records and
+    /// the first record that has it (sorted; empty when every subrecord is known). Such a
+    /// subrecord is copied as stored; if it holds a form id, that id keeps the source plugin's
+    /// master index. Nothing is changed by asking: the plugin bytes are the same.
+    pub fn copy_warnings(&self) -> Vec<String> {
+        let mut seen: BTreeMap<([u8; 4], [u8; 4]), (usize, u32)> = BTreeMap::new();
+        for r in self.all_records().filter(|r| FormKind::of(r.form_id) != FormKind::New(r.form_id & FULL_OBJECT_MASK)) {
+            for s in r.unclassified_fields() {
+                seen.entry((r.sig, s)).or_insert((0, r.form_id)).0 += 1;
+            }
+        }
+        seen.into_iter()
+            .map(|((sig, field), (count, first))| {
+                format!("{} subrecord {} is not in the form-id table: copied as stored in {count} record(s), first {first:08X}", String::from_utf8_lossy(&sig), String::from_utf8_lossy(&field))
+            })
+            .collect()
+    }
+
     fn all_records(&self) -> impl Iterator<Item = &Rec> {
         self.top.values().flatten().chain(self.worlds.iter().flat_map(|w| {
             std::iter::once(&w.world).chain(w.persistent_cell.iter()).chain(w.persistent.iter()).chain(w.cells.iter().flat_map(|c| std::iter::once(&c.cell).chain(c.temporary.iter())))
@@ -377,17 +449,18 @@ impl PluginBuilder {
     /// Serialises the plugin. Masters are every load-order plugin a record refers to, in load
     /// order.
     pub fn write(&self, lo: &LoadOrder) -> Vec<u8> {
-        let owners = crate::bases::owners(lo);
         let mut needed: BTreeSet<usize> = BTreeSet::new();
         let mut uses_companion = false;
         for r in self.all_records() {
             for id in r.referenced() {
-                if id & 0xFF00_0000 == COMPANION {
-                    uses_companion = true;
-                } else if id != 0 && id & 0xFF00_0000 != NEW
-                    && let Some(&i) = owners.get(&owner_key(id))
-                {
-                    needed.insert(i);
+                match FormKind::of(id) {
+                    FormKind::Companion(_) => uses_companion = true,
+                    FormKind::Loaded(id) => {
+                        if let Some(i) = lo.owner(id) {
+                            needed.insert(i);
+                        }
+                    }
+                    FormKind::Null | FormKind::New(_) => {}
                 }
             }
         }
@@ -398,18 +471,15 @@ impl PluginBuilder {
         let self_index = masters.len() as u32 + u32::from(companion.is_some());
         let pos: HashMap<usize, u32> = masters.iter().enumerate().map(|(k, &i)| (i, k as u32 + u32::from(companion.is_some() && k as u32 >= companion_pos))).collect();
         let local = |id: u32| -> u32 {
-            if id == 0 {
-                return 0;
+            match FormKind::of(id) {
+                FormKind::Null => 0,
+                FormKind::New(object) => (self_index << 24) | object,
+                FormKind::Companion(object) => (companion_pos << 24) | object,
+                FormKind::Loaded(id) => match lo.owner(id) {
+                    Some(i) => (pos[&i] << 24) | local_id(id),
+                    None => 0,
+                },
             }
-            if id & 0xFF00_0000 == NEW {
-                return (self_index << 24) | (id & 0x00FF_FFFF);
-            }
-            if id & 0xFF00_0000 == COMPANION {
-                return (companion_pos << 24) | (id & 0x00FF_FFFF);
-            }
-            let Some(&i) = owners.get(&owner_key(id)) else { return 0 };
-            let m = pos[&i];
-            (m << 24) | local_id(id)
         };
         let rec_bytes = |r: &Rec| -> Vec<u8> {
             let mut data = Vec::new();
@@ -859,6 +929,25 @@ mod tests {
         assert!(Previous::read(cut).is_some());
         assert!(Previous::read_checked(cut).is_err());
         assert!(Previous::read_checked(b"not a plugin").is_err());
+    }
+
+    #[test]
+    fn unknown_subrecords_of_copied_overrides_are_warnings() {
+        let known = Rec::new(b"WRLD", 0, 0x3C).field(b"EDID", b"Tamriel\0".to_vec()).field(b"LTMP", vec![0; 4]).field(b"RNAM", vec![0; 8]).field(b"OFST", vec![0; 4]);
+        assert!(known.unclassified_fields().is_empty());
+        let odd = Rec::new(b"CELL", 0, 0x9A00).field(b"XCLC", vec![0; 12]).field(b"ZZZZ", vec![1, 2, 3, 4]).field(b"ZZZZ", vec![0; 4]).field(b"XCWT", vec![0; 4]);
+        assert_eq!(odd.unclassified_fields(), vec![*b"ZZZZ"]);
+        assert!(Rec::new(b"REFR", 0, 0x10).field(b"ZZZZ", vec![0; 4]).unclassified_fields().is_empty());
+        let mut pb = PluginBuilder::new(0x900);
+        let content = |cell: Rec| WorldContent { world: known.clone(), persistent_cell: None, persistent: Vec::new(), cells: vec![CellContent { grid: (0, 0), cell, temporary: Vec::new() }] };
+        pb.worlds.push(content(odd.clone()));
+        // A cell the plugin itself defines is not a copy.
+        pb.worlds.push(content(Rec::new(b"CELL", 0, NEW | 0x901).field(b"ZZZZ", vec![0; 4])));
+        assert_eq!(pb.copy_warnings(), vec!["CELL subrecord ZZZZ is not in the form-id table: copied as stored in 1 record(s), first 00009A00".to_string()]);
+        let empty = LoadOrder::open(&[], |_| None).unwrap();
+        let before = pb.write(&empty);
+        let _ = pb.copy_warnings();
+        assert_eq!(pb.write(&empty), before);
     }
 
     #[test]

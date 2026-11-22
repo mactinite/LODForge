@@ -59,7 +59,7 @@ impl LevelCoverage {
 #[group(id = "dyndolod_opts")]
 pub struct Opts {
     /// DynDOLOD rule preset: Low, Medium or High.
-    #[arg(long, default_value = "Medium")]
+    #[arg(long, default_value = DEFAULT_PRESET)]
     pub preset: String,
     /// DynDOLOD's "Child > parent" setting: which `IgnoreChildEDID<Low|Medium|High>` list of the
     /// child worldspace configs filters the references copied from cities into their parent
@@ -182,6 +182,8 @@ pub fn child_config(c: &Config, child: &str, parent: &str) -> (Option<(i32, i32,
     ((v.len() >= 4).then(|| (v[0], v[1], v[2], v[3])), ini.get(parent, "NoCellsWithNAVM").is_some_and(|s| s.trim() == "1"))
 }
 
+/// The default rule preset (`build --preset`).
+pub const DEFAULT_PRESET: &str = "Medium";
 /// DynDOLOD's default "Child > parent" setting (`build --child-parent`).
 pub const DEFAULT_CHILD_PARENT: &str = "Low";
 /// The game's default `uLargeRefLODGridSize` and `uGridsToLoad`.
@@ -214,6 +216,97 @@ fn large_ref_margin_of(inis: &[Ini], prefs_large: Option<i32>) -> i32 {
 /// Whether DynDOLOD builds a terrain underside for `world` (`TerrainUndersideIgnoreWorlds`).
 pub fn wants_underside(c: &Config, world: &str) -> bool {
     !c.cfg("TerrainUndersideIgnoreWorlds").split(',').any(|w| w.trim().eq_ignore_ascii_case(world))
+}
+
+/// The options of a build that decide its DynDOLOD configuration ([`Config::for_build`]). A
+/// runtime build records them in `Build.txt` ([`BuildSettings::build_txt_lines`]), so the
+/// maintenance commands (`runtime-trees`, `runtime-occlusion`) work with the configuration the
+/// output was built with when they are given no options.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildSettings {
+    /// `--preset`.
+    pub preset: String,
+    /// `--child-parent`.
+    pub child_parent: String,
+    /// `--static-lod`.
+    pub static_lod: bool,
+    /// `--windows`.
+    pub windows: bool,
+    /// `--child-keep-floating`.
+    pub child_keep_floating: bool,
+    /// Trees in object LOD: `--tree-lod ultra`, or runtime mode.
+    pub ultra: bool,
+    /// `--materials pbr`.
+    pub pbr: bool,
+    /// `--level-coverage`, resolved against the preset.
+    pub keep_levels: bool,
+    /// `--atlas-max-tile`, `--atlas-full-max-tile`.
+    pub atlas_max_tile: Option<u32>,
+    pub atlas_full_max_tile: Option<u32>,
+}
+
+impl Default for BuildSettings {
+    /// What [`Config::load`] alone gives with the build's default preset: the settings of an
+    /// output whose `Build.txt` records none.
+    fn default() -> Self {
+        BuildSettings { preset: DEFAULT_PRESET.into(), child_parent: DEFAULT_CHILD_PARENT.into(), static_lod: false, windows: false, child_keep_floating: false, ultra: false, pbr: true, keep_levels: false, atlas_max_tile: None, atlas_full_max_tile: None }
+    }
+}
+
+/// Prefix of the `Build.txt` lines that record a build's settings.
+const BUILD_TXT_PREFIX: &str = "build_";
+
+impl BuildSettings {
+    /// The `Build.txt` lines (`build_<name>=<value>`, after the lines the runtime reads).
+    pub fn build_txt_lines(&self) -> Vec<(String, String)> {
+        let flag = |b: bool| u8::from(b).to_string();
+        let tile = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
+        [
+            ("preset", self.preset.clone()),
+            ("child_parent", self.child_parent.clone()),
+            ("static_lod", flag(self.static_lod)),
+            ("windows", flag(self.windows)),
+            ("child_keep_floating", flag(self.child_keep_floating)),
+            ("ultra", flag(self.ultra)),
+            ("pbr", flag(self.pbr)),
+            ("keep_levels", flag(self.keep_levels)),
+            ("atlas_max_tile", tile(self.atlas_max_tile)),
+            ("atlas_full_max_tile", tile(self.atlas_full_max_tile)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (format!("{BUILD_TXT_PREFIX}{k}"), v))
+        .collect()
+    }
+
+    /// The settings a `Build.txt` records; `None` when it records none (an output of an earlier
+    /// version). A line that is missing keeps its default.
+    pub fn from_build_txt(text: &str) -> Option<BuildSettings> {
+        let mut s = BuildSettings::default();
+        let mut any = false;
+        for (k, v) in text.lines().filter_map(|l| l.split_once('=')).filter_map(|(k, v)| Some((k.trim().strip_prefix(BUILD_TXT_PREFIX)?, v.trim()))) {
+            any = true;
+            let flag = v == "1";
+            match k {
+                "preset" => s.preset = v.to_string(),
+                "child_parent" => s.child_parent = v.to_string(),
+                "static_lod" => s.static_lod = flag,
+                "windows" => s.windows = flag,
+                "child_keep_floating" => s.child_keep_floating = flag,
+                "ultra" => s.ultra = flag,
+                "pbr" => s.pbr = flag,
+                "keep_levels" => s.keep_levels = flag,
+                "atlas_max_tile" => s.atlas_max_tile = v.parse().ok(),
+                "atlas_full_max_tile" => s.atlas_full_max_tile = v.parse().ok(),
+                _ => {}
+            }
+        }
+        any.then_some(s)
+    }
+
+    /// The settings recorded in the `Build.txt` of the output `out`, else the defaults.
+    pub fn of_output(out: &Path) -> BuildSettings {
+        std::fs::read_to_string(crate::instances::out_dir(out).join(crate::instances::BUILD_TXT)).ok().and_then(|t| BuildSettings::from_build_txt(&t)).unwrap_or_default()
+    }
 }
 
 /// DynDOLOD's configuration and everything the export needs that does not depend on the
@@ -348,6 +441,25 @@ impl Config {
         let texture_sets = lodforge_dyndolod::sidefiles::read_texture_sets(lo)?;
         let reference_states = lodforge_dyndolod::export::read_reference_states(lo)?;
         Ok(Config { dir: dir.to_path_buf(), rules, index, parallax, mesh_paths, bases, materials, material_objects, owners, ignore_edid: list("IgnoreBaseEDID"), xesp_lod, swaps, ini, windows: false, ultra: false, mesh_crc, pbr: true, texture_sets, reference_states, child_floating: Some(Default::default()), keep_levels: false, prefer_generated_lod: false })
+    }
+
+    /// [`Config::load`] with the options of a build applied ([`BuildSettings`]): what `build` works
+    /// with, and what the maintenance commands rebuild from an output's `Build.txt`.
+    pub fn for_build(p: &Profile, dir: &Path, s: &BuildSettings) -> Result<Config> {
+        let mut c = Config::load(p, dir, &s.preset, s.static_lod)?;
+        c.windows = s.windows;
+        if s.child_keep_floating {
+            c.child_floating = None;
+        }
+        c.ultra = s.ultra;
+        c.pbr = s.pbr;
+        c.keep_levels = s.keep_levels;
+        for (key, v) in [("ObjectLODMaxTileSize", s.atlas_max_tile), ("FullTextureMaxTileSize", s.atlas_full_max_tile)] {
+            if let Some(v) = v {
+                c.ini.set("DynDOLOD", key, &v.next_power_of_two().clamp(64, 4096).to_string());
+            }
+        }
+        Ok(c)
     }
 
     /// Re-reads LOD model discovery after files were added to the VFS (generated LOD models).
@@ -1167,13 +1279,13 @@ pub fn write_occlusion_with(p: &Profile, c: &Config, worlds: &[String], out: &Pa
                 let want: Vec<String> = lodforge_dyndolod::occlusion::occlusion_worlds(&all, w, true).into_iter().filter(|x| inputs.mode(&x.editor_id, x.form_id == w.form_id).is_some()).map(|x| x.editor_id.clone()).collect();
                 let missing: HashSet<String> = want.iter().filter(|n| !cw.iter().any(|c| c.editor_id.eq_ignore_ascii_case(n))).map(|n| n.to_ascii_lowercase()).collect();
                 if !missing.is_empty() {
-                    cw.extend(crate::occlusion::compute_worlds(&lo, &read, &w.editor_id, heightmap.as_deref(), inputs.params, &|child, is_main| if missing.contains(&child.to_ascii_lowercase()) { inputs.mode(child, is_main) } else { None })?);
+                    cw.extend(crate::occlusion::compute_worlds(&lo, &all, &read, &w.editor_id, heightmap.as_deref(), inputs.params, &|child, is_main| if missing.contains(&child.to_ascii_lowercase()) { inputs.mode(child, is_main) } else { None })?);
                 }
                 want.iter().filter_map(|n| cw.iter().position(|c| c.editor_id.eq_ignore_ascii_case(n)).map(|i| cw.swap_remove(i))).collect()
             }
-            None => crate::occlusion::compute_worlds(&lo, &read, &w.editor_id, heightmap.as_deref(), inputs.params, &|child, is_main| inputs.mode(child, is_main))?,
+            None => crate::occlusion::compute_worlds(&lo, &all, &read, &w.editor_id, heightmap.as_deref(), inputs.params, &|child, is_main| inputs.mode(child, is_main))?,
         };
-        done.extend(crate::occlusion::add_worlds(&lo, &read, &p.language, &computed, inputs.params, &mut pb)?);
+        done.extend(crate::occlusion::add_worlds(&lo, &all, &read, &p.language, &computed, inputs.params, &mut pb)?);
     }
     if !pb.worlds.is_empty() {
         std::fs::write(out.join("Occlusion.esp"), pb.write(&lo))?;
@@ -1769,6 +1881,19 @@ mod tests {
         d.extend_from_slice(&u32::MAX.to_le_bytes());
         d.extend_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(remap_cache_form_ids(&d, &HashMap::new()), None);
+    }
+
+    #[test]
+    fn build_settings_round_trip_through_build_txt() {
+        let s = BuildSettings { preset: "High".into(), child_parent: "Medium".into(), static_lod: false, windows: true, child_keep_floating: true, ultra: true, pbr: false, keep_levels: true, atlas_max_tile: Some(2048), atlas_full_max_tile: None };
+        let text: String = [("token", "123"), ("format", "1.0"), ("generator", "LODForge 0.5.0"), ("worlds", "Tamriel")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).chain(s.build_txt_lines()).map(|(k, v)| format!("{k}={v}\n")).collect();
+        assert_eq!(BuildSettings::from_build_txt(&text), Some(s));
+        // An earlier version's file records no settings: the commands keep their own defaults.
+        assert_eq!(BuildSettings::from_build_txt("token=1\nformat=1.0\ngenerator=x\nworlds=Tamriel\n"), None);
+        // Every line is `build_...`: nothing the runtime reads (token, format, generator, worlds).
+        assert!(BuildSettings::default().build_txt_lines().iter().all(|(k, _)| k.starts_with("build_")));
+        let d = BuildSettings::default();
+        assert_eq!((d.preset.as_str(), d.child_parent.as_str(), d.ultra, d.pbr, d.keep_levels), ("Medium", "Low", false, true, false));
     }
 
     #[test]

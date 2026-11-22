@@ -1,7 +1,7 @@
 //! A NIF flattened into renderable meshes: node transforms applied, textures and alpha test
 //! resolved (TexGen's `LoadScene`).
 
-use lodforge_nif::{Block, Nif, flags};
+use lodforge_nif::{Block, Nif, TriShape, flags};
 
 #[derive(Debug, Clone, Default)]
 pub struct Mesh {
@@ -100,105 +100,90 @@ fn tex_name(t: &str) -> Option<String> {
 
 impl Scene {
     /// The drawn shapes of a NIF: every child of switch nodes; skinned shapes (whose vertices
-    /// live in the skin partition) are left out.
+    /// live in the skin partition) are left out. The node walk is
+    /// [`lodforge_nif::scene::WalkPolicy::BILLBOARD`]; the root's own transform is left out.
     pub fn from_nif(nif: &Nif) -> Scene {
         let mut s = Scene::default();
-        if matches!(nif.blocks.first(), Some(Block::Node(_))) {
-            s.walk(nif, 0, Xf::ID, &mut Vec::new());
-        }
+        lodforge_nif::scene::walk(
+            nif,
+            &lodforge_nif::scene::WalkPolicy::BILLBOARD,
+            Xf::ID,
+            &mut |_, n, parent, is_root| if is_root { *parent } else { parent.then(&n.av.transform) },
+            &mut |_, t, parent, _| s.add_shape(nif, t, *parent),
+        );
         s
     }
 
-    /// `path`: the nodes from the root down to this block. A node already on it is a cycle of
-    /// child references (a damaged file), which would recurse without end.
-    fn walk(&mut self, nif: &Nif, idx: usize, parent: Xf, path: &mut Vec<usize>) {
-        if path.len() > lodforge_nif::MAX_NODE_DEPTH || path.contains(&idx) {
+    /// One shape under the transform `parent` of its node.
+    fn add_shape(&mut self, nif: &Nif, t: &TriShape, parent: Xf) {
+        if t.av.flags & flags::AV_HIDDEN != 0 {
             return;
         }
-        match nif.blocks.get(idx) {
-            Some(Block::Node(n)) => {
-                if n.av.flags & flags::AV_HIDDEN != 0 {
-                    return;
-                }
-                let x = if idx == 0 { parent } else { parent.then(&n.av.transform) };
-                path.push(idx);
-                for c in n.children.iter().flatten() {
-                    self.walk(nif, *c as usize, x, path);
-                }
-                path.pop();
-            }
-            Some(Block::TriShape(t)) => {
-                if t.av.flags & flags::AV_HIDDEN != 0 {
-                    return;
-                }
-                if t.positions.is_empty() || t.uvs.is_empty() {
-                    return;
-                }
-                if t.av.net.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("editormarker")) {
-                    return;
-                }
-                let x = parent.then(&t.av.transform);
-                let mut m = Mesh {
-                    positions: t.positions.iter().map(|p| x.point(*p)).collect(),
-                    uvs: t.uvs.clone(),
-                    normals: if t.normals.len() == t.positions.len() { t.normals.iter().map(|n| apply3(&x.rot, *n)).collect() } else { vec![[0.0, 0.0, 1.0]; t.positions.len()] },
-                    tangents: if t.tangents.len() == t.positions.len() { t.tangents.iter().map(|v| apply3(&x.rot, *v)).collect() } else { Vec::new() },
-                    bitangents: if t.bitangents.len() == t.positions.len() { t.bitangents.iter().map(|v| apply3(&x.rot, *v)).collect() } else { Vec::new() },
-                    colors: Vec::new(),
-                    indices: t.triangles.iter().flat_map(|tr| tr.map(u32::from)).collect(),
-                    ..Default::default()
-                };
-                let mut use_vc = false;
-                match nif.get(t.shader_property) {
-                    Some(Block::LightingShader(l)) => {
-                        use_vc = l.flags2 & flags::SLSF2_VERTEX_COLORS != 0;
-                        m.shader = Some(l.clone());
-                        m.double_sided = l.flags2 & flags::SLSF2_DOUBLE_SIDED != 0;
-                        if let Some(Block::TextureSet(ts)) = nif.get(l.texture_set) {
-                            m.diffuse = ts.first().map(|v| tex_path(v)).unwrap_or_default();
-                            m.normal = ts.get(1).map(|v| tex_path(v)).unwrap_or_default();
-                            m.glow = ts.get(2).map(|v| tex_path(v)).unwrap_or_default();
-                            // Slots TexGen loads: diffuse, normal, glow, back light.
-                            for v in [0, 1, 2, 7].iter().filter_map(|&k| ts.get(k)) {
-                                let Some(name) = tex_name(v) else { continue };
-                                if !m.texture_names.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
-                                    m.texture_names.push(name);
-                                }
-                            }
-                        }
-                        if l.uv_scale != [1.0, 1.0] || l.uv_offset != [0.0, 0.0] {
-                            for uv in &mut m.uvs {
-                                uv[0] = uv[0] * l.uv_scale[0] + l.uv_offset[0];
-                                uv[1] = uv[1] * l.uv_scale[1] + l.uv_offset[1];
-                            }
+        if t.positions.is_empty() || t.uvs.is_empty() {
+            return;
+        }
+        if t.av.net.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("editormarker")) {
+            return;
+        }
+        let x = parent.then(&t.av.transform);
+        let mut m = Mesh {
+            positions: t.positions.iter().map(|p| x.point(*p)).collect(),
+            uvs: t.uvs.clone(),
+            normals: if t.normals.len() == t.positions.len() { t.normals.iter().map(|n| apply3(&x.rot, *n)).collect() } else { vec![[0.0, 0.0, 1.0]; t.positions.len()] },
+            tangents: if t.tangents.len() == t.positions.len() { t.tangents.iter().map(|v| apply3(&x.rot, *v)).collect() } else { Vec::new() },
+            bitangents: if t.bitangents.len() == t.positions.len() { t.bitangents.iter().map(|v| apply3(&x.rot, *v)).collect() } else { Vec::new() },
+            colors: Vec::new(),
+            indices: t.triangles.iter().flat_map(|tr| tr.map(u32::from)).collect(),
+            ..Default::default()
+        };
+        let mut use_vc = false;
+        match nif.get(t.shader_property) {
+            Some(Block::LightingShader(l)) => {
+                use_vc = l.flags2 & flags::SLSF2_VERTEX_COLORS != 0;
+                m.shader = Some(l.clone());
+                m.double_sided = l.flags2 & flags::SLSF2_DOUBLE_SIDED != 0;
+                if let Some(Block::TextureSet(ts)) = nif.get(l.texture_set) {
+                    m.diffuse = ts.first().map(|v| tex_path(v)).unwrap_or_default();
+                    m.normal = ts.get(1).map(|v| tex_path(v)).unwrap_or_default();
+                    m.glow = ts.get(2).map(|v| tex_path(v)).unwrap_or_default();
+                    // Slots TexGen loads: diffuse, normal, glow, back light.
+                    for v in [0, 1, 2, 7].iter().filter_map(|&k| ts.get(k)) {
+                        let Some(name) = tex_name(v) else { continue };
+                        if !m.texture_names.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+                            m.texture_names.push(name);
                         }
                     }
-                    Some(Block::EffectShader(_)) => return,
-                    _ => {}
                 }
-                if let Some(Block::Alpha { flags: alpha_flags, threshold, .. }) = nif.get(t.alpha_property)
-                    && alpha_flags & flags::ALPHA_TEST != 0
-                {
-                    m.alpha_test = Some(*threshold);
-                }
-                let n = m.positions.len();
-                m.colors = if use_vc && t.legacy && t.colors_f32.len() == n {
-                    t.colors_f32.clone()
-                } else if use_vc && t.colors.len() == n {
-                    t.colors.iter().map(|c| c.map(|b| f32::from(b) / 255.0)).collect()
-                } else {
-                    vec![[1.0; 4]; n]
-                };
-                // TexGen ignores vertex alpha even with the Vertex_Alpha flag: trees keep wind weights
-                // there (0 on whole trunks), and the golden billboards are drawn without it.
-                for c in &mut m.colors {
-                    c[3] = 1.0;
-                }
-                if !m.diffuse.is_empty() && !m.indices.is_empty() {
-                    self.meshes.push(m);
+                if l.uv_scale != [1.0, 1.0] || l.uv_offset != [0.0, 0.0] {
+                    for uv in &mut m.uvs {
+                        uv[0] = uv[0] * l.uv_scale[0] + l.uv_offset[0];
+                        uv[1] = uv[1] * l.uv_scale[1] + l.uv_offset[1];
+                    }
                 }
             }
+            Some(Block::EffectShader(_)) => return,
             _ => {}
+        }
+        if let Some(Block::Alpha { flags: alpha_flags, threshold, .. }) = nif.get(t.alpha_property)
+            && alpha_flags & flags::ALPHA_TEST != 0
+        {
+            m.alpha_test = Some(*threshold);
+        }
+        let n = m.positions.len();
+        m.colors = if use_vc && t.legacy && t.colors_f32.len() == n {
+            t.colors_f32.clone()
+        } else if use_vc && t.colors.len() == n {
+            t.colors.iter().map(|c| c.map(|b| f32::from(b) / 255.0)).collect()
+        } else {
+            vec![[1.0; 4]; n]
+        };
+        // TexGen ignores vertex alpha even with the Vertex_Alpha flag: trees keep wind weights
+        // there (0 on whole trunks), and the golden billboards are drawn without it.
+        for c in &mut m.colors {
+            c[3] = 1.0;
+        }
+        if !m.diffuse.is_empty() && !m.indices.is_empty() {
+            self.meshes.push(m);
         }
     }
 

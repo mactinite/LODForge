@@ -41,6 +41,7 @@ pub mod sidefiles;
 pub mod source;
 pub mod stats;
 pub mod terrain;
+pub mod tile_key;
 pub mod tiling;
 pub mod transform;
 

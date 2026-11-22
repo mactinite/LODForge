@@ -7,6 +7,7 @@
 
 pub mod textures;
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -586,6 +587,8 @@ pub struct DrawShape<'a> {
 /// Everything one frame draws.
 #[derive(Default)]
 pub struct Frame<'a> {
+    /// In drawing order: single-sided, then double-sided, then blended shapes
+    /// (`viewstate::draw_order`).
     pub shapes: Vec<DrawShape<'a>>,
     /// Tree billboard instances, the instance ranges drawn and the atlas bind group.
     pub trees: Option<(&'a wgpu::Buffer, Vec<Range<u32>>, &'a wgpu::BindGroup)>,
@@ -611,7 +614,30 @@ pub struct PackDraw<'a> {
     pub ibuf: &'a wgpu::Buffer,
     pub materials: &'a wgpu::BindGroup,
     pub pages: Vec<&'a wgpu::BindGroup>,
-    pub frame: crate::runtime::PackFrame,
+    pub frame: Cow<'a, crate::runtime::PackFrame>,
+    /// Which pack this is ([`PACK_TREES`], [`PACK_STATICS`]): the renderer keeps one instance
+    /// buffer per slot.
+    pub slot: usize,
+    /// Changes whenever `frame.instances` does; with the revision the renderer last uploaded for
+    /// the slot, the upload is skipped. `None`: not tracked, upload.
+    pub revision: Option<u64>,
+}
+
+/// Slots of the runtime mesh packs' instance buffers.
+pub const PACK_TREES: usize = 0;
+pub const PACK_STATICS: usize = 1;
+const PACK_SLOTS: usize = 2;
+
+/// Smallest instance buffer of a pack (instances); it doubles from there as a frame needs more.
+const PACK_BUFFER_MIN: u64 = 256;
+
+/// The instance buffer of one pack slot, kept between frames.
+struct PackBuffer {
+    buffer: wgpu::Buffer,
+    /// Instances the buffer holds room for.
+    capacity: u64,
+    /// The [`PackDraw::revision`] whose instances are in the buffer.
+    revision: Option<u64>,
 }
 
 struct Targets {
@@ -619,6 +645,87 @@ struct Targets {
     height: u32,
     msaa: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+}
+
+/// The viewer's pipelines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pipe {
+    /// Opaque single-sided shapes.
+    MeshCull,
+    /// Opaque double-sided shapes.
+    MeshNoCull,
+    /// Blended shapes (water), drawn last.
+    MeshBlend,
+    /// Runtime mesh packs: instanced model-space vertices, shaded by `fs_mesh` with the page's
+    /// material; two-sided like the LOD material the runtime gives them.
+    Pack,
+    /// The selection as a wireframe (needs the line polygon mode).
+    Wire,
+    /// Classic tree billboards.
+    Tree,
+    /// Runtime tree impostors.
+    Impostor,
+    /// The weather's sky gradient: one full-screen triangle.
+    Sky,
+    /// Overlay lines tested against depth.
+    LineDepth,
+    /// Overlay lines over everything.
+    LineOverlay,
+}
+
+/// Which bind groups a pipeline takes after the globals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeLayout {
+    /// Materials and textures.
+    Mesh,
+    /// Textures (the tree atlas or an impostor page).
+    Tree,
+    /// Nothing more.
+    Line,
+}
+
+/// What tells one pipeline from another. Everything else is the same for all of them: counter-
+/// clockwise front faces, no strip index, clipped depth, no conservative rasterisation, the
+/// reversed-Z [`DEPTH_FORMAT`] without stencil or bias, the renderer's sample count without
+/// alpha to coverage, one colour target written in full.
+struct PipeSpec {
+    label: &'static str,
+    layout: PipeLayout,
+    vertex: &'static str,
+    fragment: &'static str,
+    buffers: Vec<wgpu::VertexBufferLayout<'static>>,
+    topology: wgpu::PrimitiveTopology,
+    cull: Option<wgpu::Face>,
+    polygon: wgpu::PolygonMode,
+    depth_write: bool,
+    depth_compare: wgpu::CompareFunction,
+    blend: Option<wgpu::BlendState>,
+}
+
+impl Pipe {
+    /// `pack_cull`: cull the back faces of runtime mesh packs as for `.bto` shapes
+    /// (`LODFORGE_VIEW_PACK_CULL`, shows flipped pack triangles).
+    fn spec(self, pack_cull: bool) -> PipeSpec {
+        use wgpu::CompareFunction::{Always, GreaterEqual};
+        use wgpu::PrimitiveTopology::{LineList, TriangleList};
+        let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let back = Some(wgpu::Face::Back);
+        // label, layout, vertex, fragment, buffers, topology, cull, depth write, compare, blend
+        let (label, layout, vertex, fragment, buffers, topology, cull, depth_write, depth_compare, blend) = match self {
+            Pipe::MeshCull => ("mesh cull", PipeLayout::Mesh, "vs_mesh", "fs_mesh", vec![Vertex::LAYOUT], TriangleList, back, true, GreaterEqual, None),
+            Pipe::MeshNoCull => ("mesh double-sided", PipeLayout::Mesh, "vs_mesh", "fs_mesh", vec![Vertex::LAYOUT], TriangleList, None, true, GreaterEqual, None),
+            Pipe::MeshBlend => ("mesh blend", PipeLayout::Mesh, "vs_mesh", "fs_mesh", vec![Vertex::LAYOUT], TriangleList, None, false, GreaterEqual, alpha),
+            Pipe::Pack => ("pack", PipeLayout::Mesh, "vs_pack", "fs_mesh", vec![PACK_VERTEX_LAYOUT, PACK_INSTANCE_LAYOUT], TriangleList, if pack_cull { back } else { None }, true, GreaterEqual, None),
+            Pipe::Wire => ("wire", PipeLayout::Mesh, "vs_mesh", "fs_solid", vec![Vertex::LAYOUT], TriangleList, None, true, Always, None),
+            Pipe::Tree => ("tree", PipeLayout::Tree, "vs_tree", "fs_tree", vec![TREE_INSTANCE_LAYOUT], TriangleList, None, true, GreaterEqual, None),
+            Pipe::Impostor => ("impostor", PipeLayout::Tree, "vs_impostor", "fs_impostor", vec![IMPOSTOR_INSTANCE_LAYOUT], TriangleList, None, true, GreaterEqual, None),
+            Pipe::Sky => ("sky", PipeLayout::Line, "vs_sky", "fs_sky", vec![], TriangleList, None, false, Always, None),
+            Pipe::LineDepth => ("line depth", PipeLayout::Line, "vs_line", "fs_line", vec![LineVertex::LAYOUT], LineList, None, false, GreaterEqual, alpha),
+            Pipe::LineOverlay => ("line overlay", PipeLayout::Line, "vs_line", "fs_line", vec![LineVertex::LAYOUT], LineList, None, false, Always, alpha),
+        };
+        let polygon = if self == Pipe::Wire { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill };
+        PipeSpec { label, layout, vertex, fragment, buffers, topology, cull, polygon, depth_write, depth_compare, blend }
+    }
 }
 
 pub struct Renderer {
@@ -639,6 +746,8 @@ pub struct Renderer {
     globals_bg: wgpu::BindGroup,
     tree_quad: wgpu::Buffer,
     targets: Option<Targets>,
+    /// Instance buffers of the runtime mesh packs, by [`PackDraw::slot`].
+    pack_buffers: [Option<PackBuffer>; PACK_SLOTS],
 }
 
 impl Renderer {
@@ -667,63 +776,52 @@ impl Renderer {
             bind_group_layouts: &[&layouts.globals],
             push_constant_ranges: &[],
         });
-        let depth = |write: bool, compare: wgpu::CompareFunction| {
-            Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: write,
-                depth_compare: compare,
-                stencil: Default::default(),
-                bias: Default::default(),
-            })
-        };
-        let multisample = wgpu::MultisampleState {
-            count: samples,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        };
-        let target = |blend: Option<wgpu::BlendState>| {
-            Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })
-        };
-        let mesh = |label: &str,
-                    cull: Option<wgpu::Face>,
-                    blend: bool,
-                    polygon: wgpu::PolygonMode,
-                    fs: &str| {
+        // LODFORGE_VIEW_PACK_CULL=1: cull back faces as for .bto shapes (shows flipped pack triangles).
+        let pack_cull = std::env::var_os("LODFORGE_VIEW_PACK_CULL").is_some();
+        let pipeline = |pipe: Pipe| {
+            let spec = pipe.spec(pack_cull);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&mesh_layout),
+                label: Some(spec.label),
+                layout: Some(match spec.layout {
+                    PipeLayout::Mesh => &mesh_layout,
+                    PipeLayout::Tree => &tree_layout,
+                    PipeLayout::Line => &line_layout,
+                }),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs_mesh"),
-                    buffers: &[Vertex::LAYOUT],
+                    entry_point: Some(spec.vertex),
+                    buffers: &spec.buffers,
                     compilation_options: Default::default(),
                 },
                 primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    topology: spec.topology,
                     strip_index_format: None,
                     front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: cull,
-                    polygon_mode: polygon,
+                    cull_mode: spec.cull,
+                    polygon_mode: spec.polygon,
                     unclipped_depth: false,
                     conservative: false,
                 },
-                depth_stencil: depth(
-                    !blend,
-                    if polygon == wgpu::PolygonMode::Line {
-                        wgpu::CompareFunction::Always
-                    } else {
-                        wgpu::CompareFunction::GreaterEqual
-                    },
-                ),
-                multisample,
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: spec.depth_write,
+                    depth_compare: spec.depth_compare,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some(fs),
-                    targets: &[target(blend.then_some(wgpu::BlendState::ALPHA_BLENDING))],
+                    entry_point: Some(spec.fragment),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: spec.blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                     compilation_options: Default::default(),
                 }),
                 multiview: None,
@@ -733,151 +831,6 @@ impl Renderer {
         let wireframe_supported = device
             .features()
             .contains(wgpu::Features::POLYGON_MODE_LINE);
-        let mesh_cull = mesh(
-            "mesh cull",
-            Some(wgpu::Face::Back),
-            false,
-            wgpu::PolygonMode::Fill,
-            "fs_mesh",
-        );
-        let mesh_nocull = mesh(
-            "mesh double-sided",
-            None,
-            false,
-            wgpu::PolygonMode::Fill,
-            "fs_mesh",
-        );
-        let mesh_blend = mesh("mesh blend", None, true, wgpu::PolygonMode::Fill, "fs_mesh");
-        // Runtime mesh packs: instanced model-space vertices, shaded by fs_mesh with the page's
-        // material; two-sided like the LOD material the runtime gives them.
-        let pack = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pack"),
-            layout: Some(&mesh_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_pack"),
-                buffers: &[PACK_VERTEX_LAYOUT, PACK_INSTANCE_LAYOUT],
-                compilation_options: Default::default(),
-            },
-            // LODFORGE_VIEW_PACK_CULL=1: cull back faces as for .bto shapes (shows flipped pack triangles).
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: std::env::var_os("LODFORGE_VIEW_PACK_CULL").map(|_| wgpu::Face::Back), ..Default::default() },
-            depth_stencil: depth(true, wgpu::CompareFunction::GreaterEqual),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_mesh"),
-                targets: &[target(None)],
-                compilation_options: Default::default(),
-            }),
-            multiview: None,
-            cache: None,
-        });
-        let wire = wireframe_supported
-            .then(|| mesh("wire", None, false, wgpu::PolygonMode::Line, "fs_solid"));
-        let tree = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("tree"),
-            layout: Some(&tree_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_tree"),
-                buffers: &[TREE_INSTANCE_LAYOUT],
-                compilation_options: Default::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: depth(true, wgpu::CompareFunction::GreaterEqual),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_tree"),
-                targets: &[target(None)],
-                compilation_options: Default::default(),
-            }),
-            multiview: None,
-            cache: None,
-        });
-        let impostor = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("impostor"),
-            layout: Some(&tree_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_impostor"),
-                buffers: &[IMPOSTOR_INSTANCE_LAYOUT],
-                compilation_options: Default::default(),
-            },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
-            depth_stencil: depth(true, wgpu::CompareFunction::GreaterEqual),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_impostor"),
-                targets: &[target(None)],
-                compilation_options: Default::default(),
-            }),
-            multiview: None,
-            cache: None,
-        });
-        let line = |label: &str, compare: wgpu::CompareFunction| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&line_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_line"),
-                    buffers: &[LineVertex::LAYOUT],
-                    compilation_options: Default::default(),
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    unclipped_depth: false,
-                    conservative: false,
-                },
-                depth_stencil: depth(false, compare),
-                multisample,
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_line"),
-                    targets: &[target(Some(wgpu::BlendState::ALPHA_BLENDING))],
-                    compilation_options: Default::default(),
-                }),
-                multiview: None,
-                cache: None,
-            })
-        };
-        let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sky"),
-            layout: Some(&line_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_sky"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: depth(false, wgpu::CompareFunction::Always),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_sky"),
-                targets: &[target(None)],
-                compilation_options: Default::default(),
-            }),
-            multiview: None,
-            cache: None,
-        });
-        let line_depth = line("line depth", wgpu::CompareFunction::GreaterEqual);
-        let line_overlay = line("line overlay", wgpu::CompareFunction::Always);
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: std::mem::size_of::<GlobalsGpu>() as u64,
@@ -891,23 +844,24 @@ impl Renderer {
             usage: wgpu::BufferUsages::INDEX,
         });
         Renderer {
+            mesh_cull: pipeline(Pipe::MeshCull),
+            mesh_nocull: pipeline(Pipe::MeshNoCull),
+            mesh_blend: pipeline(Pipe::MeshBlend),
+            pack: pipeline(Pipe::Pack),
+            tree: pipeline(Pipe::Tree),
+            impostor: pipeline(Pipe::Impostor),
+            sky: pipeline(Pipe::Sky),
+            line_depth: pipeline(Pipe::LineDepth),
+            line_overlay: pipeline(Pipe::LineOverlay),
+            wire: wireframe_supported.then(|| pipeline(Pipe::Wire)),
             layouts,
             samples,
             color_format,
-            mesh_cull,
-            mesh_nocull,
-            mesh_blend,
-            pack,
-            tree,
-            impostor,
-            sky,
-            line_depth,
-            line_overlay,
-            wire,
             globals_buf,
             globals_bg,
             tree_quad,
             targets: None,
+            pack_buffers: [None, None],
         }
     }
 
@@ -968,6 +922,37 @@ impl Renderer {
         self.targets.as_ref().unwrap()
     }
 
+    /// Puts the instances of the frame's mesh packs into their slots' buffers: a buffer grows
+    /// (doubling) when a frame needs more room and is written only when the instances changed.
+    fn upload_pack_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, packs: &[PackDraw<'_>]) {
+        let stride = std::mem::size_of::<crate::runtime::PackInstance>() as u64;
+        for p in packs {
+            let count = p.frame.instances.len() as u64;
+            let Some(slot) = self.pack_buffers.get_mut(p.slot) else { continue };
+            if count == 0 {
+                continue;
+            }
+            if slot.as_ref().is_none_or(|b| b.capacity < count) {
+                let capacity = count.next_power_of_two().max(PACK_BUFFER_MIN);
+                *slot = Some(PackBuffer {
+                    buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("pack instances"),
+                        size: capacity * stride,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    capacity,
+                    revision: None,
+                });
+            }
+            let b = slot.as_mut().expect("the slot's buffer");
+            if p.revision.is_none() || b.revision != p.revision {
+                queue.write_buffer(&b.buffer, 0, bytemuck::cast_slice(&p.frame.instances));
+                b.revision = p.revision;
+            }
+        }
+    }
+
     /// Draws a frame into `target` (resolving MSAA), clearing colour and depth first.
     pub fn render(
         &mut self,
@@ -991,19 +976,7 @@ impl Renderer {
             })
         };
         let (lines, overlay) = (line_buf(&frame.lines), line_buf(&frame.overlay));
-        let pack_bufs: Vec<Option<wgpu::Buffer>> = frame
-            .packs
-            .iter()
-            .map(|p| {
-                (!p.frame.instances.is_empty()).then(|| {
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("pack instances"),
-                        contents: bytemuck::cast_slice(&p.frame.instances),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    })
-                })
-            })
-            .collect();
+        self.upload_pack_instances(device, queue, &frame.packs);
         let t = self.targets(device, width.max(1), height.max(1));
         let (view, resolve) = match &t.msaa {
             Some(m) => (m, Some(target)),
@@ -1045,79 +1018,54 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         // Opaque: single-sided, then double-sided; blended last.
-        for (pipeline, pick) in [
-            (&self.mesh_cull, 0u8),
-            (&self.mesh_nocull, 1),
-            (&self.mesh_blend, 2),
-        ] {
-            pass.set_pipeline(pipeline);
-            let mut last_tex: *const wgpu::BindGroup = std::ptr::null();
-            let mut last_mat: *const wgpu::BindGroup = std::ptr::null();
-            let mut last_v: *const wgpu::Buffer = std::ptr::null();
-            for s in frame.shapes.iter().filter(|s| match pick {
-                0 => !s.blend && !s.double_sided,
-                1 => !s.blend && s.double_sided,
-                _ => s.blend,
-            }) {
-                if !std::ptr::eq(s.materials, last_mat) {
-                    pass.set_bind_group(1, s.materials, &[]);
-                    last_mat = s.materials;
+        let (single, double, blended) = split_shapes(&frame.shapes);
+        draw_shapes(&mut pass, &self.mesh_cull, single);
+        draw_shapes(&mut pass, &self.mesh_nocull, double);
+        if !frame.packs.is_empty() {
+            pass.set_pipeline(&self.pack);
+            for p in &frame.packs {
+                let Some(buf) = self.pack_buffers.get(p.slot).and_then(|b| b.as_ref()) else { continue };
+                if p.frame.instances.is_empty() {
+                    continue;
                 }
-                if !std::ptr::eq(s.textures, last_tex) {
-                    pass.set_bind_group(2, s.textures, &[]);
-                    last_tex = s.textures;
-                }
-                if !std::ptr::eq(s.vbuf, last_v) {
-                    pass.set_vertex_buffer(0, s.vbuf.slice(..));
-                    pass.set_index_buffer(s.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    last_v = s.vbuf;
-                }
-                pass.draw_indexed(s.indices.clone(), 0, s.material_index..s.material_index + 1);
-            }
-            if pick == 1 {
-                if !frame.packs.is_empty() {
-                    pass.set_pipeline(&self.pack);
-                    for (p, buf) in frame.packs.iter().zip(&pack_bufs) {
-                        let Some(buf) = buf else { continue };
-                        pass.set_bind_group(1, p.materials, &[]);
-                        pass.set_vertex_buffer(0, p.vbuf.slice(..));
-                        pass.set_vertex_buffer(1, buf.slice(..));
-                        pass.set_index_buffer(p.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        let mut last = u16::MAX;
-                        for (page, idx, inst) in &p.frame.draws {
-                            let Some(bg) = p.pages.get(usize::from(*page)) else { continue };
-                            if *page != last {
-                                pass.set_bind_group(2, *bg, &[]);
-                                last = *page;
-                            }
-                            pass.draw_indexed(idx.clone(), 0, inst.clone());
-                        }
+                pass.set_bind_group(1, p.materials, &[]);
+                pass.set_vertex_buffer(0, p.vbuf.slice(..));
+                pass.set_vertex_buffer(1, buf.buffer.slice(..));
+                pass.set_index_buffer(p.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                let mut last = u16::MAX;
+                for (page, idx, inst) in &p.frame.draws {
+                    let Some(bg) = p.pages.get(usize::from(*page)) else { continue };
+                    if *page != last {
+                        pass.set_bind_group(2, *bg, &[]);
+                        last = *page;
                     }
-                }
-                if let Some((inst, ranges, atlas)) = &frame.trees {
-                    if !ranges.is_empty() {
-                        pass.set_pipeline(&self.tree);
-                        pass.set_bind_group(1, *atlas, &[]);
-                        pass.set_vertex_buffer(0, inst.slice(..));
-                        pass.set_index_buffer(self.tree_quad.slice(..), wgpu::IndexFormat::Uint16);
-                        for r in ranges {
-                            pass.draw_indexed(0..6, 0, r.clone());
-                        }
-                    }
-                }
-                if let Some((inst, pages)) = &frame.impostors {
-                    pass.set_pipeline(&self.impostor);
-                    pass.set_vertex_buffer(0, inst.slice(..));
-                    pass.set_index_buffer(self.tree_quad.slice(..), wgpu::IndexFormat::Uint16);
-                    for (range, bg) in pages {
-                        if !range.is_empty() {
-                            pass.set_bind_group(1, *bg, &[]);
-                            pass.draw_indexed(0..6, 0, range.clone());
-                        }
-                    }
+                    pass.draw_indexed(idx.clone(), 0, inst.clone());
                 }
             }
         }
+        if let Some((inst, ranges, atlas)) = &frame.trees {
+            if !ranges.is_empty() {
+                pass.set_pipeline(&self.tree);
+                pass.set_bind_group(1, *atlas, &[]);
+                pass.set_vertex_buffer(0, inst.slice(..));
+                pass.set_index_buffer(self.tree_quad.slice(..), wgpu::IndexFormat::Uint16);
+                for r in ranges {
+                    pass.draw_indexed(0..6, 0, r.clone());
+                }
+            }
+        }
+        if let Some((inst, pages)) = &frame.impostors {
+            pass.set_pipeline(&self.impostor);
+            pass.set_vertex_buffer(0, inst.slice(..));
+            pass.set_index_buffer(self.tree_quad.slice(..), wgpu::IndexFormat::Uint16);
+            for (range, bg) in pages {
+                if !range.is_empty() {
+                    pass.set_bind_group(1, *bg, &[]);
+                    pass.draw_indexed(0..6, 0, range.clone());
+                }
+            }
+        }
+        draw_shapes(&mut pass, &self.mesh_blend, blended);
         if let Some(b) = &lines {
             pass.set_pipeline(&self.line_depth);
             pass.set_vertex_buffer(0, b.slice(..));
@@ -1138,6 +1086,39 @@ impl Renderer {
             pass.set_vertex_buffer(0, b.slice(..));
             pass.draw(0..frame.overlay.len() as u32, 0..1);
         }
+    }
+}
+
+/// The frame's shapes by pipeline: single-sided opaque, double-sided opaque, blended. The list
+/// is in that order already ([`Frame::shapes`]), so each group is one stretch of it.
+fn split_shapes<'f, 'a>(shapes: &'f [DrawShape<'a>]) -> (&'f [DrawShape<'a>], &'f [DrawShape<'a>], &'f [DrawShape<'a>]) {
+    let (single, rest) = shapes.split_at(shapes.partition_point(|s| !s.blend && !s.double_sided));
+    let (double, blended) = rest.split_at(rest.partition_point(|s| !s.blend));
+    debug_assert!(double.iter().all(|s| !s.blend && s.double_sided) && blended.iter().all(|s| s.blend), "the frame's shapes are not in drawing order");
+    (single, double, blended)
+}
+
+/// Draws one group of shapes with its pipeline, binding only what changes from shape to shape.
+fn draw_shapes(pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, shapes: &[DrawShape<'_>]) {
+    pass.set_pipeline(pipeline);
+    let mut last_tex: *const wgpu::BindGroup = std::ptr::null();
+    let mut last_mat: *const wgpu::BindGroup = std::ptr::null();
+    let mut last_v: *const wgpu::Buffer = std::ptr::null();
+    for s in shapes {
+        if !std::ptr::eq(s.materials, last_mat) {
+            pass.set_bind_group(1, s.materials, &[]);
+            last_mat = s.materials;
+        }
+        if !std::ptr::eq(s.textures, last_tex) {
+            pass.set_bind_group(2, s.textures, &[]);
+            last_tex = s.textures;
+        }
+        if !std::ptr::eq(s.vbuf, last_v) {
+            pass.set_vertex_buffer(0, s.vbuf.slice(..));
+            pass.set_index_buffer(s.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            last_v = s.vbuf;
+        }
+        pass.draw_indexed(s.indices.clone(), 0, s.material_index..s.material_index + 1);
     }
 }
 
@@ -1212,6 +1193,150 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module)
             .expect("shaders.wgsl validates");
+    }
+
+    /// Every pipeline's state, written out as it was when each pipeline had its own descriptor:
+    /// (label, bind groups, vertex and fragment entry, vertex buffers as (stride, per instance),
+    /// lines, culled face, wireframe, depth write, depth test always passes, alpha blending).
+    #[test]
+    fn pipeline_specs_are_the_viewers_pipelines() {
+        use PipeLayout::{Line, Mesh, Tree};
+        let back = Some(wgpu::Face::Back);
+        type Row = (Pipe, &'static str, PipeLayout, &'static str, &'static str, &'static [(u64, bool)], bool, Option<wgpu::Face>, bool, bool, bool, bool);
+        let rows: [Row; 10] = [
+            (Pipe::MeshCull, "mesh cull", Mesh, "vs_mesh", "fs_mesh", &[(36, false)], false, back, false, true, false, false),
+            (Pipe::MeshNoCull, "mesh double-sided", Mesh, "vs_mesh", "fs_mesh", &[(36, false)], false, None, false, true, false, false),
+            (Pipe::MeshBlend, "mesh blend", Mesh, "vs_mesh", "fs_mesh", &[(36, false)], false, None, false, false, false, true),
+            (Pipe::Pack, "pack", Mesh, "vs_pack", "fs_mesh", &[(40, false), (48, true)], false, None, false, true, false, false),
+            (Pipe::Wire, "wire", Mesh, "vs_mesh", "fs_solid", &[(36, false)], false, None, true, true, true, false),
+            (Pipe::Tree, "tree", Tree, "vs_tree", "fs_tree", &[(48, true)], false, None, false, true, false, false),
+            (Pipe::Impostor, "impostor", Tree, "vs_impostor", "fs_impostor", &[(96, true)], false, None, false, true, false, false),
+            (Pipe::Sky, "sky", Line, "vs_sky", "fs_sky", &[], false, None, false, false, true, false),
+            (Pipe::LineDepth, "line depth", Line, "vs_line", "fs_line", &[(16, false)], true, None, false, false, false, true),
+            (Pipe::LineOverlay, "line overlay", Line, "vs_line", "fs_line", &[(16, false)], true, None, false, false, true, true),
+        ];
+        for (pipe, label, layout, vertex, fragment, buffers, lines, cull, wireframe, depth_write, always, blend) in rows {
+            let s = pipe.spec(false);
+            assert_eq!((s.label, s.layout, s.vertex, s.fragment), (label, layout, vertex, fragment), "{pipe:?}");
+            let got: Vec<(u64, bool)> = s.buffers.iter().map(|b| (b.array_stride, b.step_mode == wgpu::VertexStepMode::Instance)).collect();
+            assert_eq!(got, buffers, "{pipe:?}: vertex buffers");
+            assert_eq!(s.topology, if lines { wgpu::PrimitiveTopology::LineList } else { wgpu::PrimitiveTopology::TriangleList }, "{pipe:?}");
+            assert_eq!(s.cull, cull, "{pipe:?}: cull");
+            assert_eq!(s.polygon, if wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill }, "{pipe:?}");
+            assert_eq!(s.depth_write, depth_write, "{pipe:?}: depth write");
+            assert_eq!(s.depth_compare, if always { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::GreaterEqual }, "{pipe:?}");
+            assert_eq!(s.blend, blend.then_some(wgpu::BlendState::ALPHA_BLENDING), "{pipe:?}: blend");
+            // Every entry point is in the shader.
+            let wgsl = include_str!("shaders.wgsl");
+            assert!(wgsl.contains(&format!("fn {vertex}(")) && wgsl.contains(&format!("fn {fragment}(")), "{pipe:?}");
+        }
+        // LODFORGE_VIEW_PACK_CULL culls the packs' back faces and changes nothing else.
+        assert_eq!(Pipe::Pack.spec(true).cull, back);
+        assert_eq!(Pipe::MeshNoCull.spec(true).cull, None);
+    }
+
+    /// The shapes of a frame split into the three groups the passes used to filter out.
+    #[test]
+    fn shapes_split_by_pipeline() {
+        let Ok(gpu) = lodforge_gpu::Gpu::new() else {
+            eprintln!("no GPU adapter: shapes_split_by_pipeline skipped");
+            return;
+        };
+        let layouts = Layouts::new(&gpu.device, &gpu.queue);
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let (bg, tex) = (layouts.materials_bind_group(&gpu.device, &buf), layouts.texture_bind_group(&gpu.device, None, None, false));
+        let shape = |blend: bool, double_sided: bool, i: u32| DrawShape { vbuf: &buf, ibuf: &buf, materials: &bg, textures: &tex.bind_group, indices: 0..3, material_index: i, blend, double_sided };
+        for counts in [[0usize, 0, 0, 0], [3, 0, 0, 0], [0, 2, 0, 0], [0, 0, 1, 2], [2, 3, 1, 0], [1, 1, 2, 2]] {
+            // In drawing order: (false, false), (false, true), (true, false), (true, true).
+            let mut shapes = Vec::new();
+            for (n, (blend, double_sided)) in counts.into_iter().zip([(false, false), (false, true), (true, false), (true, true)]) {
+                for _ in 0..n {
+                    let id = shapes.len() as u32;
+                    shapes.push(shape(blend, double_sided, id));
+                }
+            }
+            let (single, double, blended) = split_shapes(&shapes);
+            let ids = |s: &[DrawShape<'_>]| s.iter().map(|d| d.material_index).collect::<Vec<_>>();
+            let filtered = |f: fn(&DrawShape<'_>) -> bool| shapes.iter().filter(|d| f(d)).map(|d| d.material_index).collect::<Vec<_>>();
+            assert_eq!(ids(single), filtered(|s| !s.blend && !s.double_sided));
+            assert_eq!(ids(double), filtered(|s| !s.blend && s.double_sided));
+            assert_eq!(ids(blended), filtered(|s| s.blend));
+        }
+    }
+
+    /// A frame through the real pipelines on a device: every pipeline is created, a shape of
+    /// each group and an instanced pack are drawn, and the pack's instance buffer is reused,
+    /// skipped and grown without changing the picture. Skipped without a GPU.
+    #[test]
+    fn draws_a_frame_and_keeps_pack_buffers() {
+        use crate::runtime::{PackFrame, PackInstance};
+        let Ok(gpu) = lodforge_gpu::Gpu::new() else {
+            eprintln!("no GPU adapter: draws_a_frame_and_keeps_pack_buffers skipped");
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let layouts = Layouts::new(device, queue);
+        let mut renderer = Renderer::new(device, layouts.clone(), crate::headless::HEADLESS_FORMAT, 4);
+        let init = |contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents, usage });
+        // A triangle facing south at y = `y`, `half` wide and high around (x, z).
+        let tri = |x: f32, y: f32, z: f32, half: f32| [[x - half, y, z - half], [x + half, y, z - half], [x, y, z + half]];
+        let vertex = |pos: [f32; 3]| Vertex { pos, uv: [0.0; 2], normal: [0, -127, 0, 0], tangent: [127, 0, 0, 0], bitangent: [0, 0, 127, 0], color: [255; 4] };
+        // Three shapes of one block: single-sided, double-sided, blended.
+        let shape_tris = [tri(-600.0, 0.0, 300.0, 150.0), tri(0.0, 0.0, 300.0, 150.0), tri(600.0, 0.0, 300.0, 150.0)];
+        let vertices: Vec<Vertex> = shape_tris.iter().flatten().map(|p| vertex(*p)).collect();
+        let vbuf = init(bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX);
+        let ibuf = init(bytemuck::cast_slice(&[0u32, 1, 2, 3, 4, 5, 6, 7, 8]), wgpu::BufferUsages::INDEX);
+        let materials = [MaterialGpu { flags: F_HAS_NORMALS, ..Default::default() }; 3];
+        let materials_buf = init(bytemuck::cast_slice(&materials), wgpu::BufferUsages::STORAGE);
+        let materials_bg = layouts.materials_bind_group(device, &materials_buf);
+        let white = layouts.texture_bind_group(device, None, None, true);
+        let shape = |i: u32, blend: bool, double_sided: bool| DrawShape { vbuf: &vbuf, ibuf: &ibuf, materials: &materials_bg, textures: &white.bind_group, indices: i * 3..i * 3 + 3, material_index: i, blend, double_sided };
+        // A pack of one small triangle, instanced along x below the shapes.
+        let pack_vertices: Vec<PackVertex> = tri(0.0, 0.0, 0.0, 20.0).iter().map(|p| PackVertex { pos: *p, uv: [0.0; 2], normal: [0, -127, 0, 0], tangent: [127, 0, 0, 0], bitangent: [0, 0, 127, 0], color: [255; 4], page: 0 }).collect();
+        let pack_vbuf = init(bytemuck::cast_slice(&pack_vertices), wgpu::BufferUsages::VERTEX);
+        let pack_ibuf = init(bytemuck::cast_slice(&[0u32, 1, 2]), wgpu::BufferUsages::INDEX);
+        let pack_materials_buf = init(bytemuck::cast_slice(&[MaterialGpu { flags: F_HAS_NORMALS | F_DOUBLE_SIDED, ..Default::default() }]), wgpu::BufferUsages::STORAGE);
+        let pack_materials = layouts.materials_bind_group(device, &pack_materials_buf);
+        let pack_frame = |n: u32| PackFrame {
+            instances: (0..n).map(|i| PackInstance { rows: [[1.0, 0.0, 0.0, -700.0 + i as f32 * 1400.0 / n as f32], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -300.0]] }).collect(),
+            draws: vec![(0, 0..3, 0..n)],
+            triangles: u64::from(n),
+        };
+        let cam = crate::camera::FreeCam { pos: [0.0, -1500.0, 0.0], yaw: 0.0, pitch: 0.0, fov: 70.0 };
+        let view = crate::camera::ViewParams::free(&cam, 1.0);
+        let settings = crate::viewstate::ViewSettings { atmosphere: false, sky: [0.0; 3], ..Default::default() };
+        let globals = crate::viewstate::globals(&crate::scene::Scene::new(0), &settings, &view);
+        let draw = |renderer: &mut Renderer, pack: &PackFrame, revision: Option<u64>, with_shapes: bool| {
+            let mut frame = crate::viewstate::empty_frame(&settings, &view);
+            if with_shapes {
+                frame.shapes = vec![shape(0, false, false), shape(1, false, true), shape(2, true, true)];
+            }
+            frame.packs.push(PackDraw { vbuf: &pack_vbuf, ibuf: &pack_ibuf, materials: &pack_materials, pages: vec![&white.bind_group], frame: Cow::Borrowed(pack), slot: PACK_STATICS, revision });
+            frame.overlay.extend([LineVertex { pos: [-700.0, 0.0, 600.0], color: [255; 4] }, LineVertex { pos: [700.0, 0.0, 600.0], color: [255; 4] }]);
+            crate::headless::render_rgba(device, queue, renderer, 256, 256, &globals, &frame).expect("a frame")
+        };
+        let lit = |image: &[u8], rows: std::ops::Range<usize>| image.chunks_exact(4).enumerate().filter(|(i, p)| rows.contains(&(i / 256)) && p[..3] != [0, 0, 0]).count();
+        let few = pack_frame(8);
+        let first = draw(&mut renderer, &few, None, true);
+        // The shapes are in the upper half, the pack's instances in the lower one.
+        assert!(lit(&first, 0..128) > 500, "shapes: {} pixels", lit(&first, 0..128));
+        let pack_pixels = lit(&first, 128..256);
+        assert!(pack_pixels > 20, "pack: {pack_pixels} pixels");
+        // The same instances again, tracked: uploaded once, then left alone.
+        assert_eq!(draw(&mut renderer, &few, Some(1), true), first);
+        assert_eq!(draw(&mut renderer, &few, Some(1), true), first);
+        // More instances than the buffer holds: it grows, and the new instances are drawn.
+        let capacity = renderer.pack_buffers[PACK_STATICS].as_ref().unwrap().capacity;
+        let many = pack_frame(capacity as u32 * 3);
+        let grown = draw(&mut renderer, &many, Some(2), true);
+        assert!(renderer.pack_buffers[PACK_STATICS].as_ref().unwrap().capacity >= capacity * 3);
+        assert!(lit(&grown, 128..256) > pack_pixels * 2, "{} pixels", lit(&grown, 128..256));
+        // Back to the few: the larger buffer is kept and holds the few again.
+        assert_eq!(draw(&mut renderer, &few, Some(3), true), first);
+        // Without the shapes only the pack and the overlay line remain.
+        let pack_only = draw(&mut renderer, &few, Some(3), false);
+        assert_eq!(lit(&pack_only, 128..256), pack_pixels);
+        assert!(lit(&pack_only, 0..128) < lit(&first, 0..128));
     }
 
     #[test]

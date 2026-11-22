@@ -261,12 +261,13 @@ pub struct ComputedWorld {
     pub tv: Vec<((i32, i32), Vec<u8>)>,
 }
 
-/// Computes the TVDT of a main worldspace and its child worldspaces (height maps and every
+/// Computes the TVDT of a main worldspace and its child worldspaces (`worlds`: the worldspaces
+/// scanned from `lo`; height maps and every
 /// cell's TVDT), without the plugin records. `mode(world, is_main)` gives the `OcclusionMode` of
 /// a worldspace, `None` to skip it. The build runs it per worldspace while later stages go on,
 /// and adds the records with the final load order (DynDOLOD.esm/.esp included) through
 /// [`add_worlds`].
-pub fn compute_worlds(lo: &LoadOrder, read: &dyn Fn(&str) -> Option<Vec<u8>>, main_world: &str, heightmap: Option<&[u8]>, params: Params, mode: &dyn Fn(&str, bool) -> Option<String>) -> Result<Vec<ComputedWorld>> {
+pub fn compute_worlds(lo: &LoadOrder, worlds: &[lodforge_esp::Worldspace], read: &dyn Fn(&str) -> Option<Vec<u8>>, main_world: &str, heightmap: Option<&[u8]>, params: Params, mode: &dyn Fn(&str, bool) -> Option<String>) -> Result<Vec<ComputedWorld>> {
     // LODFORGE_OCC_TIMING=1: per-phase times on stderr.
     let timing = std::env::var_os("LODFORGE_OCC_TIMING").is_some();
     let lap = |what: &str, t: &mut std::time::Instant| {
@@ -276,7 +277,6 @@ pub fn compute_worlds(lo: &LoadOrder, read: &dyn Fn(&str) -> Option<Vec<u8>>, ma
         *t = std::time::Instant::now();
     };
     let mut t = std::time::Instant::now();
-    let worlds = lodforge_esp::scan_worldspaces(lo)?;
     let main = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(main_world)).with_context(|| format!("worldspace {main_world} not found"))?;
     let border = occlusion::border_regions(lo)?;
     let objects = heightmap.map(occlusion::object_heightmap).unwrap_or_default();
@@ -285,7 +285,7 @@ pub fn compute_worlds(lo: &LoadOrder, read: &dyn Fn(&str) -> Option<Vec<u8>>, ma
     let main_lands: Vec<LandCell> = occlusion::land_cells(lo, main, occlusion::world_heights(main, None).1)?;
     lap("setup", &mut t);
     let mut out = Vec::new();
-    for world in occlusion::occlusion_worlds(&worlds, main, true) {
+    for world in occlusion::occlusion_worlds(worlds, main, true) {
         let is_main = world.form_id == main.form_id;
         let Some(mode_text) = mode(&world.editor_id, is_main) else { continue };
         let grid = occlusion::lod_settings(read, &world.editor_id).unwrap_or(main_grid);
@@ -312,12 +312,12 @@ fn select(lo: &LoadOrder, world: &lodforge_esp::Worldspace, setup: &occlusion::W
     Ok(cells)
 }
 
-/// Adds computed worldspaces to `pb` with the load order the plugin is written against: the
+/// Adds computed worldspaces to `pb` with the load order the plugin is written against (`lo`,
+/// and `worlds` scanned from it): the
 /// cells are selected again from its winning records (a cell the computed set lacks is computed
 /// here, one it no longer selects is left out), so the result is the same as computing with `lo`.
 /// `language`: the game's language, for the names copied from localized plugins ([`Strings`]).
-pub fn add_worlds(lo: &LoadOrder, read: &dyn Fn(&str) -> Option<Vec<u8>>, language: &str, computed: &[ComputedWorld], params: Params, pb: &mut PluginBuilder) -> Result<Vec<(String, usize)>> {
-    let worlds = lodforge_esp::scan_worldspaces(lo)?;
+pub fn add_worlds(lo: &LoadOrder, worlds: &[lodforge_esp::Worldspace], read: &dyn Fn(&str) -> Option<Vec<u8>>, language: &str, computed: &[ComputedWorld], params: Params, pb: &mut PluginBuilder) -> Result<Vec<(String, usize)>> {
     let border = occlusion::border_regions(lo)?;
     let strings = Strings::new(read, language);
     let text = |p: &str, id: u32| strings.lookup(p, id);
@@ -506,144 +506,11 @@ pub fn run(a: &Args) -> Result<()> {
         if golden.is_empty() {
             continue;
         }
-        let mine: HashSet<(i32, i32)> = cells.iter().copied().collect();
-        let mut extra: Vec<_> = mine.iter().filter(|c| !golden.contains_key(c)).collect();
-        let mut missing: Vec<_> = golden.keys().filter(|c| !mine.contains(c)).collect();
-        extra.sort();
-        missing.sort();
-        if a.cells.is_none() && a.limit.is_none() && (!extra.is_empty() || !missing.is_empty()) {
-            println!("  cells only ours ({}) {:?}{}", extra.len(), &extra[..extra.len().min(12)], if extra.len() > 12 { " ..." } else { "" });
-            println!("  cells only golden ({}) {:?}{}", missing.len(), &missing[..missing.len().min(12)], if missing.len() > 12 { " ..." } else { "" });
-            selection_extra += extra.len();
-            selection_missing += missing.len();
-        }
-        let mut sc = Score::default();
-        let mut leaves = Score::default();
-        let mut worst: Vec<(usize, (i32, i32), &Vec<u8>, &Vec<u8>)> = Vec::new();
-        for (c, o) in &tv {
-            let Some((g, _)) = golden.get(c) else { continue };
-            sc.cells += 1;
-            if o == g {
-                sc.same += 1;
-            }
-            let mut diff = 0;
-            for (x, y) in bits(o).zip(bits(g)) {
-                sc.both += usize::from(x && y);
-                sc.either += usize::from(x || y);
-                sc.only_ours += usize::from(x && !y);
-                sc.only_gold += usize::from(!x && y);
-                diff += usize::from(x != y);
-            }
-            if diff > 0 {
-                worst.push((diff, *c, o, g));
-            }
-            let (lo, lg) = (Tvdt::from_bytes(calc.layout(), o.clone()).leaves(), Tvdt::from_bytes(calc.layout(), g.clone()).leaves());
-            for (x, y) in lo.iter().zip(&lg) {
-                leaves.both += usize::from(*x && *y);
-                leaves.either += usize::from(*x || *y);
-                leaves.only_ours += usize::from(*x && !*y);
-                leaves.only_gold += usize::from(!*x && *y);
-            }
-        }
-        worst.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for &(diff, c, o, g) in worst.iter().take(a.show) {
-            show_map(c, diff, &Tvdt::from_bytes(calc.layout(), o.clone()), &Tvdt::from_bytes(calc.layout(), g.clone()), &grid);
-        }
-        if a.analyze {
-            let (mut only_gold, mut only_ours, mut both) = (Obstructions::default(), Obstructions::default(), Obstructions::default());
-            let nb = calc.layout().nb;
-            for (c, o) in &tv {
-                let Some((g, _)) = golden.get(c) else { continue };
-                let (vo, vg) = (Tvdt::from_bytes(calc.layout(), o.clone()).leaves(), Tvdt::from_bytes(calc.layout(), g.clone()).leaves());
-                for bx in 0..nb {
-                    for by in 0..nb {
-                        let (x, y) = (vo[bx * nb + by], vg[bx * nb + by]);
-                        if x == y && !x {
-                            continue;
-                        }
-                        let Some(need) = calc.needed_clearance(c.0, c.1, bx, by) else { continue };
-                        let dist = ((bx as f64 * 4.0 + 1.5 - (c.0 - grid.origin.0) as f64).powi(2) + (by as f64 * 4.0 + 1.5 - (c.1 - grid.origin.1) as f64).powi(2)).sqrt();
-                        match (x, y) {
-                            (false, true) => only_gold.add(dist, need),
-                            (true, false) => only_ours.add(dist, need),
-                            _ => both.add(dist, need),
-                        }
-                    }
-                }
-            }
-            only_gold.print("only golden");
-            only_ours.print("only ours");
-            both.print("both");
-        }
-        if let Some(pc) = a.probe.as_deref().and_then(pair)
-            && let (Some(o), Some((g, _))) = (tv.iter().find(|(c, _)| *c == pc).map(|(_, t)| t), golden.get(&pc))
-        {
-            let nb = calc.layout().nb;
-            let (vo, vg) = (Tvdt::from_bytes(calc.layout(), o.clone()).leaves(), Tvdt::from_bytes(calc.layout(), g.clone()).leaves());
-            let (gx, gy) = (pc.0 - grid.origin.0, pc.1 - grid.origin.1);
-            println!("probe {pc:?}: blocks within {} cells that only one side sees (block = south-west cell)", a.probe_cells);
-            for by in 0..nb {
-                for bx in 0..nb {
-                    let (x, y) = (vo[bx * nb + by], vg[bx * nb + by]);
-                    if x == y {
-                        continue;
-                    }
-                    let (x0, y0) = (bx as i32 * 4, by as i32 * 4);
-                    if (x0 - gx).max(gx - x0 - 3).max(0) > a.probe_cells || (y0 - gy).max(gy - y0 - 3).max(0) > a.probe_cells {
-                        continue;
-                    }
-                    let Some(line) = calc.best_line(pc.0, pc.1, bx, by) else { continue };
-                    println!("  {} block ({}, {}): {line}", if y { "only golden" } else { "only ours  " }, x0 + grid.origin.0, y0 + grid.origin.1);
-                }
-            }
-        }
-        println!("  vs golden: {}/{} cells identical (golden has {}), bit Jaccard {:.4} (set bits: both {}, only ours {}, only golden {})", sc.same, sc.cells, golden.len(), sc.jaccard(), sc.both, sc.only_ours, sc.only_gold);
-        let golden_leaves = leaves.both + leaves.only_gold;
-        println!(
-            "  visible LOD4 blocks: golden {golden_leaves}, ours {}, hidden by us but visible in golden {} ({:.2}% of golden's), visible to us only {} ({:.2}%), block Jaccard {:.4}",
-            leaves.both + leaves.only_ours,
-            leaves.only_gold,
-            100.0 * leaves.only_gold as f64 / golden_leaves.max(1) as f64,
-            leaves.only_ours,
-            100.0 * leaves.only_ours as f64 / golden_leaves.max(1) as f64,
-            leaves.jaccard()
-        );
+        let (sc, leaves, extra, missing) = compare_with_golden(a, lo, world, &setup, grid, &calc, &cells, &tv, &golden)?;
+        selection_extra += extra;
+        selection_missing += missing;
         total.add(&sc);
         total_leaves.add(&leaves);
-        // MHDT of the cells whose winning record has none: ours against the golden's.
-        let (mut n, mut same, mut offset, mut eq, mut hi, mut lo_, mut off_by_one) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut offsets_differ: Vec<String> = Vec::new();
-        for (c, _) in &tv {
-            let (Some((_, Some(g))), Some(&rr)) = (golden.get(c), world.cell_records.get(c)) else { continue };
-            if occlusion::cell_record_info(lo, rr)?.has_mhdt {
-                continue;
-            }
-            let Some(m) = setup.map.mhdt(c.0, c.1) else { continue };
-            // A golden MHDT shorter than its offset is not comparable.
-            if g.len() < 4 || m.len() < 4 {
-                continue;
-            }
-            n += 1;
-            same += usize::from(&m == g);
-            if m[..4] == g[..4] {
-                offset += 1;
-            } else if offsets_differ.len() < 6 {
-                let f = |b: &[u8]| f32::from_le_bytes(b[..4].try_into().unwrap());
-                offsets_differ.push(format!("{c:?} ours {} golden {} (ground min {:.0})", f(&m), f(g), setup.map.cell_stats(c.0, c.1).map_or(0.0, |s| s.0)));
-            }
-            for (x, y) in m[4..].iter().zip(&g[4..]) {
-                eq += usize::from(x == y);
-                hi += usize::from(x > y);
-                lo_ += usize::from(x < y);
-                off_by_one += usize::from(x.abs_diff(*y) == 1);
-            }
-        }
-        if n > 0 {
-            println!("  MHDT computed for {n} cells without one: {same} identical, {offset} same offset; bytes equal {eq}, ours higher {hi}, golden higher {lo_} (off by one {off_by_one})");
-            for s in offsets_differ {
-                println!("    offset differs: {s}");
-            }
-        }
     }
     println!("total {:.1} s", t_all.elapsed().as_secs_f64());
     if total.cells > 0 {
@@ -666,6 +533,153 @@ pub fn run(a: &Args) -> Result<()> {
         println!("wrote {} ({} bytes, {} worldspaces), masters {:?}", out.display(), bytes.len(), pb.worlds.len(), pl.header.masters);
     }
     Ok(())
+}
+
+/// One worldspace's computed TVDT (`tv`, for `cells`) against the golden plugin's (`golden`):
+/// prints the cell selection differences, the bit and LOD4 block scores, the `--show`,
+/// `--analyze` and `--probe` diagnostics and the MHDT comparison. Returns the bit score, the
+/// block score and the number of cells only we and only the golden selected (0 with `--cells` or
+/// `--limit`).
+#[allow(clippy::too_many_arguments, clippy::ptr_arg)]
+fn compare_with_golden(a: &Args, lo: &LoadOrder, world: &lodforge_esp::Worldspace, setup: &occlusion::WorldSetup, grid: Grid, calc: &Calculator<'_>, cells: &Vec<(i32, i32)>, tv: &Vec<((i32, i32), Vec<u8>)>, golden: &CellFields) -> Result<(Score, Score, usize, usize)> {
+    let (mut selection_extra, mut selection_missing) = (0usize, 0usize);
+    let mine: HashSet<(i32, i32)> = cells.iter().copied().collect();
+    let mut extra: Vec<_> = mine.iter().filter(|c| !golden.contains_key(c)).collect();
+    let mut missing: Vec<_> = golden.keys().filter(|c| !mine.contains(c)).collect();
+    extra.sort();
+    missing.sort();
+    if a.cells.is_none() && a.limit.is_none() && (!extra.is_empty() || !missing.is_empty()) {
+        println!("  cells only ours ({}) {:?}{}", extra.len(), &extra[..extra.len().min(12)], if extra.len() > 12 { " ..." } else { "" });
+        println!("  cells only golden ({}) {:?}{}", missing.len(), &missing[..missing.len().min(12)], if missing.len() > 12 { " ..." } else { "" });
+        selection_extra += extra.len();
+        selection_missing += missing.len();
+    }
+    let mut sc = Score::default();
+    let mut leaves = Score::default();
+    let mut worst: Vec<(usize, (i32, i32), &Vec<u8>, &Vec<u8>)> = Vec::new();
+    for (c, o) in tv {
+        let Some((g, _)) = golden.get(c) else { continue };
+        sc.cells += 1;
+        if o == g {
+            sc.same += 1;
+        }
+        let mut diff = 0;
+        for (x, y) in bits(o).zip(bits(g)) {
+            sc.both += usize::from(x && y);
+            sc.either += usize::from(x || y);
+            sc.only_ours += usize::from(x && !y);
+            sc.only_gold += usize::from(!x && y);
+            diff += usize::from(x != y);
+        }
+        if diff > 0 {
+            worst.push((diff, *c, o, g));
+        }
+        let (lo, lg) = (Tvdt::from_bytes(calc.layout(), o.clone()).leaves(), Tvdt::from_bytes(calc.layout(), g.clone()).leaves());
+        for (x, y) in lo.iter().zip(&lg) {
+            leaves.both += usize::from(*x && *y);
+            leaves.either += usize::from(*x || *y);
+            leaves.only_ours += usize::from(*x && !*y);
+            leaves.only_gold += usize::from(!*x && *y);
+        }
+    }
+    worst.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for &(diff, c, o, g) in worst.iter().take(a.show) {
+        show_map(c, diff, &Tvdt::from_bytes(calc.layout(), o.clone()), &Tvdt::from_bytes(calc.layout(), g.clone()), &grid);
+    }
+    if a.analyze {
+        let (mut only_gold, mut only_ours, mut both) = (Obstructions::default(), Obstructions::default(), Obstructions::default());
+        let nb = calc.layout().nb;
+        for (c, o) in tv {
+            let Some((g, _)) = golden.get(c) else { continue };
+            let (vo, vg) = (Tvdt::from_bytes(calc.layout(), o.clone()).leaves(), Tvdt::from_bytes(calc.layout(), g.clone()).leaves());
+            for bx in 0..nb {
+                for by in 0..nb {
+                    let (x, y) = (vo[bx * nb + by], vg[bx * nb + by]);
+                    if x == y && !x {
+                        continue;
+                    }
+                    let Some(need) = calc.needed_clearance(c.0, c.1, bx, by) else { continue };
+                    let dist = ((bx as f64 * 4.0 + 1.5 - (c.0 - grid.origin.0) as f64).powi(2) + (by as f64 * 4.0 + 1.5 - (c.1 - grid.origin.1) as f64).powi(2)).sqrt();
+                    match (x, y) {
+                        (false, true) => only_gold.add(dist, need),
+                        (true, false) => only_ours.add(dist, need),
+                        _ => both.add(dist, need),
+                    }
+                }
+            }
+        }
+        only_gold.print("only golden");
+        only_ours.print("only ours");
+        both.print("both");
+    }
+    if let Some(pc) = a.probe.as_deref().and_then(pair)
+        && let (Some(o), Some((g, _))) = (tv.iter().find(|(c, _)| *c == pc).map(|(_, t)| t), golden.get(&pc))
+    {
+        let nb = calc.layout().nb;
+        let (vo, vg) = (Tvdt::from_bytes(calc.layout(), o.clone()).leaves(), Tvdt::from_bytes(calc.layout(), g.clone()).leaves());
+        let (gx, gy) = (pc.0 - grid.origin.0, pc.1 - grid.origin.1);
+        println!("probe {pc:?}: blocks within {} cells that only one side sees (block = south-west cell)", a.probe_cells);
+        for by in 0..nb {
+            for bx in 0..nb {
+                let (x, y) = (vo[bx * nb + by], vg[bx * nb + by]);
+                if x == y {
+                    continue;
+                }
+                let (x0, y0) = (bx as i32 * 4, by as i32 * 4);
+                if (x0 - gx).max(gx - x0 - 3).max(0) > a.probe_cells || (y0 - gy).max(gy - y0 - 3).max(0) > a.probe_cells {
+                    continue;
+                }
+                let Some(line) = calc.best_line(pc.0, pc.1, bx, by) else { continue };
+                println!("  {} block ({}, {}): {line}", if y { "only golden" } else { "only ours  " }, x0 + grid.origin.0, y0 + grid.origin.1);
+            }
+        }
+    }
+    println!("  vs golden: {}/{} cells identical (golden has {}), bit Jaccard {:.4} (set bits: both {}, only ours {}, only golden {})", sc.same, sc.cells, golden.len(), sc.jaccard(), sc.both, sc.only_ours, sc.only_gold);
+    let golden_leaves = leaves.both + leaves.only_gold;
+    println!(
+        "  visible LOD4 blocks: golden {golden_leaves}, ours {}, hidden by us but visible in golden {} ({:.2}% of golden's), visible to us only {} ({:.2}%), block Jaccard {:.4}",
+        leaves.both + leaves.only_ours,
+        leaves.only_gold,
+        100.0 * leaves.only_gold as f64 / golden_leaves.max(1) as f64,
+        leaves.only_ours,
+        100.0 * leaves.only_ours as f64 / golden_leaves.max(1) as f64,
+        leaves.jaccard()
+    );
+    // MHDT of the cells whose winning record has none: ours against the golden's.
+    let (mut n, mut same, mut offset, mut eq, mut hi, mut lo_, mut off_by_one) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut offsets_differ: Vec<String> = Vec::new();
+    for (c, _) in tv {
+        let (Some((_, Some(g))), Some(&rr)) = (golden.get(c), world.cell_records.get(c)) else { continue };
+        if occlusion::cell_record_info(lo, rr)?.has_mhdt {
+            continue;
+        }
+        let Some(m) = setup.map.mhdt(c.0, c.1) else { continue };
+        // A golden MHDT shorter than its offset is not comparable.
+        if g.len() < 4 || m.len() < 4 {
+            continue;
+        }
+        n += 1;
+        same += usize::from(&m == g);
+        if m[..4] == g[..4] {
+            offset += 1;
+        } else if offsets_differ.len() < 6 {
+            let f = |b: &[u8]| f32::from_le_bytes(b[..4].try_into().unwrap());
+            offsets_differ.push(format!("{c:?} ours {} golden {} (ground min {:.0})", f(&m), f(g), setup.map.cell_stats(c.0, c.1).map_or(0.0, |s| s.0)));
+        }
+        for (x, y) in m[4..].iter().zip(&g[4..]) {
+            eq += usize::from(x == y);
+            hi += usize::from(x > y);
+            lo_ += usize::from(x < y);
+            off_by_one += usize::from(x.abs_diff(*y) == 1);
+        }
+    }
+    if n > 0 {
+        println!("  MHDT computed for {n} cells without one: {same} identical, {offset} same offset; bytes equal {eq}, ours higher {hi}, golden higher {lo_} (off by one {off_by_one})");
+        for s in offsets_differ {
+            println!("    offset differs: {s}");
+        }
+    }
+    Ok((sc, leaves, selection_extra, selection_missing))
 }
 
 #[cfg(test)]

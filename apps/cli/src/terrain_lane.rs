@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use crate::build::stage;
 use crate::profile::ProfileArgs;
 use crate::terrain_textures::{TerrainContext, TerrainMips};
 
@@ -126,16 +127,22 @@ fn run(a: &LaneArgs, shared: &Shared) {
     let seasons: Vec<Option<String>> = std::iter::once(None).chain(a.seasons.iter().map(|s| Some(s.to_uppercase()))).collect();
     let profile = a.profile.open();
     let setup = profile.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(TerrainContext::new);
+    // The lane's worldspaces, scanned from its own load order at the first stage that needs them
+    // and shared by the mesh and heightfield stages of every worldspace.
+    let scan = crate::build::WorldScan::default();
     match setup {
         Ok(ctx) => {
             // Every worldspace's meshes first (seconds in all): the object stages wait on them.
             for world in &a.worlds {
                 let args = crate::terrain_meshes::Args { profile: a.profile.clone(), world: world.clone(), out: a.out.clone(), seasons: a.seasons.clone(), settings: None, golden: None, no_lod_fill: !a.lod_fill, lod32_quality: a.lod32.mesh_quality() };
-                step(world, "terrain-meshes", None, &mut || crate::terrain_meshes::run_with(ctx.p, &args));
+                step(world, stage::TERRAIN_MESHES, None, &mut || {
+                    let total = Instant::now();
+                    crate::terrain_meshes::run_in(ctx.p, scan.get(&ctx.p.load_order)?, &args, total)
+                });
                 meshes_done(world);
                 if a.heightfield {
-                    step(world, "runtime-heightfield", None, &mut || {
-                        match crate::runtime_heightfield::write_world(ctx.p, &a.out, world, crate::runtime_heightfield::DEFAULT_SPACING, crate::runtime_heightfield::DEFAULT_MARGIN, &crate::instances::build_token())? {
+                    step(world, stage::RUNTIME_HEIGHTFIELD, None, &mut || {
+                        match crate::runtime_heightfield::write_world_in(ctx.p, scan.get(&ctx.p.load_order)?, &a.out, world, crate::runtime_heightfield::DEFAULT_SPACING, crate::runtime_heightfield::DEFAULT_MARGIN, &crate::instances::build_token())? {
                             Some(r) => println!("  {}: {} x {} samples, {} holes", r.path.display(), r.nx, r.ny, r.holes),
                             None => println!("  {world}: no lodsettings (no terrain LOD): no heightfield"),
                         }
@@ -161,7 +168,7 @@ fn run(a: &LaneArgs, shared: &Shared) {
                         lod32: a.lod32,
                         pbr_scale: a.pbr_scale,
                     };
-                    step(world, "terrain-textures", season.as_deref(), &mut || crate::terrain_textures::run_in(&ctx, &args));
+                    step(world, stage::TERRAIN_TEXTURES, season.as_deref(), &mut || crate::terrain_textures::run_in(&ctx, &args));
                 }
             }
         }

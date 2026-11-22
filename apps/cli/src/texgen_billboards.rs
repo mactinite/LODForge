@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 
 use lodforge_texgen::{Renderer, Scene, Settings, TexData};
 
+use crate::compare::texgen::{RenderedStats, TreeStats};
 use crate::profile::ProfileArgs;
 
 #[derive(clap::Args)]
@@ -65,10 +66,6 @@ const GRASS_COVERAGE_THRESHOLD: u8 = 112;
 /// TexGen's `GrassHDBillboards*` lighting (unlit) with the grass coverage threshold.
 fn hd_grass_settings() -> Settings {
     Settings { light: lodforge_texgen::Light { direct: 0.0, ambient: 1.0, dir: [0.0, 0.0, 1.0], pbr_scale: 0.7, normal_pull: 1.0 }, coverage_threshold: GRASS_COVERAGE_THRESHOLD, ..Settings::default() }
-}
-
-fn parse_txt(t: &str) -> HashMap<String, String> {
-    t.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().to_string())).collect()
 }
 
 /// A tree billboard candidate as TexGen finds it (spec §1.1).
@@ -360,108 +357,6 @@ pub fn run(a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Comparison of tree billboards with a golden TexGen run.
-#[derive(Default)]
-struct TreeStats {
-    n: usize,
-    same_size: usize,
-    near_size: usize,
-    shift_ok: usize,
-    depth_ok: usize,
-    cmp_n: usize,
-    /// Uncompressed PSNR (golden-opaque, both-opaque), alpha agreement, BC7 PSNR (golden-opaque,
-    /// both-opaque), 4x4 block PSNR.
-    sums: [f64; 6],
-    /// Width, height ratio and ShiftZ difference.
-    dims: [f64; 3],
-    sidecars: SidecarStats,
-}
-
-impl TreeStats {
-    fn add(&mut self, gpu: &lodforge_gpu::Gpu, root: &std::path::Path, tb: &TreeBillboard) -> Result<()> {
-        let txt_path = root.join(&tb.cand.plugin).join(format!("{}.txt", tb.stem));
-        let Ok(text) = std::fs::read_to_string(&txt_path) else { return Ok(()) };
-        let gold_txt = parse_txt(&text);
-        let bb = &tb.billboard;
-        let stem = &tb.stem;
-        self.n += 1;
-        self.sidecars.add(&gold_txt, &tb.source);
-        let g = |k: &str| gold_txt.get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-        for (s, v) in self.dims.iter_mut().zip([bb.width / g("WIDTH"), bb.height / g("HEIGHT"), bb.shift_z - g("SHIFTZ")]) {
-            *s += f64::from(v);
-        }
-        let gold_dds = std::fs::read(txt_path.with_extension("dds"))?;
-        let gimg = lodforge_dds::decode(&gold_dds, &lodforge_dds::parse(&gold_dds)?, 0)?;
-        self.near_size += usize::from(gimg.height == bb.height_px && gimg.width.abs_diff(bb.width_px) <= 4);
-        self.shift_ok += usize::from((bb.shift_z - g("SHIFTZ")).abs() <= 1.0);
-        self.depth_ok += usize::from((bb.depth - g("DEPTH")).abs() <= 0.5);
-        if std::env::var_os("TG_FIT").is_some() {
-            println!("SIZE\t{}\\{stem}\t{}x{}\t{}x{}\tH {:.2}/{:.2}\tSz {:.2}/{:.2}\tW {:.2}/{:.2}\tD {:.2}/{:.2}", tb.cand.plugin, bb.width_px, bb.height_px, gimg.width, gimg.height, bb.height, g("HEIGHT"), bb.shift_z, g("SHIFTZ"), bb.width, g("WIDTH"), bb.depth, g("DEPTH"));
-        }
-        let same = gimg.width == bb.width_px && gimg.height == bb.height_px;
-        if std::env::var_os("TG_PNG").is_some() {
-            let save = |path: String, w: u32, h: u32, d: &[u8]| -> Result<()> {
-                let f = std::fs::File::create(path)?;
-                let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-                e.set_color(png::ColorType::Rgba);
-                e.write_header()?.write_image_data(d)?;
-                Ok(())
-            };
-            save(format!("bench/tg_{stem}_ours.png"), bb.width_px, bb.height_px, &bb.rgba)?;
-            save(format!("bench/tg_{stem}_gold.png"), gimg.width, gimg.height, &gimg.rgba)?;
-            if same {
-                // Golden | ours | 4x colour difference, each 3x nearest-upscaled, black background.
-                let (gw, gh, z) = (gimg.width as usize, gimg.height as usize, 3usize);
-                let sw = gw * 3 * z;
-                let mut strip = vec![0u8; sw * gh * z * 4];
-                for y in 0..gh * z {
-                    for x in 0..sw {
-                        let (panel, px, py) = (x / (gw * z), (x % (gw * z)) / z, y / z);
-                        let i = (py * gw + px) * 4;
-                        let (g, o) = (&gimg.rgba[i..i + 4], &bb.rgba[i..i + 4]);
-                        let c = match panel {
-                            0 if g[3] >= 128 => [g[0], g[1], g[2]],
-                            1 if o[3] >= 128 => [o[0], o[1], o[2]],
-                            2 if g[3] >= 128 && o[3] >= 128 => [0, 1, 2].map(|k| (u32::from(g[k].abs_diff(o[k])) * 4).min(255) as u8),
-                            _ => [0, 0, 0],
-                        };
-                        strip[(y * sw + x) * 4..(y * sw + x) * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
-                    }
-                }
-                save(format!("bench/tg_{stem}_strip.png"), sw as u32, (gh * z) as u32, &strip)?;
-            }
-        }
-        if same {
-            self.same_size += 1;
-            let cmp = lodforge_texgen::compare_sized(&gimg.rgba, &bb.rgba, bb.width_px);
-            // The same after our BC7 encode (the golden is BC7 too).
-            let ours_dds = bc7_dds(gpu, bb.width_px, bb.height_px, &bb.rgba)?;
-            let ours_bc7 = lodforge_dds::decode(&ours_dds, &lodforge_dds::parse(&ours_dds)?, 0)?;
-            let cmp7 = lodforge_texgen::compare(&gimg.rgba, &ours_bc7.rgba);
-            if std::env::var_os("TG_FIT").is_some() {
-                println!("MEAN\t{}\\{stem}\t{:?}\t{:?}\t{:.2}\t{:.2}", tb.cand.plugin, mean_opaque(&gimg.rgba).map(|v| v.round()), mean_opaque(&bb.rgba).map(|v| v.round()), cmp.psnr_ref_opaque, cmp.psnr_both_opaque);
-            }
-            for (s, v) in self.sums.iter_mut().zip([cmp.psnr_ref_opaque, cmp.psnr_both_opaque, cmp.alpha_agreement, cmp7.psnr_ref_opaque, cmp7.psnr_both_opaque, cmp.psnr_blocks]) {
-                *s += v;
-            }
-            self.cmp_n += 1;
-        }
-        Ok(())
-    }
-
-    fn print(&self) {
-        let c = self.cmp_n.max(1) as f64;
-        let n = self.n.max(1) as f64;
-        println!(
-            "golden: {} compared; {} the golden size ({} within 4 px), ShiftZ within 1 unit {}, Depth equal {}; PSNR uncompressed {:.2} dB on golden-opaque texels, {:.2} dB on texels opaque in both, BC7 {:.2} / {:.2} dB, 4x4 block means {:.2} dB; alpha agreement {:.1}%; width ratio {:.3}, height ratio {:.3}, shiftZ diff {:.1}",
-            self.n, self.same_size, self.near_size, self.shift_ok, self.depth_ok,
-            self.sums[0] / c, self.sums[1] / c, self.sums[3] / c, self.sums[4] / c, self.sums[5] / c, 100.0 * self.sums[2] / c,
-            self.dims[0] / n, self.dims[1] / n, self.dims[2] / n
-        );
-        self.sidecars.print();
-    }
-}
-
 #[derive(clap::Args)]
 pub struct GrassArgs {
     #[command(flatten)]
@@ -681,48 +576,6 @@ fn source(vfs: &lodforge_archive::Vfs, scene: &Scene, model: &str, nif_bytes: &[
     lodforge_texgen::Source { model: model.to_string(), model_crc: lodforge_dyndolod::lodmodels::crc32(nif_bytes), textures }
 }
 
-/// How many sidecars agree with the golden ones, field by field.
-#[derive(Default)]
-struct SidecarStats {
-    n: usize,
-    model: usize,
-    model_crc: usize,
-    texture_set: usize,
-    texture_order: usize,
-    texture_crcs: usize,
-}
-
-impl SidecarStats {
-    fn add(&mut self, gold: &HashMap<String, String>, src: &lodforge_texgen::Source) {
-        self.n += 1;
-        let g = |k: &str| gold.get(k).cloned().unwrap_or_default();
-        self.model += usize::from(g("MODEL") == src.model);
-        if g("MODEL") != src.model && !src.model.starts_with("DynDOLOD") && self.n - self.model <= 16 {
-            println!("  Model= golden {} ours {}", g("MODEL"), src.model);
-        }
-        self.model_crc += usize::from(g("MODELCRC32").eq_ignore_ascii_case(&format!("{:08X}", src.model_crc)));
-        let gold_tex: Vec<(String, String)> = (1..).map_while(|k| gold.get(&format!("TEXTURE_{k}")).map(|t| (t.to_ascii_lowercase(), g(&format!("TEXTURECRC32_{k}"))))).collect();
-        let ours: Vec<(String, String)> = src.textures.iter().map(|(t, c)| (t.to_ascii_lowercase(), format!("{c:08X}"))).collect();
-        let (mut a, mut b) = (gold_tex.clone(), ours.clone());
-        a.sort();
-        b.sort();
-        let names = |v: &[(String, String)]| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
-        self.texture_set += usize::from(names(&a) == names(&b));
-        if names(&a) != names(&b) {
-            println!("  textures: golden {:?} ours {:?}", names(&a), names(&b));
-        }
-        self.texture_crcs += usize::from(a == b);
-        self.texture_order += usize::from(names(&gold_tex) == names(&ours));
-    }
-
-    fn print(&self) {
-        println!(
-            "sidecars: {} compared; Model= {}, ModelCRC32 {}, texture set {} (same order {}), texture CRC32s {}",
-            self.n, self.model, self.model_crc, self.texture_set, self.texture_order, self.texture_crcs
-        );
-    }
-}
-
 /// Every `.nif` below `dir` (recursive), as paths relative to it.
 fn nifs_below(dir: &std::path::Path, rel: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for e in std::fs::read_dir(dir.join(rel))?.flatten() {
@@ -734,109 +587,6 @@ fn nifs_below(dir: &std::path::Path, rel: &std::path::Path, out: &mut Vec<PathBu
         }
     }
     Ok(())
-}
-
-fn mean_opaque(rgba: &[u8]) -> [f64; 3] {
-    let (mut s, mut k) = ([0f64; 3], 0f64);
-    for px in rgba.chunks_exact(4).filter(|p| p[3] >= 128) {
-        for c in 0..3 {
-            s[c] += f64::from(px[c]);
-        }
-        k += 1.0;
-    }
-    s.map(|v| v / k.max(1.0))
-}
-
-/// Comparison of rendered billboards (both views, `_n`, sidecar values) with golden ones.
-#[derive(Default)]
-struct RenderedStats {
-    n: usize,
-    cmp_n: usize,
-    size_ok: [usize; 2],
-    /// Width, Depth, Height, ShiftZ, Adjust_1, Adjust_2 within tolerance.
-    fields_ok: [usize; 6],
-    /// Diffuse PSNR (golden-opaque, both-opaque), alpha agreement, normal PSNR (both-opaque).
-    sums: [f64; 4],
-    nmean: [[f64; 3]; 2],
-    /// Least-squares sums for golden normal (R, G) against ours.
-    ncov: [f64; 7],
-    sidecars: SidecarStats,
-}
-
-impl RenderedStats {
-    fn add(&mut self, rb: &lodforge_texgen::RenderedBillboard, gold_dir: &std::path::Path, stem: &str, src: &lodforge_texgen::Source) -> Result<()> {
-        let Ok(gt) = std::fs::read_to_string(gold_dir.join(format!("{stem}.txt"))) else { return Ok(()) };
-        let gold = parse_txt(&gt);
-        self.n += 1;
-        self.sidecars.add(&gold, src);
-        let g = |k: &str| gold.get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(f32::NAN);
-        for (i, (k, ours, tol)) in [("WIDTH", rb.width, 0.5), ("DEPTH", rb.depth, 0.5), ("HEIGHT", rb.height, 1.0), ("SHIFTZ", rb.shift_z, 1.0), ("ADJUST_1", rb.views[0].adjust, 1.0), ("ADJUST_2", rb.views[1].adjust, 1.0)].into_iter().enumerate() {
-            self.fields_ok[i] += usize::from((ours - g(k)).abs() <= tol);
-        }
-        if std::env::var_os("TG_FIT").is_some() {
-            println!(
-                "RENDERED\t{stem}\t{}x{} {}x{}\tW {:.2}/{:.2} D {:.2}/{:.2} H {:.2}/{:.2} Sz {:.2}/{:.2}\tW1 {:.2}/{:.2} A1 {:.2}/{:.2}\tW2 {:.2}/{:.2} H2 {:.2}/{:.2} A2 {:.2}/{:.2}",
-                rb.views[0].width_px, rb.views[0].height_px, rb.views[1].width_px, rb.views[1].height_px,
-                rb.width, g("WIDTH"), rb.depth, g("DEPTH"), rb.height, g("HEIGHT"), rb.shift_z, g("SHIFTZ"),
-                rb.views[0].width, g("WIDTH_1"), rb.views[0].adjust, g("ADJUST_1"),
-                rb.views[1].width, g("WIDTH_2"), rb.views[1].height, g("HEIGHT_2"), rb.views[1].adjust, g("ADJUST_2")
-            );
-        }
-        for (k, v) in rb.views.iter().enumerate() {
-            let (Ok(gd), Ok(gn)) = (std::fs::read(gold_dir.join(format!("{stem}_{}.dds", k + 1))), std::fs::read(gold_dir.join(format!("{stem}_{}_n.dds", k + 1)))) else { continue };
-            let gi = lodforge_dds::decode(&gd, &lodforge_dds::parse(&gd)?, 0)?;
-            let gni = lodforge_dds::decode(&gn, &lodforge_dds::parse(&gn)?, 0)?;
-            if std::env::var_os("TG_PNG").is_some() {
-                for (name, w, h, d) in [("gold", gi.width, gi.height, &gi.rgba), ("ours", v.width_px, v.height_px, &v.rgba), ("goldn", gni.width, gni.height, &gni.rgba), ("oursn", v.width_px, v.height_px, &v.normal)] {
-                    let opaque: Vec<u8> = d.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
-                    let f = std::fs::File::create(format!("bench/tr_{stem}_{}_{name}.png", k + 1))?;
-                    let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-                    e.set_color(png::ColorType::Rgba);
-                    e.write_header()?.write_image_data(&opaque)?;
-                }
-            }
-            for (side, img) in [(0, &gni.rgba), (1, &v.normal)] {
-                let m = mean_opaque(img);
-                for c in 0..3 {
-                    self.nmean[side][c] += m[c];
-                }
-            }
-            if gi.width == v.width_px && gi.height == v.height_px {
-                self.size_ok[k] += 1;
-                let c = lodforge_texgen::compare(&gi.rgba, &v.rgba);
-                let cn = lodforge_texgen::compare(&gni.rgba, &v.normal);
-                for (s, x) in self.sums.iter_mut().zip([c.psnr_ref_opaque, c.psnr_both_opaque, c.alpha_agreement, cn.psnr_both_opaque]) {
-                    *s += x;
-                }
-                self.cmp_n += 1;
-                for (g, o) in gni.rgba.chunks_exact(4).zip(v.normal.chunks_exact(4)).filter(|(g, o)| g[3] >= 128 && o[3] >= 128) {
-                    let (gx, gy, ox, oy) = (f64::from(g[0]) - 128.0, f64::from(g[1]) - 128.0, f64::from(o[0]) - 128.0, f64::from(o[1]) - 128.0);
-                    for (i, x) in [ox * ox, ox * oy, oy * oy, gx * ox, gx * oy, gy * ox, gy * oy].into_iter().enumerate() {
-                        self.ncov[i] += x;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn print(&self, what: &str, ms: u128) {
-        let c = self.cmp_n.max(1) as f64;
-        let views = (2 * self.n).max(1) as f64;
-        let f = &self.fields_ok;
-        let (g, o) = (self.nmean[0].map(|v| v / views), self.nmean[1].map(|v| v / views));
-        println!(
-            "{what}: {} in {ms} ms; golden size {}/{} front, {}/{} side; Width {}, Depth {}, Height {}, ShiftZ {}, Adjust_1 {}, Adjust_2 {} within tolerance; diffuse PSNR {:.2} dB golden-opaque, {:.2} dB both-opaque, alpha agreement {:.1}%; normal PSNR {:.2} dB; normal means golden ({:.0}, {:.0}, {:.0}) ours ({:.0}, {:.0}, {:.0})",
-            self.n, self.size_ok[0], self.n, self.size_ok[1], self.n, f[0], f[1], f[2], f[3], f[4], f[5],
-            self.sums[0] / c, self.sums[1] / c, 100.0 * self.sums[2] / c, self.sums[3] / c, g[0], g[1], g[2], o[0], o[1], o[2]
-        );
-        // Least-squares 2x2 map golden (R, G) = M * ours (R, G).
-        let v = &self.ncov;
-        let det = v[0] * v[2] - v[1] * v[1];
-        let m = [(v[3] * v[2] - v[4] * v[1]) / det, (v[4] * v[0] - v[3] * v[1]) / det, (v[5] * v[2] - v[6] * v[1]) / det, (v[6] * v[0] - v[5] * v[1]) / det];
-        println!("normal fit: golden R = {:.2} R + {:.2} G, golden G = {:.2} R + {:.2} G", m[0], m[1], m[2], m[3]);
-        self.sidecars.print();
-    }
 }
 
 /// Writes a rendered billboard (`_1`, `_1_n`, `_2`, `_2_n` and the `.txt`) into `dir`.

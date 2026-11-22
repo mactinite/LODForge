@@ -12,7 +12,7 @@
 //! Transforms: every node between the shape and the root, the root's own transform left out (the
 //! game replaces it with the reference's placement; Ulvenwald scales trees there).
 
-use lodforge_nif::{Block, Nif};
+use lodforge_nif::Nif;
 
 use crate::xf::Xf;
 
@@ -27,14 +27,30 @@ pub struct SourceShape {
     pub triangles: usize,
 }
 
-/// The shapes to build the LOD from, in file order.
+/// The shapes to build the LOD from, in file order. The node walk is
+/// [`lodforge_nif::scene::WalkPolicy::TREE_MODEL`]: from block 0, no node skipped for being hidden
+/// or a marker, and a switch node shows one child. That last point diverges from TreeLODGen,
+/// which takes them all: vanilla trees keep a second, static copy of every shape there, and both
+/// copies made the crown twice as dense. It is the first child with geometry: vanilla trees put
+/// the skinned copy first, whose triangles live in the skin partitions and do not count here.
 pub fn collect(nif: &Nif) -> Vec<SourceShape> {
     let mut all = Vec::new();
-    if let Some(Block::Node(root)) = nif.blocks.first() {
-        for c in root.children.iter().flatten() {
-            walk(nif, *c as usize, Xf::IDENTITY, &mut all, &mut vec![0]);
-        }
-    }
+    lodforge_nif::scene::walk(
+        nif,
+        &lodforge_nif::scene::WalkPolicy::TREE_MODEL,
+        Xf::IDENTITY,
+        // The root's own transform is left out.
+        &mut |_, node, parent, is_root| if is_root { *parent } else { Xf::of(&node.av.transform).then(parent) },
+        &mut |idx, s, parent, _| {
+            all.push(SourceShape {
+                block: idx,
+                name: s.av.net.name.clone().unwrap_or_default(),
+                xf: Xf::of(&s.av.transform).then(parent),
+                skinned: s.skin.is_some(),
+                triangles: s.triangles.len(),
+            })
+        },
+    );
     // A transform that is not finite places nothing.
     all.retain(|s| s.triangles > 0 && s.xf.is_finite());
     let tris = |skinned: bool| all.iter().filter(|s| s.skinned == skinned).map(|s| s.triangles).sum::<usize>();
@@ -47,53 +63,10 @@ pub fn collect(nif: &Nif) -> Vec<SourceShape> {
     all
 }
 
-/// `path`: the nodes from the root down to this block. A node already on it is a cycle of child
-/// references (a damaged file), which would recurse without end.
-fn walk(nif: &Nif, idx: usize, parent: Xf, out: &mut Vec<SourceShape>, path: &mut Vec<usize>) {
-    if path.len() > lodforge_nif::MAX_NODE_DEPTH || path.contains(&idx) {
-        return;
-    }
-    match nif.blocks.get(idx) {
-        Some(Block::Node(node)) => {
-            let xf = Xf::of(&node.av.transform).then(&parent);
-            // A switch node shows one child. Divergence from TreeLODGen, which takes them all:
-            // vanilla trees keep a second, static copy of every shape there, and both copies made
-            // the crown twice as dense.
-            // The first child with geometry: vanilla trees put the skinned copy first, whose
-            // triangles live in the skin partitions and do not count here.
-            path.push(idx);
-            if nif.block_type(idx) == "NiSwitchNode" {
-                for c in node.children.iter().flatten() {
-                    let mut sub = Vec::new();
-                    walk(nif, *c as usize, xf, &mut sub, path);
-                    if sub.iter().any(|s| s.triangles > 0) {
-                        out.extend(sub);
-                        break;
-                    }
-                }
-                path.pop();
-                return;
-            }
-            for c in node.children.iter().flatten() {
-                walk(nif, *c as usize, xf, out, path);
-            }
-            path.pop();
-        }
-        Some(Block::TriShape(s)) => out.push(SourceShape {
-            block: idx,
-            name: s.av.net.name.clone().unwrap_or_default(),
-            xf: Xf::of(&s.av.transform).then(&parent),
-            skinned: s.skin.is_some(),
-            triangles: s.triangles.len(),
-        }),
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lodforge_nif::{Node, TriShape};
+    use lodforge_nif::{Block, Node, TriShape};
 
     /// Child references that form a cycle (a damaged file) end the walk; the shapes on the way
     /// are still found, and one under a transform that is not finite is left out.

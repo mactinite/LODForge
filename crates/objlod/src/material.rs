@@ -45,7 +45,7 @@ pub const SLSF2_GLOW_MAP: u32 = 0x40;
 pub const DEFAULT_NORMAL: &str = "textures\\default_n.dds";
 
 /// The material column of a reference, classified (spec 1.1.3 column 12).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MaterialClass {
     Plain,
     Snow,

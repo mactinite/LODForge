@@ -132,14 +132,7 @@ pub fn run(a: &Args) -> Result<()> {
             std::fs::write(o.with_file_name("LODGen_SSE_FlatTextures.txt"), flat.iter().map(|l| format!("{l}\r\n")).collect::<String>())?;
         }
         if let Some(g) = &a.golden {
-            let gold = lodforge_dyndolod::ini::decode(&std::fs::read(g.join("export").join("LODGen_SSE_FlatTextures.txt"))?);
-            let gl: Vec<&str> = gold.lines().collect();
-            let same = gl.iter().filter(|l| flat.iter().any(|o| o == *l)).count();
-            println!("flat textures: {same}/{} golden lines identical (ours {})", gl.len(), flat.len());
-            if let Some(l) = gl.iter().find(|l| !flat.iter().any(|o| o == *l)) {
-                let key = l.split('\t').next().unwrap_or("");
-                println!("  golden {:.200}\n  ours   {:.200}", l, flat.iter().find(|o| o.starts_with(key)).map(String::as_str).unwrap_or("-"));
-            }
+            compare_flat_textures(g, &flat)?;
         }
         // Header and every season.
         let export_dir = format!("{}\\", dir.parent().unwrap_or(&dir).join("Export").display()).replace('/', "\\");
@@ -155,70 +148,10 @@ pub fn run(a: &Args) -> Result<()> {
         let dynamic = &we.dynamic;
         println!("dynamic LOD: {} references", dynamic.len());
         if let Some(path) = &a.runtime_report {
-            use serde_json::json;
-            use std::collections::BTreeMap;
-            use std::io::Write;
-            let large = crate::dyndolod_build::large_refs(lo, &world);
-            let referenced: HashSet<u32> = world.refs.values().map(|r| r.base).collect();
-            let base_rows: BTreeMap<u32, _> = bases.iter().filter(|(id, _)| referenced.contains(id)).map(|(&id, b)| {
-                let lod = resolver.resolve(b);
-                let rule = lod.rule.map(|i| &c.rules[i]);
-                (id, json!({"edid": b.editor_id, "signature": String::from_utf8_lossy(&b.signature),
-                    "flags": b.flags, "bounds": b.bounds, "model": b.model, "mnam": b.mnam,
-                    "levels": lod.levels, "columns": lod.columns,
-                    "rule": rule.map(|r| r.preset_value())}))
-            }).collect();
-            let references: BTreeMap<u32, _> = world.refs.iter().map(|(&id, r)| (id,
-                json!({"base": r.base, "flags": r.flags, "plugin": p.plugin_names[r.plugin as usize],
-                    "parent": r.enable_parent_id, "parent_flags": r.enable_parent_flags,
-                    "position": r.position, "scale": r.scale, "persistent": r.is_persistent(),
-                    "large": large.contains(&id), "rnam": world.large_ref_cells.get(&id)}))).collect();
-            let model_paths: std::collections::BTreeSet<String> = dynamic.iter().flat_map(|d| [
-                lodforge_dyndolod::bases::model_path(&bases[&d.base].model),
-                lodforge_dyndolod::bases::model_path(&d.model)]).collect();
-            let mut models = BTreeMap::new();
-            for model in model_paths {
-                let bytes = p.vfs.read(&model)?.with_context(|| format!("runtime report: missing {model}"))?;
-                let nif = lodforge_nif::parse(&bytes).with_context(|| format!("runtime report: parsing {model}"))?;
-                let roots: Vec<_> = nif.roots.iter().flatten().map(|&i| nif.block_type(i as usize)).collect();
-                let shaders: Vec<_> = nif.blocks.iter().filter_map(|b| match b {
-                    lodforge_nif::Block::LightingShader(s) => Some((s.flags1, s.flags2)),
-                    lodforge_nif::Block::EffectShader(s) => Some((s.flags1, s.flags2)),
-                    _ => None,
-                }).collect();
-                models.insert(model, json!({"roots": roots, "shaders": shaders, "types": nif.header.block_types, "strings": nif.header.strings}));
-            }
-            let dynamic: Vec<_> = dynamic.iter().map(|d| json!({"id": d.ref_id, "base": d.base,
-                "grid": d.grid.name(), "large": d.large, "persistent": d.persistent,
-                "parent": d.enable_parent, "initially_enabled": d.initially_enabled, "replace": d.replace, "model": d.model})).collect();
-            let objects: BTreeMap<u32, _> = we.seasons[0].lines.iter().map(|l| (l.ref_id, json!({"base": l.base, "columns": l.columns}))).collect();
-            let plugins: Vec<_> = lo.plugins.iter().map(|lp| json!({"name": lp.plugin.name, "index": lp.index.global(0)})).collect();
-            let mut file = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?);
-            serde_json::to_writer(&mut file, &json!({"world": world.editor_id, "plugins": plugins,
-                "bases": base_rows, "references": references, "dynamic": dynamic, "objects": objects, "models": models}))?;
-            file.flush()?;
+            write_runtime_report(path, &p, &c, &world, resolver, &we)?;
         }
         if let Some(dir) = &a.plugins {
-            let near: u32 = c.num("NearGrid", crate::dyndolod_build::DEFAULT_NEAR_GRID);
-            let far: u32 = c.num("FarGrid", crate::dyndolod_build::DEFAULT_FAR_GRID);
-            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
-            let (prev_esm, prev_esp) = crate::dyndolod_build::previous_plugins(dir)?;
-            let token = prev_esp.as_ref().and_then(|pr| pr.token.clone()).unwrap_or_else(|| lodforge_dyndolod::dynplugins::bunch_of_numbers(seed));
-            let rolling = lodforge_dyndolod::dynplugins::Rolling { esm: prev_esm.as_ref(), esp: prev_esp.as_ref(), esm_next_object_id: 0 };
-            let base_data = crate::dyndolod_build::base_lod_data(&p, &c, we.lod_bases.iter().copied())?;
-            let mut out = lodforge_dyndolod::dynplugins::build(lo, &world, bases, dynamic, sw, near, far, &token, &rolling).map_err(anyhow::Error::msg)?;
-            out.worlds_txt.push_str(&base_data);
-            let data = dir.join("SKSE").join("Plugins").join("DynDOLOD_Data");
-            std::fs::create_dir_all(&data)?;
-            std::fs::write(dir.join("DynDOLOD.esm"), &out.esm)?;
-            std::fs::write(dir.join("DynDOLOD.esp"), &out.esp)?;
-            std::fs::write(data.join("DynDOLOD_NG_Worlds.txt"), &out.worlds_txt)?;
-            std::fs::write(data.join(format!("DynDOLOD_NG_{}.txt", world.editor_id)), &out.world_txt)?;
-            // Read the plugins back as a structural check.
-            for name in ["DynDOLOD.esm", "DynDOLOD.esp"] {
-                let pl = lodforge_esp::Plugin::open(&dir.join(name))?;
-                println!("  {name}: {} bytes, masters {:?}, records {:?}", std::fs::metadata(dir.join(name))?.len(), pl.header.masters, record_counts(&pl)?);
-            }
+            write_plugins(dir, &p, &c, &world, &we, sw)?;
         }
         if let Some(g) = &a.golden {
             compare_dynamic(g, lo, &world, bases, dynamic);
@@ -235,26 +168,7 @@ pub fn run(a: &Args) -> Result<()> {
                 std::fs::write(o.with_file_name(format!("LODGen_SSE_AltTextures_{}{suffix}.txt", world.editor_id)), &alt)?;
             }
             if let Some(g) = &a.side_golden {
-                let read = |name: &str| std::fs::read(g.join(format!("LODGen_SSE_{name}_{}{suffix}.txt", world.editor_id))).map(|b| lodforge_dyndolod::ini::decode(&b)).unwrap_or_default();
-                compare_side("VC", &read("VC"), &vc);
-                compare_side("AltTextures", &read("AltTextures"), &alt);
-                // The same from DynDOLOD's own export lines (side-file logic alone).
-                let ours_base: HashMap<u32, u32> = s.lines.iter().map(|l| (l.ref_id, l.base)).collect();
-                let gold_lines: Vec<lodforge_dyndolod::export::RefLine> = read("Export")
-                    .lines()
-                    .filter(|l| l.len() > 9 && l.as_bytes()[8] == b'\t')
-                    .filter_map(|l| {
-                        let f: Vec<&str> = l.split('\t').collect();
-                        let id = u32::from_str_radix(f[0], 16).ok()?;
-                        let base = ours_base.get(&id).copied().or_else(|| world.refs.get(&id).map(|r| r.base))?;
-                        let col = |i: usize| f.get(i).map(|s| s.to_string()).unwrap_or_default();
-                        Some(lodforge_dyndolod::export::RefLine { ref_id: id, full_model: col(12), columns: [col(13), col(14), col(15), col(16)], base, ..Default::default() })
-                    })
-                    .collect();
-                let (gvc, galt) = crate::dyndolod_build::side_texts(&p, &c, &model_cache, &gold_lines);
-                println!("  from DynDOLOD's export lines ({}):", gold_lines.len());
-                compare_side("VC", &read("VC"), &gvc);
-                compare_side("AltTextures", &read("AltTextures"), &galt);
+                compare_side_files(g, &p, &c, &world, s, &model_cache, &vc, &alt);
             }
             if let Some(o) = &a.out {
                 std::fs::write(o.with_file_name(format!("{}{suffix}.txt", o.file_stem().unwrap_or_default().to_string_lossy())), &s.text)?;
@@ -269,23 +183,146 @@ pub fn run(a: &Args) -> Result<()> {
                 std::fs::write(path, text)?;
             }
             if let Some(g) = &a.golden {
-                let gold = lodforge_dyndolod::ini::decode(&std::fs::read(g.join(format!(r"export\LODGen_SSE_Export_{}{suffix}.txt", a.world)))?);
-                diff_lines(&gold, &s.lines, &s.skipped, &world, bases);
-                // Header lines (everything before the first reference line), compared one by one.
-                let gh: Vec<&str> = gold.lines().take_while(|l| !(l.len() > 9 && l.as_bytes()[8] == b'\t')).collect();
-                let oh: Vec<&str> = s.text.lines().take_while(|l| !(l.len() > 9 && l.as_bytes()[8] == b'\t')).collect();
-                let same = gh.iter().filter(|l| oh.contains(l)).count();
-                println!("header: {same}/{} golden lines present in ours ({} lines), order {}", gh.len(), oh.len(), if gh == oh { "identical" } else { "differs" });
-                for g in gh.iter().filter(|l| !oh.contains(l)).take(6) {
-                    println!("  golden only {:.140}", g);
-                }
-                for o in oh.iter().filter(|l| !gh.contains(l)).take(6) {
-                    println!("  ours only   {:.140}", o);
-                }
+                compare_export(g, &a.world, &world, s, bases)?;
             }
         }
         Ok(())
     })
+}
+
+/// `--golden`: our FlatTextures lines against the golden run's.
+fn compare_flat_textures(g: &std::path::Path, flat: &[String]) -> Result<()> {
+let gold = lodforge_dyndolod::ini::decode(&std::fs::read(g.join("export").join("LODGen_SSE_FlatTextures.txt"))?);
+let gl: Vec<&str> = gold.lines().collect();
+let same = gl.iter().filter(|l| flat.iter().any(|o| o == *l)).count();
+println!("flat textures: {same}/{} golden lines identical (ours {})", gl.len(), flat.len());
+if let Some(l) = gl.iter().find(|l| !flat.iter().any(|o| o == *l)) {
+    let key = l.split('\t').next().unwrap_or("");
+    println!("  golden {:.200}\n  ours   {:.200}", l, flat.iter().find(|o| o.starts_with(key)).map(String::as_str).unwrap_or("-"));
+}
+    Ok(())
+}
+
+/// `--runtime-report`: source identities, reference state, rules and dynamic selection of a
+/// worldspace as diagnostic JSON.
+fn write_runtime_report(path: &std::path::Path, p: &crate::profile::Profile, c: &crate::dyndolod_build::Config, world: &lodforge_esp::Worldspace, resolver: &lodforge_dyndolod::assign::Resolver<'_>, we: &crate::dyndolod_build::WorldExport) -> Result<()> {
+    let (lo, bases, dynamic) = (&p.load_order, &c.bases, &we.dynamic);
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::io::Write;
+let large = crate::dyndolod_build::large_refs(lo, &world);
+let referenced: HashSet<u32> = world.refs.values().map(|r| r.base).collect();
+let base_rows: BTreeMap<u32, _> = bases.iter().filter(|(id, _)| referenced.contains(id)).map(|(&id, b)| {
+    let lod = resolver.resolve(b);
+    let rule = lod.rule.map(|i| &c.rules[i]);
+    (id, json!({"edid": b.editor_id, "signature": String::from_utf8_lossy(&b.signature),
+        "flags": b.flags, "bounds": b.bounds, "model": b.model, "mnam": b.mnam,
+        "levels": lod.levels, "columns": lod.columns,
+        "rule": rule.map(|r| r.preset_value())}))
+}).collect();
+let references: BTreeMap<u32, _> = world.refs.iter().map(|(&id, r)| (id,
+    json!({"base": r.base, "flags": r.flags, "plugin": p.plugin_names[r.plugin as usize],
+        "parent": r.enable_parent_id, "parent_flags": r.enable_parent_flags,
+        "position": r.position, "scale": r.scale, "persistent": r.is_persistent(),
+        "large": large.contains(&id), "rnam": world.large_ref_cells.get(&id)}))).collect();
+let model_paths: std::collections::BTreeSet<String> = dynamic.iter().flat_map(|d| [
+    lodforge_dyndolod::bases::model_path(&bases[&d.base].model),
+    lodforge_dyndolod::bases::model_path(&d.model)]).collect();
+let mut models = BTreeMap::new();
+for model in model_paths {
+    let bytes = p.vfs.read(&model)?.with_context(|| format!("runtime report: missing {model}"))?;
+    let nif = lodforge_nif::parse(&bytes).with_context(|| format!("runtime report: parsing {model}"))?;
+    let roots: Vec<_> = nif.roots.iter().flatten().map(|&i| nif.block_type(i as usize)).collect();
+    let shaders: Vec<_> = nif.blocks.iter().filter_map(|b| match b {
+        lodforge_nif::Block::LightingShader(s) => Some((s.flags1, s.flags2)),
+        lodforge_nif::Block::EffectShader(s) => Some((s.flags1, s.flags2)),
+        _ => None,
+    }).collect();
+    models.insert(model, json!({"roots": roots, "shaders": shaders, "types": nif.header.block_types, "strings": nif.header.strings}));
+}
+let dynamic: Vec<_> = dynamic.iter().map(|d| json!({"id": d.ref_id, "base": d.base,
+    "grid": d.grid.name(), "large": d.large, "persistent": d.persistent,
+    "parent": d.enable_parent, "initially_enabled": d.initially_enabled, "replace": d.replace, "model": d.model})).collect();
+let objects: BTreeMap<u32, _> = we.seasons[0].lines.iter().map(|l| (l.ref_id, json!({"base": l.base, "columns": l.columns}))).collect();
+let plugins: Vec<_> = lo.plugins.iter().map(|lp| json!({"name": lp.plugin.name, "index": lp.index.global(0)})).collect();
+let mut file = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?);
+serde_json::to_writer(&mut file, &json!({"world": world.editor_id, "plugins": plugins,
+    "bases": base_rows, "references": references, "dynamic": dynamic, "objects": objects, "models": models}))?;
+file.flush()?;
+    Ok(())
+}
+
+/// `--plugins`: DynDOLOD.esm/.esp and the DLL NG data files of one worldspace's dynamic LOD,
+/// read back as a structural check.
+fn write_plugins(dir: &std::path::Path, p: &crate::profile::Profile, c: &crate::dyndolod_build::Config, world: &lodforge_esp::Worldspace, we: &crate::dyndolod_build::WorldExport, sw: (i32, i32)) -> Result<()> {
+    let (lo, bases, dynamic) = (&p.load_order, &c.bases, &we.dynamic);
+let near: u32 = c.num("NearGrid", crate::dyndolod_build::DEFAULT_NEAR_GRID);
+let far: u32 = c.num("FarGrid", crate::dyndolod_build::DEFAULT_FAR_GRID);
+let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+let (prev_esm, prev_esp) = crate::dyndolod_build::previous_plugins(dir)?;
+let token = prev_esp.as_ref().and_then(|pr| pr.token.clone()).unwrap_or_else(|| lodforge_dyndolod::dynplugins::bunch_of_numbers(seed));
+let rolling = lodforge_dyndolod::dynplugins::Rolling { esm: prev_esm.as_ref(), esp: prev_esp.as_ref(), esm_next_object_id: 0 };
+let base_data = crate::dyndolod_build::base_lod_data(&p, &c, we.lod_bases.iter().copied())?;
+let mut out = lodforge_dyndolod::dynplugins::build(lo, &world, bases, dynamic, sw, near, far, &token, &rolling).map_err(anyhow::Error::msg)?;
+out.worlds_txt.push_str(&base_data);
+let data = dir.join("SKSE").join("Plugins").join("DynDOLOD_Data");
+std::fs::create_dir_all(&data)?;
+std::fs::write(dir.join("DynDOLOD.esm"), &out.esm)?;
+std::fs::write(dir.join("DynDOLOD.esp"), &out.esp)?;
+std::fs::write(data.join("DynDOLOD_NG_Worlds.txt"), &out.worlds_txt)?;
+std::fs::write(data.join(format!("DynDOLOD_NG_{}.txt", world.editor_id)), &out.world_txt)?;
+// Read the plugins back as a structural check.
+for name in ["DynDOLOD.esm", "DynDOLOD.esp"] {
+    let pl = lodforge_esp::Plugin::open(&dir.join(name))?;
+    println!("  {name}: {} bytes, masters {:?}, records {:?}", std::fs::metadata(dir.join(name))?.len(), pl.header.masters, record_counts(&pl)?);
+}
+    Ok(())
+}
+
+/// `--side-golden`: one season's VC and AltTextures side files (`vc`, `alt`) against DynDOLOD's,
+/// and the same made from DynDOLOD's own export lines (the side-file logic alone).
+#[allow(clippy::too_many_arguments)]
+fn compare_side_files(g: &std::path::Path, p: &crate::profile::Profile, c: &crate::dyndolod_build::Config, world: &lodforge_esp::Worldspace, s: &crate::dyndolod_build::SeasonExport, model_cache: &lodforge_dyndolod::sidefiles::ModelCache, vc: &str, alt: &str) {
+    let suffix = s.suffix();
+    let read = |name: &str| std::fs::read(g.join(format!("LODGen_SSE_{name}_{}{suffix}.txt", world.editor_id))).map(|b| lodforge_dyndolod::ini::decode(&b)).unwrap_or_default();
+    compare_side("VC", &read("VC"), &vc);
+    compare_side("AltTextures", &read("AltTextures"), &alt);
+    // The same from DynDOLOD's own export lines (side-file logic alone).
+    let ours_base: HashMap<u32, u32> = s.lines.iter().map(|l| (l.ref_id, l.base)).collect();
+    let gold_lines: Vec<lodforge_dyndolod::export::RefLine> = read("Export")
+        .lines()
+        .filter(|l| l.len() > 9 && l.as_bytes()[8] == b'\t')
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let id = u32::from_str_radix(f[0], 16).ok()?;
+            let base = ours_base.get(&id).copied().or_else(|| world.refs.get(&id).map(|r| r.base))?;
+            let col = |i: usize| f.get(i).map(|s| s.to_string()).unwrap_or_default();
+            Some(lodforge_dyndolod::export::RefLine { ref_id: id, full_model: col(12), columns: [col(13), col(14), col(15), col(16)], base, ..Default::default() })
+        })
+        .collect();
+    let (gvc, galt) = crate::dyndolod_build::side_texts(&p, &c, &model_cache, &gold_lines);
+    println!("  from DynDOLOD's export lines ({}):", gold_lines.len());
+    compare_side("VC", &read("VC"), &gvc);
+    compare_side("AltTextures", &read("AltTextures"), &galt);
+}
+
+/// `--golden`: one season's export (reference lines and header) against the golden run's.
+fn compare_export(g: &std::path::Path, world_name: &str, world: &lodforge_esp::Worldspace, s: &crate::dyndolod_build::SeasonExport, bases: &HashMap<u32, lodforge_dyndolod::bases::Base>) -> Result<()> {
+    let suffix = s.suffix();
+    let gold = lodforge_dyndolod::ini::decode(&std::fs::read(g.join(format!(r"export\LODGen_SSE_Export_{}{suffix}.txt", world_name)))?);
+    diff_lines(&gold, &s.lines, &s.skipped, &world, bases);
+    // Header lines (everything before the first reference line), compared one by one.
+    let gh: Vec<&str> = gold.lines().take_while(|l| !(l.len() > 9 && l.as_bytes()[8] == b'\t')).collect();
+    let oh: Vec<&str> = s.text.lines().take_while(|l| !(l.len() > 9 && l.as_bytes()[8] == b'\t')).collect();
+    let same = gh.iter().filter(|l| oh.contains(l)).count();
+    println!("header: {same}/{} golden lines present in ours ({} lines), order {}", gh.len(), oh.len(), if gh == oh { "identical" } else { "differs" });
+    for g in gh.iter().filter(|l| !oh.contains(l)).take(6) {
+        println!("  golden only {:.140}", g);
+    }
+    for o in oh.iter().filter(|l| !gh.contains(l)).take(6) {
+        println!("  ours only   {:.140}", o);
+    }
+    Ok(())
 }
 
 /// Records per signature of a plugin.

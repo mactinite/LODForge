@@ -91,7 +91,14 @@ impl LoadedPlugin {
 
 pub struct LoadOrder {
     pub plugins: Vec<LoadedPlugin>,
+    /// `plugins` index by full mod index, and by light index (as [`LoadOrder::open`] numbered
+    /// them): what [`LoadOrder::owner`] looks up.
+    full: Vec<usize>,
+    light: Vec<usize>,
 }
+
+/// Load-order byte of every light plugin's form ids (`FE LLL OOO`).
+pub const LIGHT_MOD_BYTE: u32 = 0xFE;
 
 impl LoadOrder {
     /// Opens `names` (in load order) using `resolve` to find each file, in parallel.
@@ -126,7 +133,7 @@ impl LoadOrder {
         }
         let by_name: HashMap<String, ModIndex> = opened.iter().zip(&indices).map(|(p, i)| (p.name.to_ascii_lowercase(), *i)).collect();
 
-        let plugins = opened
+        let plugins: Vec<LoadedPlugin> = opened
             .into_iter()
             .zip(indices)
             .map(|(plugin, index)| {
@@ -135,7 +142,36 @@ impl LoadOrder {
                 LoadedPlugin { plugin, index, master_map }
             })
             .collect();
-        Ok(LoadOrder { plugins })
+        let (mut full, mut light) = (Vec::new(), Vec::new());
+        for (i, p) in plugins.iter().enumerate() {
+            match p.index {
+                ModIndex::Full(_) => full.push(i),
+                ModIndex::Light(_) => light.push(i),
+            }
+        }
+        Ok(LoadOrder { plugins, full, light })
+    }
+
+    /// Index into `plugins` of the plugin a load-order form id belongs to (its defining
+    /// plugin): by the light index for an `FE` id, by the mod index otherwise. `None` when no
+    /// loaded plugin has that index.
+    pub fn owner(&self, form_id: u32) -> Option<usize> {
+        if form_id >> 24 == LIGHT_MOD_BYTE {
+            self.light.get((form_id >> 12 & 0xFFF) as usize).copied()
+        } else {
+            self.full.get((form_id >> 24) as usize).copied()
+        }
+    }
+
+    /// The object id of a load-order form id inside its defining plugin: 12 bits for a light
+    /// plugin's record, 24 bits otherwise.
+    pub fn local_id(form_id: u32) -> u32 {
+        if form_id >> 24 == LIGHT_MOD_BYTE { form_id & 0xFFF } else { form_id & 0x00FF_FFFF }
+    }
+
+    /// File name of the plugin a load-order form id belongs to.
+    pub fn plugin_name(&self, form_id: u32) -> Option<&str> {
+        self.owner(form_id).map(|i| self.plugins[i].plugin.name.as_str())
     }
 
     pub fn find(&self, name: &str) -> Option<&LoadedPlugin> {
@@ -146,6 +182,14 @@ impl LoadOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owners_by_mod_index() {
+        let empty = LoadOrder::open(&[], |_| None).unwrap();
+        assert_eq!(empty.owner(0x0000_0014), None);
+        assert_eq!(LoadOrder::local_id(0x0501_2345), 0x01_2345);
+        assert_eq!(LoadOrder::local_id(0xFE03_EA5F), 0xA5F);
+    }
 
     #[test]
     fn global_ids() {

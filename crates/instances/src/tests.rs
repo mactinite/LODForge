@@ -28,6 +28,7 @@ fn trees_round_trip() {
     assert_eq!(f.types[0].references, 50);
     for opts in [WriteOptions::default(), WriteOptions { zstd: Some(3), crc: true }] {
         let bytes = f.to_bytes(opts).unwrap();
+        crate::pin_bytes(1, &bytes);
         let back = TreeFile::from_bytes(&bytes).unwrap();
         assert_eq!(back, f);
         let c = Container::parse(&bytes, Kind::Trees).unwrap();
@@ -58,6 +59,7 @@ fn trees_round_trip() {
 #[test]
 fn rejects_other_major_and_kind() {
     let mut bytes = trees().to_bytes(WriteOptions::default()).unwrap();
+    crate::pin_bytes(2, &bytes);
     assert!(StaticsFile::from_bytes(&bytes).is_err());
     bytes[4] = 2;
     assert!(matches!(TreeFile::from_bytes(&bytes), Err(crate::Error::Version(2, 7))));
@@ -66,6 +68,7 @@ fn rejects_other_major_and_kind() {
 #[test]
 fn corrupt_crc_is_detected() {
     let mut bytes = trees().to_bytes(WriteOptions { zstd: None, crc: true }).unwrap();
+    crate::pin_bytes(3, &bytes);
     let n = bytes.len();
     bytes[n - 40] ^= 0x55;
     assert!(TreeFile::from_bytes(&bytes).is_err());
@@ -90,6 +93,7 @@ fn statics_round_trip() {
     f.add_near("Skyrim.esm", 0x1234, r"meshes\landscape\rocks\rockcliff01.nif", 1600.0, None, &[]);
     f.finish();
     let bytes = f.to_bytes(WriteOptions { zstd: Some(1), crc: true }).unwrap();
+    crate::pin_bytes(4, &bytes);
     let back = StaticsFile::from_bytes(&bytes).unwrap();
     assert_eq!(back.near, f.near);
     assert_eq!(back.near[0].model, r"meshes\landscape\mountains\mountainpeak01.nif");
@@ -174,6 +178,7 @@ fn grass_file_round_trip() {
     f.pack = (0..15u32).map(|k| crate::grass::GrassTypePack { tiers: [3 * k, 3 * k + 1, if k == 2 { crate::meshpack::NO_MESH } else { 3 * k + 2 }], albedo: [90, 110, 40, 200], height: 40.0 + k as f32 }).collect();
     for opts in [WriteOptions::default(), WriteOptions { zstd: Some(9), crc: true }] {
         let bytes = f.to_bytes(opts).unwrap();
+        crate::pin_bytes(5, &bytes);
         let back = GrassFile::from_bytes(&bytes).unwrap();
         assert_eq!(back, f);
         let c = Container::parse(&bytes, Kind::Grass).unwrap();
@@ -233,6 +238,7 @@ fn golden_trees_bytes() {
     f.common.plugin_index("Skyrim.esm");
     f.add([4096.0 + 1.0, -0.5, 10.0], std::f32::consts::PI, 1.0, 0, "Skyrim.esm", 0x0001_2345).unwrap();
     let bytes = f.to_bytes(WriteOptions { zstd: None, crc: true }).unwrap();
+    crate::pin_bytes(6, &bytes);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let expect = GOLDEN_TREES;
     assert_eq!(hex, expect, "\n{hex}");
@@ -247,6 +253,7 @@ fn tree_meshes_round_trip() {
     f.pack_meshes = vec![7];
     f.meshes = vec![TreeMesh { model: r"meshes\lod\lodforge\trees\treepineforest01_lod.nif".into(), bounds: [-1.0, -2.0, 0.0, 1.0, 2.0, 900.0], triangles: 420, generated: true, passthru: false, shapes: vec![MeshShape { name: "crown".into(), diffuse: r"textures\landscape\trees\pine.dds".into(), normal: r"textures\landscape\trees\pine_n.dds".into(), has_alpha: true, alpha_flags: 4844, alpha_threshold: 128, vertex_colors: true, triangles: 400 }, MeshShape { name: "trunk".into(), triangles: 20, ..Default::default() }] }];
     let bytes = f.to_bytes(WriteOptions { zstd: Some(3), crc: true }).unwrap();
+    crate::pin_bytes(7, &bytes);
     let back = TreeFile::from_bytes(&bytes).unwrap();
     assert_eq!(back.meshes, f.meshes);
     assert_eq!(back, f);
@@ -274,6 +281,7 @@ fn dyn_round_trip() {
     f.finish();
     for zstd in [None, Some(3)] {
         let bytes = f.to_bytes(WriteOptions { zstd, crc: true }).unwrap();
+        crate::pin_bytes(8, &bytes);
         let back = DynFile::from_bytes(&bytes).unwrap();
         assert_eq!(back.common, f.common);
         assert_eq!(back.header, f.header);
@@ -299,6 +307,7 @@ fn dyn_direct_parent_offsets() {
     let mut f = DynFile::new(common("W", ""));
     f.add([0.0; 3], [0.0; 3], 1.0, ("A.esm", 1), Some(("A.esm", 2)), 0, 0, (0, 0), ("A.esm", 3), Some(("B.esm", 4)));
     let bytes = f.to_bytes(WriteOptions { zstd: None, crc: true }).unwrap();
+    crate::pin_bytes(9, &bytes);
     let c = crate::container::Container::parse(&bytes, crate::container::Kind::Dyn).unwrap();
     let raw = c.payload(&c.index[0]).unwrap();
     assert_eq!(raw.len(), 64);

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use half::f16;
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
+use crate::container::{tags, Buf, Chunk, Common, Container, Cur, Kind, PluginLookup, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::hash::{angle_rad, angle_u16, ref_hash};
 use crate::{Error, Result};
 
@@ -247,6 +247,7 @@ pub struct DynFile {
     /// Items keyed by the cell of their position.
     pub cells: BTreeMap<(i16, i16), Vec<DynItem>>,
     model_index: std::collections::HashMap<String, u32>,
+    plugin_lookup: PluginLookup,
 }
 
 /// The cell of a world position.
@@ -281,7 +282,7 @@ impl DynFile {
 
     /// `(plugin name, local form)` -> `FormRef`, adding the plugin to `PLUG`.
     pub fn form(&mut self, plugin: &str, form: u32) -> FormRef {
-        FormRef { plugin: self.common.plugin_index(plugin), form }
+        FormRef { plugin: self.plugin_lookup.index(&mut self.common, plugin), form }
     }
 
     /// The `DMDL` index of a model entry (`key` names model, columns and flags), added with
@@ -366,7 +367,7 @@ impl DynFile {
         b.u16(h.flags);
         b.f32(h.glow_multiple);
         b.str(&h.lod_world);
-        chunks.push(Chunk { tag: *b"DHDR", data: b.0 });
+        chunks.push(Chunk { tag: tags::DHDR, data: b.0 });
         let mut b = Buf::default();
         b.u32(self.models.len() as u32);
         for m in &self.models {
@@ -382,7 +383,7 @@ impl DynFile {
                 b.str(l);
             }
         }
-        chunks.push(Chunk { tag: *b"DMDL", data: b.0 });
+        chunks.push(Chunk { tag: tags::DMDL, data: b.0 });
         if self.models.iter().any(|m| m.textures.iter().any(|t| !t.is_empty()) || m.classes.iter().any(|c| !c.is_empty())) {
             let mut b = Buf::default();
             b.u32(self.models.len() as u32);
@@ -397,7 +398,7 @@ impl DynFile {
                     b.0.extend(&m.classes[s]);
                 }
             }
-            chunks.push(Chunk { tag: *b"DMVT", data: b.0 });
+            chunks.push(Chunk { tag: tags::DMVT, data: b.0 });
         }
         if !self.seasons.is_empty() {
             let mut b = Buf::default();
@@ -412,9 +413,9 @@ impl DynFile {
                     b.u32(*m);
                 }
             }
-            chunks.push(Chunk { tag: *b"DSEA", data: b.0 });
+            chunks.push(Chunk { tag: tags::DSEA, data: b.0 });
         }
-        for (tag, list) in [(b"DRST", &self.resets), (b"DDIS", &self.disabled), (b"DBAS", &self.bases), (b"DMIG", &self.migration)] {
+        for (tag, list) in [(&tags::DRST, &self.resets), (&tags::DDIS, &self.disabled), (&tags::DBAS, &self.bases), (&tags::DMIG, &self.migration)] {
             let mut b = Buf::default();
             form_list(&mut b, list);
             chunks.push(Chunk { tag: *tag, data: b.0 });
@@ -431,14 +432,14 @@ impl DynFile {
                 }
                 b.str(&c.editor_id);
             }
-            chunks.push(Chunk { tag: *b"DCHW", data: b.0 });
+            chunks.push(Chunk { tag: tags::DCHW, data: b.0 });
         }
         if let Some(u) = &self.underside {
             let mut b = Buf::default();
             b.str(&u.model);
             b.f32(u.height);
             form_list(&mut b, &u.worlds);
-            chunks.push(Chunk { tag: *b"DUND", data: b.0 });
+            chunks.push(Chunk { tag: tags::DUND, data: b.0 });
         }
         if !self.large.is_empty() {
             let mut b = Buf::default();
@@ -456,7 +457,7 @@ impl DynFile {
                     }
                 }
             }
-            chunks.push(Chunk { tag: *b"DLRG", data: b.0 });
+            chunks.push(Chunk { tag: tags::DLRG, data: b.0 });
         }
         let sections = self
             .cells
@@ -478,14 +479,14 @@ impl DynFile {
         let c = Container::parse(bytes, Kind::Dyn)?;
         c.verify()?;
         let mut f = DynFile { common: c.common()?, ..Default::default() };
-        if let Some(ch) = c.chunk(b"DHDR") {
+        if let Some(ch) = c.chunk(&tags::DHDR) {
             let mut r = Cur::new(&ch.data);
             let world = read_form(&mut r)?;
             let south_west = (r.i16()?, r.i16()?);
             let (near_grid, far_grid, flags) = (r.u8()?, r.u8()?, r.u16()?);
             f.header = DynHeader { world, south_west, near_grid, far_grid, flags, glow_multiple: r.f32()?, lod_world: r.str()? };
         }
-        if let Some(ch) = c.chunk(b"DMDL") {
+        if let Some(ch) = c.chunk(&tags::DMDL) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()?;
             for _ in 0..n {
@@ -500,7 +501,7 @@ impl DynFile {
                 f.models.push(DynModel { flags, pack, bounds, model, lod, ..Default::default() });
             }
         }
-        if let Some(ch) = c.chunk(b"DMVT") {
+        if let Some(ch) = c.chunk(&tags::DMVT) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()? as usize;
             for i in 0..n {
@@ -516,7 +517,7 @@ impl DynFile {
                 }
             }
         }
-        if let Some(ch) = c.chunk(b"DSEA") {
+        if let Some(ch) = c.chunk(&tags::DSEA) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()?;
             for _ in 0..n {
@@ -526,12 +527,12 @@ impl DynFile {
                 f.seasons.push((code, v));
             }
         }
-        for (tag, list) in [(b"DRST", &mut f.resets), (b"DDIS", &mut f.disabled), (b"DBAS", &mut f.bases), (b"DMIG", &mut f.migration)] {
+        for (tag, list) in [(&tags::DRST, &mut f.resets), (&tags::DDIS, &mut f.disabled), (&tags::DBAS, &mut f.bases), (&tags::DMIG, &mut f.migration)] {
             if let Some(ch) = c.chunk(tag) {
                 *list = read_form_list(&mut Cur::new(&ch.data))?;
             }
         }
-        if let Some(ch) = c.chunk(b"DCHW") {
+        if let Some(ch) = c.chunk(&tags::DCHW) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()?;
             for _ in 0..n {
@@ -542,11 +543,11 @@ impl DynFile {
                 f.child_worlds.push(ChildWorld { world: FormRef { plugin, form }, flags, bounds, editor_id: r.str()? });
             }
         }
-        if let Some(ch) = c.chunk(b"DUND") {
+        if let Some(ch) = c.chunk(&tags::DUND) {
             let mut r = Cur::new(&ch.data);
             f.underside = Some(Underside { model: r.str()?, height: r.f32()?, worlds: read_form_list(&mut r)? });
         }
-        if let Some(ch) = c.chunk(b"DLRG") {
+        if let Some(ch) = c.chunk(&tags::DLRG) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()?;
             for _ in 0..n {

@@ -108,9 +108,30 @@ const DDSCAPS2_CUBEMAP: u32 = 0x200;
 /// are damaged headers, and the level sizes computed from them would not fit in memory.
 pub const MAX_DIMENSION: u32 = 65536;
 
+/// Bytes of a DDS file [`info`] needs at most: magic, `DDS_HEADER` and `DDS_HEADER_DXT10`.
+pub const HEADER_BYTES: usize = 148;
+
+/// Size, format, mip count and layers from the start of a DDS file alone: the first
+/// [`HEADER_BYTES`] bytes are enough (128 without a DX10 header), so a caller that only wants a
+/// size need not read the file. The header checks are those of [`parse`]; that the mip data is
+/// all there is not checked (it cannot be, from a prefix).
+pub fn info(prefix: &[u8]) -> Result<DdsInfo> {
+    header(prefix)
+}
+
 /// Parses the header(s) of a DDS file. Zero or absurd dimensions are rejected and the mip count is
 /// limited to a full chain, so the level list of a parsed file is always sane.
 pub fn parse(b: &[u8]) -> Result<DdsInfo> {
+    let info = header(b)?;
+    let needed = info.mips().last().map(|&(o, s, _, _)| o + s).unwrap_or(info.data_offset);
+    if b.len() < needed {
+        return Err(Error::Truncated("mip data"));
+    }
+    Ok(info)
+}
+
+/// The header checks shared by [`info`] and [`parse`].
+fn header(b: &[u8]) -> Result<DdsInfo> {
     if b.len() < 128 || &b[0..4] != b"DDS " {
         return Err(Error::NotDds);
     }
@@ -177,12 +198,7 @@ pub fn parse(b: &[u8]) -> Result<DdsInfo> {
         return Err(Error::Unsupported(format!("pixel format flags {pf_flags:#x}")));
     };
 
-    let info = DdsInfo { width, height, mip_count, format, layers, srgb, data_offset };
-    let needed = info.mips().last().map(|&(o, s, _, _)| o + s).unwrap_or(data_offset);
-    if b.len() < needed {
-        return Err(Error::Truncated("mip data"));
-    }
-    Ok(info)
+    Ok(DdsInfo { width, height, mip_count, format, layers, srgb, data_offset })
 }
 
 /// Writes a BC7_UNORM DDS (DX10 header) from per-mip block data, largest mip first.
@@ -374,6 +390,24 @@ mod tests {
         let mut b = header(8, 8, 0, b"DXT1");
         b.extend_from_slice(&[0u8; 32]);
         assert_eq!(parse(&b).unwrap().mip_count, 1);
+    }
+
+    #[test]
+    fn info_reads_the_header_alone() {
+        // The header of an 8x8 DXT5 file without its data: `parse` refuses, `info` answers.
+        let b = header(8, 8, 4, b"DXT5");
+        assert!(matches!(parse(&b), Err(Error::Truncated(_))));
+        let i = info(&b).unwrap();
+        assert_eq!((i.width, i.height, i.mip_count, i.format, i.data_offset), (8, 8, 4, Format::Bc3, 128));
+        // The same answer as `parse` for a whole file, from its first bytes.
+        let whole = write_bc7(8, 8, &[vec![0u8; 64], vec![0u8; 16]]);
+        let (p, i) = (parse(&whole).unwrap(), info(&whole[..HEADER_BYTES]).unwrap());
+        assert_eq!((p.width, p.height, p.mip_count, p.format, p.layers, p.srgb, p.data_offset), (i.width, i.height, i.mip_count, i.format, i.layers, i.srgb, i.data_offset));
+        // A DX10 file needs its second header; the same validation applies.
+        assert!(matches!(info(&whole[..128]), Err(Error::Truncated(_))));
+        assert!(matches!(info(&whole[..100]), Err(Error::NotDds)));
+        assert!(matches!(info(&header(0, 8, 1, b"DXT1")), Err(Error::Unsupported(_))));
+        assert_eq!(info(&header(8, 8, u32::MAX, b"DXT1")).unwrap().mip_count, 4);
     }
 
     #[test]

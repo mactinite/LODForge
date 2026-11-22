@@ -71,8 +71,14 @@ pub fn run(a: &Args) -> Result<()> {
 
 pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
     let total = Instant::now();
+    let worlds = scan_worldspaces(&p.load_order)?;
+    run_in(p, &worlds, a, total)
+}
+
+/// [`run_with`] over worldspaces already scanned from `p`'s load order (`total`: when the stage
+/// began, for the time it prints).
+pub fn run_in(p: &Profile, worlds: &[lodforge_esp::Worldspace], a: &Args, total: Instant) -> Result<()> {
     let lo = &p.load_order;
-    let worlds = scan_worldspaces(lo)?;
     let Some(world) = worlds
         .iter()
         .find(|w| w.editor_id.eq_ignore_ascii_case(&a.world))

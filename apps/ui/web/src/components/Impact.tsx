@@ -1,6 +1,6 @@
 import { Card, Group, Progress, Stack, Text, Tooltip } from "@mantine/core";
 
-import { Values } from "../options";
+import { Values } from "../catalog";
 
 /**
  * A rough guide to what the chosen options cost: distant detail, build time, disk and VRAM, each

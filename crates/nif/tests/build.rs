@@ -336,3 +336,41 @@ fn unknown_blocks_are_kept_verbatim() {
     assert_eq!(back.raw_blocks.keys().collect::<Vec<_>>(), [&1]);
     assert_eq!(back.to_bytes().unwrap(), bytes);
 }
+
+/// A read-only parse decodes the same blocks and copies nothing; the file cannot be written
+/// from it where a block needs its raw bytes.
+#[test]
+fn read_only_parse_keeps_no_raw_bytes() {
+    let mut nif = Nif::new();
+    nif.add_block(Block::Node(Node {
+        av: AvObject {
+            net: ObjectNet::named("Scene Root"),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    nif.add_block(Block::Unknown);
+    nif.header.block_types = vec!["BSFadeNode".into(), "NiStringExtraData".into()];
+    nif.header.block_type_index = vec![0, 1];
+    nif.raw_blocks.insert(
+        1,
+        [
+            (-1i32).to_le_bytes().as_slice(),
+            &3u32.to_le_bytes(),
+            b"abc",
+        ]
+        .concat(),
+    );
+    let bytes = nif.to_bytes().unwrap();
+    let full = parse(&bytes).unwrap();
+    for ni_geometry in [false, true] {
+        let read = lodforge_nif::parse_with(&bytes, lodforge_nif::ParseOptions::read_only(ni_geometry)).unwrap();
+        assert_eq!(read.blocks, full.blocks);
+        assert_eq!(read.roots, full.roots);
+        assert_eq!(read.header.block_types, full.header.block_types);
+        assert!(read.raw_blocks.is_empty());
+        assert!(read.to_bytes().is_err());
+    }
+    assert_eq!(full.raw_blocks.len(), 1);
+    assert_eq!(full.to_bytes().unwrap(), bytes);
+}

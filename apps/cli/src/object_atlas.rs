@@ -16,6 +16,7 @@ use lodforge_dds::mips::{Edge, MipKind};
 use lodforge_gpu::{Gpu, RgbaImage};
 use lodforge_objlod::atlas_build::AtlasLayout;
 
+use crate::compare::find_ci;
 use crate::object_export::normal_for;
 
 /// A page whose tiles are PBR materials (static mesh pack PBR pages, `..._PBR_Alpha[NN].dds`):
@@ -728,16 +729,6 @@ pub fn remove_stale_season_btos(out: &Path, world: &str, built: &[String]) -> Re
         }
     }
     Ok(removed)
-}
-
-/// Case-insensitive path lookup under `root` (golden folders use the game's mixed case).
-pub(crate) fn find_ci(root: &Path, rel: &str) -> Option<std::path::PathBuf> {
-    let mut cur = root.to_path_buf();
-    for part in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
-        let next = std::fs::read_dir(&cur).ok()?.filter_map(|e| e.ok()).find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part))?;
-        cur = next.path();
-    }
-    Some(cur)
 }
 
 #[cfg(test)]

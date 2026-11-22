@@ -154,6 +154,11 @@ pub struct Scene {
     pub total: usize,
     pub done: bool,
     pub messages: Vec<String>,
+    /// Counts the changes to what is drawn (a file, the trees or the runtime data arriving), so
+    /// what was derived from the scene knows when it is out of date.
+    pub generation: u64,
+    /// `generation` as of the runtime data's arrival (they arrive once, in one piece).
+    pub runtime_generation: u64,
 }
 
 impl Scene {
@@ -182,9 +187,17 @@ impl Scene {
                 self.bounds = self.bounds.union(&q.aabb);
                 self.by_id.insert(id, self.quads.len());
                 self.quads.push(*q);
+                self.generation += 1;
             }
-            LoadEvent::Trees(t) => self.trees = Some(*t),
-            LoadEvent::Runtime(t) => self.runtime = Some(*t),
+            LoadEvent::Trees(t) => {
+                self.trees = Some(*t);
+                self.generation += 1;
+            }
+            LoadEvent::Runtime(t) => {
+                self.runtime = Some(*t);
+                self.generation += 1;
+                self.runtime_generation = self.generation;
+            }
             LoadEvent::Message(m) => self.messages.push(m),
             LoadEvent::Done => self.done = true,
         }

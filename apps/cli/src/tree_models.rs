@@ -640,15 +640,6 @@ fn sheet_image(gpu: &lodforge_gpu::Gpu, renderer: &lodforge_texgen::Renderer, re
     (w, h, out)
 }
 
-fn save_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
-    let f = std::fs::File::create(path)?;
-    let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-    e.set_color(png::ColorType::Rgba);
-    e.set_depth(png::BitDepth::Eight);
-    e.write_header()?.write_image_data(rgba)?;
-    Ok(())
-}
-
 /// Box-filtered copy of an image scaled to fit `cw` x `ch`, bottom-centred into a cell of that size.
 fn fit(src: (u32, u32, &[u8]), cw: u32, ch: u32) -> Vec<u8> {
     let (sw, sh, s) = src;
@@ -705,7 +696,7 @@ fn contact_sheets(p: &Profile, out: &Path, made: &[(String, usize, String)], dir
             }
             index.push_str(&format!("{}\t{}\t{refs} refs\t{model}\r\n", ci / cols as usize + 1, ci % cols as usize + 1));
         }
-        save_png(&dir.join(format!("trees_{:02}.png", pi + 1)), pw, ph, &page)?;
+        crate::compare::write_png(&dir.join(format!("trees_{:02}.png", pi + 1)), pw, ph, &page)?;
         std::fs::write(dir.join(format!("trees_{:02}.txt", pi + 1)), format!("row\tcol\treferences\tmodel (cell: full model | LOD4)\r\n{index}"))?;
         pages += 1;
     }
@@ -717,7 +708,7 @@ fn render_sheet(p: &Profile, nifs: &[lodforge_nif::Nif], png: &Path, extra: &Has
     let renderer = lodforge_texgen::Renderer::new(&gpu);
     let read = |t: &str| extra.get(t).cloned().or_else(|| p.vfs.read(t).ok().flatten());
     let (w, h, out) = sheet_image(&gpu, &renderer, &read, nifs, 500.0);
-    save_png(png, w, h, &out)
+    crate::compare::write_png(png, w, h, &out)
 }
 
 pub fn run(a: &Args) -> Result<()> {

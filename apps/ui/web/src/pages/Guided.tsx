@@ -6,7 +6,7 @@ import { COMMANDS, ProfileInfo, invoke } from "../backend";
 import { Features } from "../components/Features";
 import { ImpactCard } from "../components/Impact";
 import { OptionControl } from "../components/OptionControl";
-import { LEVELS, Values, isRuntime, levelOf, optionByKey } from "../options";
+import { LEVELS, Values, isRuntime, levelOf, optionByKey } from "../catalog";
 import { Output, Target, outputReady } from "../state";
 
 /** How long the instance folder field rests before its profiles are listed (ms). */

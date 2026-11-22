@@ -288,13 +288,27 @@ pub fn tree_tilted(rotation: [f32; 3], max: f64) -> bool {
 }
 
 pub fn build_lines(inp: &ExportInput<'_>) -> (Vec<RefLine>, HashMap<u32, Skip>) {
+    build_lines_with(inp, &[])
+}
+
+/// [`build_lines`] over the worldspace's references and `extra` (reference id and placement:
+/// child worldspace copies, [`crate::childworld::copy_placements`]) laid over them, without a
+/// copy of the worldspace: the lines are those of `build_lines` on
+/// [`crate::childworld::with_copies`]' worldspace (an `extra` id the worldspace also has takes
+/// the `extra` placement, as an insert into its reference map would).
+pub fn build_lines_with(inp: &ExportInput<'_>, extra: &[(u32, lodforge_esp::Placement)]) -> (Vec<RefLine>, HashMap<u32, Skip>) {
     let mut cache: HashMap<u32, BaseLod> = HashMap::new();
-    let mut ids: Vec<u32> = inp.world.refs.keys().copied().collect();
+    // The last entry of an id wins, as the last insert would.
+    let overlay: HashMap<u32, &lodforge_esp::Placement> = extra.iter().map(|(id, p)| (*id, p)).collect();
+    let mut ids: Vec<u32> = inp.world.refs.keys().copied().chain(overlay.keys().copied().filter(|id| !inp.world.refs.contains_key(id))).collect();
     ids.sort_unstable();
     let mut lines = Vec::new();
     let mut skipped = HashMap::new();
     for id in ids {
-        let p = &inp.world.refs[&id];
+        let p = match overlay.get(&id) {
+            Some(p) => *p,
+            None => &inp.world.refs[&id],
+        };
         let base_id = inp.swaps.get(&p.base).copied().unwrap_or(p.base);
         let Some(b) = inp.bases.get(&base_id) else {
             skipped.insert(id, Skip::NoBase);
@@ -763,6 +777,56 @@ pub fn build_dynamic(inp: &ExportInput<'_>) -> Result<Vec<DynamicRef>, String> {
 #[cfg(test)]
 mod parent_tests {
     use super::*;
+
+    /// The overlay export writes the lines of the export over a worldspace copy with the same
+    /// references inserted.
+    #[test]
+    fn overlay_lines_are_the_lines_of_the_copied_worldspace() {
+        use crate::childworld::{COPY_ID_BASE, ChildCopy, copy_placements, with_copies};
+        let mut world = Worldspace::default();
+        for (id, x) in [(0x10u32, 100.0f32), (0x11, 5000.0), (0x12, -300.5)] {
+            world.refs.insert(id, lodforge_esp::Placement { base: 100, position: [x, 10.0, 20.0], rotation: [0.1, 0.0, 1.5], scale: 1.0, cell: Some((0, 0)), ..Default::default() });
+        }
+        let copies: Vec<ChildCopy> = (0..3u32)
+            .map(|n| ChildCopy {
+                child_world: 0x900,
+                ref_id: 0x0100_0800 + n,
+                placement: lodforge_esp::Placement { base: 100, position: [9000.0 * n as f32, -4100.0, 7.25], scale: 1.5, has_scale: n == 1, ..Default::default() },
+                copy_id: COPY_ID_BASE | n,
+                full_model: false,
+                large: n == 2,
+            })
+            .collect();
+        let bases = HashMap::from([(100, Base { form_id: 100, signature: *b"STAT", editor_id: "Object".into(), model: "object.nif".into(), ..Default::default() })]);
+        let rules = vec![crate::rules::Rule::parse("object,Level0,Level0,Level0,Far LOD,Unchanged,0", "test").unwrap()];
+        let index = crate::lodmodels::LodIndex::scan(["meshes\\object_lod_0.nif"].iter().copied(), &["meshes".into()], &[], &HashSet::new());
+        let materials = HashMap::new();
+        let owners = HashMap::from([(0, 0)]);
+        let plugins = ["Test.esm".into()];
+        let parallax = Default::default();
+        let mesh_crc = crate::lodmodels::MeshCrcTable::default();
+        let resolver = Resolver {
+            rules: &rules, index: &index, parallax: &parallax, materials: &materials,
+            plugins: &plugins, owners: &owners, read: &|_| None, exists: &|_| true, level32: false, model_fallback: false, mesh_crc: &mesh_crc,
+        };
+        let large: HashSet<u32> = HashSet::from([COPY_ID_BASE | 2]);
+        let (no_swaps, no_ids, no_plugins, no_states) = (HashMap::new(), HashSet::new(), HashSet::new(), HashMap::new());
+        let input = |world| ExportInput {
+            world, bases: &bases, materials: &materials, resolver: &resolver,
+            rules: &rules, plugins: &plugins, owners: &owners, ignore_base_edid: &[],
+            large_refs: &large, swaps: &no_swaps, xesp_lod: &no_ids,
+            tree_max_tilt: 30.0, tree_object_bounds: &[], windows: false, ignore_plugins: &no_plugins, ultra: false, reference_states: &no_states,
+        };
+        let merged = with_copies(&world, &copies);
+        let (expected, expected_skips) = build_lines(&input(&merged));
+        let (lines, skips) = build_lines_with(&input(&world), &copy_placements(&copies));
+        assert_eq!(expected.len(), 6);
+        assert_eq!(lines.iter().map(RefLine::text).collect::<Vec<_>>(), expected.iter().map(RefLine::text).collect::<Vec<_>>());
+        assert_eq!(lines.iter().map(|l| l.base).collect::<Vec<_>>(), expected.iter().map(|l| l.base).collect::<Vec<_>>());
+        assert_eq!(skips.len(), expected_skips.len());
+        // Without an overlay nothing changes.
+        assert_eq!(build_lines_with(&input(&world), &[]).0.len(), 3);
+    }
 
     #[test]
     fn fmt6_is_total() {

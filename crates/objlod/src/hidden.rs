@@ -17,6 +17,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use lodforge_btr::geometry::triangle_height_at;
+use lodforge_btr::once_map::OnceMap;
+
 use crate::grid::{CELL_UNITS, LodGrid, Quad, cell_of, file_name_btr};
 use crate::terrain::TerrainHeights;
 
@@ -349,6 +352,11 @@ pub fn rule_hidden(rule: &HiddenRule, terrain: &[Option<f32>; 7], water: &[Optio
     terrain_hidden(rule, terrain) || water_hidden(rule, water)
 }
 
+/// Tolerance, in barycentric units, of the point-in-triangle test of [`BtrMesh::height_at`], and
+/// the doubled area below which a land triangle has no footprint there.
+const HEIGHT_TOLERANCE: f32 = 1e-4;
+const HEIGHT_MIN_AREA: f32 = 1e-6;
+
 /// Bins of the triangle index per cell side, and their size in game units (256).
 const BINS_PER_CELL: usize = 16;
 const BIN_UNITS: f32 = CELL_UNITS / BINS_PER_CELL as f32;
@@ -423,20 +431,7 @@ impl BtrMesh {
         }
         let mut best: Option<f32> = None;
         for &i in &self.bins[by as usize * self.nx + bx as usize] {
-            let t = &self.tris[i as usize];
-            let (ax, ay) = (t[0][0], t[0][1]);
-            let (v0x, v0y) = (t[1][0] - ax, t[1][1] - ay);
-            let (v1x, v1y) = (t[2][0] - ax, t[2][1] - ay);
-            let (v2x, v2y) = (x - ax, y - ay);
-            let den = v0x * v1y - v1x * v0y;
-            if den.abs() < 1e-6 {
-                continue;
-            }
-            let u = (v2x * v1y - v1x * v2y) / den;
-            let v = (v0x * v2y - v2x * v0y) / den;
-            let eps = -1e-4;
-            if u >= eps && v >= eps && u + v <= 1.0 - eps {
-                let z = t[0][2] + u * (t[1][2] - t[0][2]) + v * (t[2][2] - t[0][2]);
+            if let Some(z) = triangle_height_at(&self.tris[i as usize], x, y, HEIGHT_TOLERANCE, HEIGHT_MIN_AREA) {
                 best = Some(best.map_or(z, |b: f32| b.max(z)));
             }
         }
@@ -457,28 +452,26 @@ pub struct BtrTerrain<'a> {
     world: String,
     grid: LodGrid,
     read: Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'a>,
-    cache: Mutex<HashMap<Quad, Arc<Option<BtrMesh>>>>,
-    /// Files asked for and not found.
+    cache: OnceMap<Quad, Arc<Option<BtrMesh>>>,
+    /// Files asked for and not found (each once).
     pub missing: Mutex<Vec<String>>,
 }
 
 impl<'a> BtrTerrain<'a> {
     /// `read` resolves a file name (`<World>.<L>.<x>.<y>.btr`) to its bytes.
     pub fn new(world: &str, grid: LodGrid, read: Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'a>) -> BtrTerrain<'a> {
-        BtrTerrain { world: world.to_string(), grid, read, cache: Mutex::new(HashMap::new()), missing: Mutex::new(Vec::new()) }
+        BtrTerrain { world: world.to_string(), grid, read, cache: OnceMap::new(), missing: Mutex::new(Vec::new()) }
     }
 
     pub fn mesh(&self, q: Quad) -> Arc<Option<BtrMesh>> {
-        if let Some(m) = self.cache.lock().unwrap().get(&q) {
-            return m.clone();
-        }
-        let name = file_name_btr(&self.world, &q);
-        let mesh = (self.read)(&name).and_then(|bytes| lodforge_nif::parse(&bytes).ok()).and_then(|nif| lodforge_btr::Btr::from_nif(&nif)).map(|b| BtrMesh::new(&b, &q));
-        if mesh.is_none() {
-            self.missing.lock().unwrap().push(name);
-        }
-        let m = Arc::new(mesh);
-        self.cache.lock().unwrap().entry(q).or_insert(m).clone()
+        self.cache.get_or_init(&q, || {
+            let name = file_name_btr(&self.world, &q);
+            let mesh = (self.read)(&name).and_then(|bytes| lodforge_nif::parse(&bytes).ok()).and_then(|nif| lodforge_btr::Btr::from_nif(&nif)).map(|b| BtrMesh::new(&b, &q));
+            if mesh.is_none() {
+                self.missing.lock().unwrap().push(name);
+            }
+            Arc::new(mesh)
+        })
     }
 
     pub fn height_at(&self, level: i32, x: f32, y: f32) -> Option<f32> {
@@ -497,7 +490,7 @@ impl<'a> BtrTerrain<'a> {
     }
 
     pub fn loaded(&self) -> usize {
-        self.cache.lock().unwrap().values().filter(|m| m.is_some()).count()
+        self.cache.count(|m| m.is_some())
     }
 }
 

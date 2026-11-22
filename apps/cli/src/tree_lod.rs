@@ -3,8 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-use crate::object_atlas::find_ci;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -345,96 +343,11 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
             n += write_dyndolod_extras(&a.out, lo, &tl, season.map(|s| s.code()))?;
         }
         if let (None, Some(g)) = (season, &a.golden) {
-            compare_golden(g, &tl, atlas.as_deref())?;
+            crate::compare::tree_lod::compare_golden(g, &tl, atlas.as_deref())?;
         }
         println!("{} [{name}]: {} tree types, {refs} references in {} blocks, atlas {}x{}, {} missing billboards, {} duplicate ids, {} never-enabled references left out, {} types ({} references) over the {}-type limit left out; {n} files in {} ms", world.editor_id, tl.types.len(), tl.blocks.len(), tl.atlas.0 >> atlas_drop_levels(tl.atlas.0, tl.atlas.1), tl.atlas.1 >> atlas_drop_levels(tl.atlas.0, tl.atlas.1), tl.missing_billboards.len(), tl.duplicates, tl.never_enabled, tl.over_limit.0, tl.over_limit.1, lodforge_treelod::MAX_TREE_TYPES, t.elapsed().as_millis());
     }
     println!("total {} ms", t0.elapsed().as_millis());
-    Ok(())
-}
-
-
-/// BTT references per type, sorted, with rotation dropped: (type, form id, x, y, z, scale) bits.
-fn btt_refs(bytes: &[u8]) -> Vec<(i32, u32, [u32; 4])> {
-    // (A file cut short gives the references before the cut.)
-    let u = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let mut out = Vec::new();
-    let mut o = 4;
-    'types: for _ in 0..u(0).unwrap_or(0) {
-        let (Some(index), Some(count)) = (u(o), u(o + 4)) else { break };
-        o += 8;
-        for _ in 0..count {
-            let (Some(x), Some(y), Some(z), Some(scale), Some(id)) = (u(o), u(o + 4), u(o + 8), u(o + 16), u(o + 20)) else { break 'types };
-            out.push((index as i32, id, [x, y, z, scale]));
-            o += 32;
-        }
-    }
-    out.sort_unstable();
-    out
-}
-
-fn compare_golden(golden: &Path, t: &TreeLod, atlas: Option<&[u8]>) -> Result<()> {
-    if let (Some(ours), Some(g)) = (atlas, find_ci(golden, &t.atlas_path())) {
-        let gb = std::fs::read(g)?;
-        let (gi, oi) = (lodforge_dds::parse(&gb)?, lodforge_dds::parse(ours)?);
-        let (gd, od) = (lodforge_dds::decode(&gb, &gi, 0)?, lodforge_dds::decode(ours, &oi, 0)?);
-        if (gd.width, gd.height) == (od.width, od.height) {
-            use lodforge_terrain::image::{Image, compare};
-            let m = compare(&Image::from_rgba8(gd.width, gd.height, &gd.rgba), &Image::from_rgba8(od.width, od.height, &od.rgba));
-            println!("  golden atlas: {:?} {}x{}, PSNR {:.2} dB, MAE {:.2}", gi.format, gd.width, gd.height, m.psnr, m.mae);
-        } else {
-            println!("  golden atlas: {}x{} vs ours {}x{}", gd.width, gd.height, od.width, od.height);
-        }
-    }
-    let ours_list = t.list_bytes();
-    match find_ci(golden, &t.list_path()).map(std::fs::read).transpose()? {
-        Some(g) if g == ours_list => println!("  golden LST: identical ({} types)", t.types.len()),
-        Some(g) => {
-            println!("  golden LST: differs ({} vs {} bytes)", ours_list.len(), g.len());
-            for (i, (a, b)) in ours_list[4..].chunks(32).zip(g.get(4..).unwrap_or(&[]).chunks(32)).enumerate() {
-                if a != b && a.len() == 32 && b.len() == 32 {
-                    let f = |c: &[u8]| -> Vec<f32> { c[4..28].chunks(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect() };
-                    println!("    entry {i}: ours idx {} {:?} golden idx {} {:?}", i32::from_le_bytes(a[..4].try_into().unwrap()), f(a), i32::from_le_bytes(b[..4].try_into().unwrap()), f(b));
-                }
-            }
-        }
-        None => println!("  golden LST: missing"),
-    }
-    let (mut same, mut differ, mut missing) = (0, 0, 0);
-    let mut ours_paths = std::collections::HashSet::new();
-    for b in &t.blocks {
-        let rel = t.block_path(b, None);
-        ours_paths.insert(rel.to_lowercase());
-        let Some(g) = find_ci(golden, &rel) else {
-            missing += 1;
-            continue;
-        };
-        let (ours, theirs) = (btt_refs(&TreeLod::block_bytes(b)), btt_refs(&std::fs::read(g)?));
-        if ours == theirs {
-            same += 1;
-        } else {
-            if differ < 3 {
-                let only_ours = ours.iter().filter(|r| !theirs.contains(r)).count();
-                let only_theirs = theirs.iter().filter(|r| !ours.contains(r)).count();
-                println!("    {rel}: {} vs {} refs, {only_ours} only ours, {only_theirs} only golden", ours.len(), theirs.len());
-                let show = |r: &(i32, u32, [u32; 4])| format!("type {} ref {:08X} pos {:?} scale {}", r.0, r.1, [f32::from_bits(r.2[0]), f32::from_bits(r.2[1]), f32::from_bits(r.2[2])], f32::from_bits(r.2[3]));
-                for r in ours.iter().filter(|r| !theirs.contains(r)).take(4) {
-                    let g = theirs.iter().find(|g| g.1 == r.1);
-                    println!("      ours   {}\n      golden {}", show(r), g.map(show).unwrap_or_default());
-                }
-                for r in theirs.iter().filter(|r| !ours.contains(r)).take(4) {
-                    println!("      only golden {}", show(r));
-                }
-            }
-            differ += 1;
-        }
-    }
-    let trees_dir = find_ci(golden, &format!("meshes\\terrain\\{}\\trees", t.world));
-    let extra = trees_dir
-        .and_then(|d| std::fs::read_dir(d).ok())
-        .map(|it| it.flatten().filter(|e| e.file_name().to_string_lossy().to_lowercase().ends_with(".btt") && !ours_paths.contains(&format!("meshes\\terrain\\{w}\\trees\\{}", e.file_name().to_string_lossy().to_lowercase(), w = t.world.to_lowercase()))).count())
-        .unwrap_or(0);
-    println!("  golden BTT (rotation ignored): {same} identical, {differ} differ, {missing} missing in golden, {extra} only in golden");
     Ok(())
 }
 

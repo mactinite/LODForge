@@ -3,7 +3,7 @@ import { Accordion, Badge, Button, Card, Code, CopyButton, Group, SimpleGrid, St
 import { IconCopy, IconRestore, IconSearch } from "@tabler/icons-react";
 
 import { OptionControl } from "../components/OptionControl";
-import { DEFAULTS, GROUPS, OPTIONS, Values } from "../options";
+import { DEFAULTS, GROUPS, OPTIONS, Values } from "../catalog";
 
 /** Every build option by area, with search, expert toggle and the resulting command line. */
 export function Advanced({ values, setValues, command }: { values: Values; setValues: (v: Values) => void; command: string[] }) {

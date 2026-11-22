@@ -67,9 +67,10 @@ pub fn run(a: &Args) -> Result<()> {
     if worlds.is_empty() {
         bail!("no worlds: pass --worlds or point --out at a runtime output with a Build.txt");
     }
+    let scanned = scan_worldspaces(&p.load_order)?;
     for w in &worlds {
         let t = Instant::now();
-        match write_world(&p, &a.out, w, a.spacing, a.margin, &token)? {
+        match write_world_in(&p, &scanned, &a.out, w, a.spacing, a.margin, &token)? {
             Some(r) => println!("{}: {} x {} samples every {} units, {} holes, {:.1} MB in {:.1} s", r.path.display(), r.nx, r.ny, a.spacing as f32 * STEP_UNITS, r.holes, r.bytes as f64 / 1048576.0, t.elapsed().as_secs_f64()),
             None => println!("{w}: no lodsettings\\{w}.lod (no terrain LOD): skipped"),
         }
@@ -86,10 +87,10 @@ pub fn build_worlds(out: &Path) -> Result<Vec<String>> {
 
 /// Writes `<World>.hf.bin` into `out`'s runtime folder from the load order's LAND records. `None` for a
 /// worldspace without `lodsettings` (no terrain LOD: nothing to occlude with beyond the loaded cells).
-pub fn write_world(p: &Profile, out: &Path, world_name: &str, spacing: u32, margin: f32, token: &str) -> Result<Option<Report>> {
+/// `worlds`: the worldspaces scanned from `p`'s load order.
+pub fn write_world_in(p: &Profile, worlds: &[lodforge_esp::Worldspace], out: &Path, world_name: &str, spacing: u32, margin: f32, token: &str) -> Result<Option<Report>> {
     let spacing = spacing.clamp(1, 32) as i32;
     let lo = &p.load_order;
-    let worlds = scan_worldspaces(lo)?;
     let world = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(world_name)).with_context(|| format!("worldspace {world_name} not found"))?;
     let path = format!("lodsettings\\{}.lod", world.editor_id);
     let Some(lod) = p.vfs.read(&path)? else { return Ok(None) };

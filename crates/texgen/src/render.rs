@@ -373,7 +373,8 @@ impl Renderer {
         let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("billboard"),
             entries: &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                // One uniform buffer holds every draw of a batch; each draw selects its block by offset.
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<Uniforms>() as u64) }, count: None },
                 tex_entry(1),
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
                 tex_entry(3),
@@ -491,6 +492,20 @@ impl Renderer {
         // Vertex and index buffers per mesh, shared by every job that draws it (impostor bakes
         // render one scene from hundreds of directions).
         let mut geometry: HashMap<*const Mesh, std::rc::Rc<(wgpu::Buffer, wgpu::Buffer)>> = HashMap::new();
+        // One uniform buffer for the batch: a block per draw, at the device's offset alignment.
+        // It is filled (`write_buffer`) before the commands are submitted.
+        let block = (std::mem::size_of::<Uniforms>() as u64).next_multiple_of(u64::from(d.limits().min_uniform_buffer_offset_alignment));
+        let most_draws: usize = jobs.iter().map(|j| j.scene.meshes.len()).sum();
+        let uniforms = d.create_buffer(&wgpu::BufferDescriptor { label: Some("billboard uniforms"), size: block * most_draws.max(1) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut uniform_bytes: Vec<u8> = Vec::new();
+        // Bind groups by the textures they name (diffuse, normal, glow): the uniform block is not
+        // part of them any more, so a material has one for the whole batch.
+        let mut binds: HashMap<(&str, Option<&str>, Option<&str>), std::rc::Rc<wgpu::BindGroup>> = HashMap::new();
+        // Render targets by size, format and sample count: jobs of the same size draw into the
+        // same textures one after the other (each pass clears them and is copied out before the
+        // next begins); only the readback buffer is a job's own.
+        type Targets = (Option<wgpu::Texture>, wgpu::Texture, wgpu::Texture);
+        let mut targets: HashMap<(u32, u32, wgpu::TextureFormat, u32), std::rc::Rc<Targets>> = HashMap::new();
         for job in jobs {
             let (scene, view, light, kind) = (job.scene, job.view, job.light, job.pass);
             let nd = kind == Pass::ObjectNormalDepth;
@@ -498,9 +513,16 @@ impl Renderer {
             let ss = supersample_for(view.width.max(1), view.height.max(1));
             let (w, h) = (view.width.max(1) * ss, view.height.max(1) * ss);
             let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-            let msaa = (samples > 1).then(|| d.create_texture(&wgpu::TextureDescriptor { label: Some("msaa"), size, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] }));
-            let resolve = d.create_texture(&wgpu::TextureDescriptor { label: Some("resolve"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
-            let depth = d.create_texture(&wgpu::TextureDescriptor { label: Some("depth"), size, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
+            let target = targets
+                .entry((w, h, format, samples))
+                .or_insert_with(|| {
+                    let msaa = (samples > 1).then(|| d.create_texture(&wgpu::TextureDescriptor { label: Some("msaa"), size, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] }));
+                    let resolve = d.create_texture(&wgpu::TextureDescriptor { label: Some("resolve"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+                    let depth = d.create_texture(&wgpu::TextureDescriptor { label: Some("depth"), size, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
+                    std::rc::Rc::new((msaa, resolve, depth))
+                })
+                .clone();
+            let (msaa, resolve, depth) = (&target.0, &target.1, &target.2);
             let (mv, rv, dv) = (msaa.as_ref().map(|m| m.create_view(&Default::default())), resolve.create_view(&Default::default()), depth.create_view(&Default::default()));
 
             // Camera axes; depth range over the whole scene along the toward-camera axis.
@@ -528,7 +550,9 @@ impl Renderer {
             struct Draw {
                 geo: std::rc::Rc<(wgpu::Buffer, wgpu::Buffer)>,
                 count: u32,
-                bind: wgpu::BindGroup,
+                bind: std::rc::Rc<wgpu::BindGroup>,
+                /// Offset of the draw's block in the uniform buffer.
+                uniform: u32,
                 two_sided: bool,
             }
             let mut draws = Vec::new();
@@ -561,19 +585,27 @@ impl Renderer {
                     emit,
                     slab,
                 };
-                let ub = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
-                let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+                let uniform = uniform_bytes.len() as u32;
+                uniform_bytes.extend_from_slice(bytemuck::bytes_of(&u));
+                uniform_bytes.resize(uniform_bytes.len().next_multiple_of(block as usize), 0);
+                let key = (m.diffuse.as_str(), views.contains_key(&m.normal).then_some(m.normal.as_str()), views.contains_key(&m.glow).then_some(m.glow.as_str()));
+                let bind = binds
+                    .entry(key)
+                    .or_insert_with(|| {
+                        std::rc::Rc::new(d.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: &self.layout,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniforms, offset: 0, size: std::num::NonZeroU64::new(std::mem::size_of::<Uniforms>() as u64) }) },
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(tv) },
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                         wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(nv) },
                         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(gv) },
-                    ],
-                });
-                draws.push(Draw { geo, count: m.indices.len() as u32, bind, two_sided: m.double_sided });
+                            ],
+                        }))
+                    })
+                    .clone();
+                draws.push(Draw { geo, count: m.indices.len() as u32, bind, uniform, two_sided: m.double_sided });
             }
 
             let row = (w * texel).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -592,19 +624,20 @@ impl Renderer {
                 let pipelines = if nd { &self.nd_pipelines } else { &self.pipelines };
                 for dr in &draws {
                     pass.set_pipeline(&pipelines[usize::from(!dr.two_sided)]);
-                    pass.set_bind_group(0, &dr.bind, &[]);
+                    pass.set_bind_group(0, &*dr.bind, &[dr.uniform]);
                     pass.set_vertex_buffer(0, dr.geo.0.slice(..));
                     pass.set_index_buffer(dr.geo.1.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..dr.count, 0, 0..1);
                 }
             }
             enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo { texture: &resolve, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: resolve, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
                 size,
             );
             readbacks.push((readback, row, w, h, ss, nd));
         }
+        q.write_buffer(&uniforms, 0, &uniform_bytes);
         q.submit([enc.finish()]);
         let (tx, rx_) = std::sync::mpsc::channel();
         for (k, (buf, ..)) in readbacks.iter().enumerate() {

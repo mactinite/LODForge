@@ -1,8 +1,6 @@
 import { Group, NumberInput, SegmentedControl, Select, Slider, Stack, Switch, Text, TextInput, Tooltip } from "@mantine/core";
 
-import { Option, Values } from "../options";
-
-const ATLAS_TILES = [256, 512, 1024, 2048];
+import { ATLAS_TILES, Option, Values } from "../catalog";
 
 /** One option as a control with its explanation (and the chosen value's explanation). */
 export function OptionControl(props: { option: Option; values: Values; onChange: (key: string, v: string | number | boolean) => void }) {

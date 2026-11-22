@@ -125,7 +125,22 @@ pub fn build_token() -> String {
 
 pub const BUILD_TXT: &str = "Build.txt";
 
-/// `Build.txt`: the token, format version, generator and the worlds with a `.dyn.bin`.
+/// The settings lines of this build's `Build.txt` (`dyndolod_build::BuildSettings`), set once by
+/// `build`; a command that sets none keeps the lines the file already has.
+static BUILD_SETTINGS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+pub fn set_build_settings(lines: Vec<(String, String)>) {
+    let _ = BUILD_SETTINGS.set(lines);
+}
+
+/// The lines of a `Build.txt` after the four the runtime reads, as they are (the settings a
+/// build recorded).
+fn extra_build_lines(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| !l.trim().is_empty() && !["token", "format", "generator", "worlds"].contains(&l.split('=').next().unwrap_or("").trim())).collect()
+}
+
+/// `Build.txt`: the token, format version, generator and the worlds with a `.dyn.bin`, then the
+/// build's settings (lines the runtime does not read).
 pub fn write_build_txt(out: &Path) -> Result<()> {
     write_build_txt_with(out, &build_token())
 }
@@ -139,7 +154,7 @@ pub fn write_build_txt_with(out: &Path, token: &str) -> Result<()> {
         .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".dyn.bin").map(str::to_string)))
         .collect();
     worlds.sort();
-    let text = format!(
+    let mut text = format!(
         "token={}\nformat={}.{}\ngenerator={}\nworlds={}\n",
         token,
         lodforge_instances::container::MAJOR,
@@ -147,6 +162,14 @@ pub fn write_build_txt_with(out: &Path, token: &str) -> Result<()> {
         generator(),
         worlds.join(",")
     );
+    // The settings of this build, or (a fast path rewriting the file) the ones already recorded.
+    match BUILD_SETTINGS.get() {
+        Some(lines) => text.extend(lines.iter().map(|(k, v)| format!("{k}={v}\n"))),
+        None => {
+            let old = std::fs::read_to_string(dir.join(BUILD_TXT)).unwrap_or_default();
+            text.extend(extra_build_lines(&old).into_iter().map(|l| format!("{l}\n")));
+        }
+    }
     std::fs::write(dir.join(BUILD_TXT), text)?;
     Ok(())
 }
@@ -730,4 +753,15 @@ fn load_tree_mesh(p: &Profile, model: &str, textures: &mut TextureIndex) -> Tree
     }
     out.bounds = [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn build_txt_settings_lines_are_carried_over() {
+        // The four lines the runtime reads are rewritten; whatever follows them is kept as it is.
+        let text = "token=123\nformat=1.2\ngenerator=LODForge 0.5.0\nworlds=Tamriel,Blackreach\nbuild_preset=High\nbuild_ultra=1\n\n";
+        assert_eq!(super::extra_build_lines(text), ["build_preset=High", "build_ultra=1"]);
+        assert!(super::extra_build_lines("token=1\nformat=1.2\ngenerator=x\nworlds=\n").is_empty());
+    }
 }

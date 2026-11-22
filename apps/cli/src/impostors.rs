@@ -468,15 +468,36 @@ fn load(p: &Profile, j: &TypeJob) -> Result<Loaded> {
     }
     Ok(Loaded { scene, tex_bytes, model_crc: lodforge_impostor::manifest::crc32(&bytes) })
 }
+/// One baked type: its job, bake, cache key, time (ms) and whether the cache had it.
+type BakedType = (TypeJob, bake::Baked, String, u128, bool);
 
-/// Bakes `jobs` (from the cache where it can) and writes the set `set`: pages, manifests, index.
-#[allow(clippy::too_many_arguments)]
-fn bake_set(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, out: &Path, set: &str, worlds: &[String], jobs: Vec<TypeJob>, opts: &Opts) -> Result<SetReport> {
-    let settings = opts.settings();
-    let calibration = opts.calibration()?;
-    let cache = opts.cache_dir();
-    std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
-    let t_bake = Instant::now();
+/// What the steps of one set bake share.
+#[derive(Clone, Copy)]
+struct SetBake<'a> {
+    p: &'a Profile,
+    gpu: &'a lodforge_gpu::Gpu,
+    renderer: &'a Renderer,
+    opts: &'a Opts,
+    settings: bake::Settings,
+    set: &'a str,
+}
+
+/// The atlas of a set: where each type sits and the pages written.
+struct Pages {
+    /// Per baked type: its slot, and the index of its rectangle among the distinct ones.
+    slots: Vec<atlas::Slot>,
+    slot_of: Vec<usize>,
+    /// The baked type that owns each distinct rectangle.
+    unique: Vec<usize>,
+    page_infos: Vec<PageInfo>,
+    page_bytes: u64,
+    npages: usize,
+}
+
+/// Bakes `jobs` (from the cache in `cache` where it can), in job order. Returns the baked types
+/// and the failures.
+fn bake_types(sb: &SetBake<'_>, jobs: Vec<TypeJob>, cache: &Path) -> (Vec<BakedType>, Vec<String>) {
+    let SetBake { p, gpu, renderer, opts, settings, .. } = *sb;
     let mut baked: Vec<(TypeJob, bake::Baked, String, u128, bool)> = Vec::new();
     let mut failed = Vec::new();
     let total = jobs.len();
@@ -544,22 +565,13 @@ fn bake_set(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, out: &Pat
         }
         baked.push((j, b, key_hex, ms, cached));
     }
-    let bake_ms = t_bake.elapsed().as_millis();
-    // Snow grade on the pre-lit albedo (after the cache: changing it re-bakes nothing).
-    let grade = opts.snow_grade(&settings);
-    let graded: usize = baked.iter_mut().map(|(_, b, ..)| lodforge_impostor::shade::grade_snow_type(&mut b.albedo, &grade)).filter(|&n| n > 0).count();
-    if graded > 0 {
-        println!("  snow grade (knee {}, slope {}): {graded} types changed", grade.knee, grade.slope);
-    }
+    (baked, failed)
+}
 
-    // Pages.
-    let t_enc = Instant::now();
-    let dir = set_dir(out, set);
-    if dir.is_dir() {
-        // Pages and manifests of an earlier run would no longer match the index.
-        let _ = std::fs::remove_dir_all(dir.join("types"));
-    }
-    std::fs::create_dir_all(dir.join("types"))?;
+/// Packs the baked types into atlas pages and writes the pages into `dir` (those an earlier
+/// build left unchanged are kept).
+fn write_pages(sb: &SetBake<'_>, dir: &Path, baked: &[BakedType], grade: &lodforge_impostor::shade::SnowGrade) -> Result<Pages> {
+    let SetBake { gpu, opts, settings, set, .. } = *sb;
     // Types with the same cache key (identical model and texture bytes under another path)
     // share one atlas rectangle.
     let mut first: HashMap<&str, usize> = HashMap::new();
@@ -657,8 +669,13 @@ fn bake_set(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, out: &Pat
     if reused > 0 {
         println!("  {set}: {reused} of {npages} impostor pages unchanged from the earlier build, kept");
     }
-    let encode_ms = t_enc.elapsed().as_millis();
+    Ok(Pages { slots, slot_of, unique, page_infos, page_bytes, npages })
+}
 
+/// Writes the type manifests and the set index into `dir`. Returns the per-type reports.
+fn write_manifests(sb: &SetBake<'_>, dir: &Path, baked: &[BakedType], pages: Pages, worlds: &[String], calibration: &[(String, f32, [f32; 3])], grade: &lodforge_impostor::shade::SnowGrade) -> Result<Vec<TypeReport>> {
+    let SetBake { opts, settings, .. } = *sb;
+    let Pages { slots, slot_of, unique, page_infos, .. } = pages;
     let mut types = Vec::new();
     let mut reports = Vec::new();
     for (k, ((j, b, key, ms, cached), s)) in baked.iter().zip(&slots).enumerate() {
@@ -700,6 +717,41 @@ fn bake_set(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, out: &Pat
     }
     let index = Index { version: lodforge_impostor::manifest::MANIFEST_VERSION, baker_version: bake::BAKER_VERSION, layout: "hemi-oct-z-up".into(), worlds: worlds.to_vec(), pages: page_infos, types, snow_grade: grade.enabled.then_some([grade.knee, grade.slope]), alpha: (opts.alpha == AlphaMode::Binary).then(|| "binary".to_string()) };
     std::fs::write(dir.join("impostors.json"), serde_json::to_string_pretty(&index)?)?;
+    Ok(reports)
+}
+
+
+/// Bakes `jobs` (from the cache where it can) and writes the set `set`: pages, manifests, index.
+#[allow(clippy::too_many_arguments)]
+fn bake_set(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, out: &Path, set: &str, worlds: &[String], jobs: Vec<TypeJob>, opts: &Opts) -> Result<SetReport> {
+    let settings = opts.settings();
+    let calibration = opts.calibration()?;
+    let cache = opts.cache_dir();
+    std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
+    let t_bake = Instant::now();
+    let sb = SetBake { p, gpu, renderer, opts, settings, set };
+    let (mut baked, failed) = bake_types(&sb, jobs, &cache);
+    let bake_ms = t_bake.elapsed().as_millis();
+    // Snow grade on the pre-lit albedo (after the cache: changing it re-bakes nothing).
+    let grade = opts.snow_grade(&settings);
+    let graded: usize = baked.iter_mut().map(|(_, b, ..)| lodforge_impostor::shade::grade_snow_type(&mut b.albedo, &grade)).filter(|&n| n > 0).count();
+    if graded > 0 {
+        println!("  snow grade (knee {}, slope {}): {graded} types changed", grade.knee, grade.slope);
+    }
+
+    // Pages.
+    let t_enc = Instant::now();
+    let dir = set_dir(out, set);
+    if dir.is_dir() {
+        // Pages and manifests of an earlier run would no longer match the index.
+        let _ = std::fs::remove_dir_all(dir.join("types"));
+    }
+    std::fs::create_dir_all(dir.join("types"))?;
+    let pages = write_pages(&sb, &dir, &baked, &grade)?;
+    let encode_ms = t_enc.elapsed().as_millis();
+
+    let (npages, page_bytes) = (pages.npages, pages.page_bytes);
+    let reports = write_manifests(&sb, &dir, &baked, pages, worlds, &calibration, &grade)?;
     Ok(SetReport { types: reports, pages: npages, page_bytes, bake_ms, encode_ms, failed, base_index: HashMap::new() })
 }
 
@@ -726,14 +778,7 @@ pub fn report_path(out: &Path, set: &str) -> PathBuf {
 /// Writes `<set>_pageNN_{albedo,normal,depth}.png` for inspection.
 fn dump_pngs(dir: &Path, set: &str, pages: &[atlas::Page]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let write = |name: String, w: u32, h: u32, px: &[u8]| -> Result<()> {
-        let f = std::fs::File::create(dir.join(name))?;
-        let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-        e.set_color(png::ColorType::Rgba);
-        e.set_depth(png::BitDepth::Eight);
-        e.write_header()?.write_image_data(px)?;
-        Ok(())
-    };
+    let write = |name: String, w: u32, h: u32, px: &[u8]| -> Result<()> { crate::compare::write_png(&dir.join(name), w, h, px) };
     for (i, p) in pages.iter().enumerate() {
         // Level 0 of both maps.
         let (albedo, normal_depth) = (p.albedo_mips.first().map_or(&[][..], Vec::as_slice), p.normal_depth_mips.first().map_or(&[][..], Vec::as_slice));

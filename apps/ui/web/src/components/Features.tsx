@@ -2,7 +2,7 @@ import { ReactNode } from "react";
 import { Alert, Badge, Card, Group, SimpleGrid, Stack, Switch, Text } from "@mantine/core";
 
 import { ProfileInfo } from "../backend";
-import { Values, isRuntime } from "../options";
+import { Values, isRuntime } from "../catalog";
 
 type Set = (k: string, v: string | number | boolean) => void;
 type Control = (key: string) => ReactNode;

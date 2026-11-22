@@ -13,7 +13,7 @@ use lodforge_nif::{
 
 use crate::bounds::{Aabb, BBox};
 use crate::input::{CELL_UNITS, TerrainInput};
-use crate::mesh::{QuadOptions, build_quad};
+use crate::mesh::{QuadOptions, build_quad_with};
 use crate::settings::{ControlFile, level_index_checked};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,7 +165,7 @@ pub fn build(input: &TerrainInput, s: &UndersideSettings) -> Result<Vec<Undersid
     let built: Vec<Result<Option<UndersideQuad>, String>> = quads
         .par_iter()
         .map(|&(qx, qy)| {
-            let m = build_quad(&field, &opts, qx, qy, &covered)?;
+            let m = build_quad_with(&field, &opts, qx, qy, &covered, false)?;
             if m.land.triangles.is_empty() {
                 return Ok(None);
             }

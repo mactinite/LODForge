@@ -13,6 +13,8 @@ use rayon::prelude::*;
 
 use lodforge_texgen::stitch::{self, Atlas, Level, MipChain, Rule, StitchParams, TileDraw};
 
+pub use crate::compare::texgen::psnr;
+use crate::compare::texgen::{Stats, golden_files};
 use crate::profile::{Profile, ProfileArgs};
 
 #[derive(clap::Args)]
@@ -75,11 +77,11 @@ pub struct Made {
 pub const RENDER_YAW: f32 = 180.0;
 
 /// One finished texture (RGBA8, level 0) and its output path.
-struct Out {
-    path: String,
-    w: u32,
-    h: u32,
-    rgba: Vec<u8>,
+pub(crate) struct Out {
+    pub(crate) path: String,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) rgba: Vec<u8>,
 }
 
 /// The stitching rules of the loaded plugins.
@@ -519,133 +521,6 @@ fn encode(gpu: &lodforge_gpu::Gpu, o: &Out) -> Result<Vec<u8>> {
     let imgs: Vec<lodforge_gpu::RgbaImage> = mips.iter().map(|(w, h, d)| lodforge_gpu::RgbaImage { width: *w, height: *h, rgba: d }).collect();
     let blocks = gpu.encode_bc7(&imgs)?;
     Ok(lodforge_dds::write_bc7(o.w, o.h, &blocks))
-}
-
-/// PSNR (dB) of RGB, and of alpha, between two same-size RGBA8 images.
-pub fn psnr(a: &[u8], b: &[u8]) -> (f64, f64) {
-    let (mut se, mut sa, mut n) = (0f64, 0f64, 0u64);
-    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-        se += (0..3).map(|k| (f64::from(pa[k]) - f64::from(pb[k])).powi(2)).sum::<f64>();
-        sa += (f64::from(pa[3]) - f64::from(pb[3])).powi(2);
-        n += 1;
-    }
-    let p = |se: f64, n: f64| if se == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / (se / n)).log10() };
-    (p(se, n as f64 * 3.0), p(sa, n as f64))
-}
-
-/// Comparison totals.
-#[derive(Default)]
-struct Stats {
-    rows: Vec<(String, u32, u32, bool, f64, f64)>,
-    size_mismatch: Vec<String>,
-    no_golden: Vec<String>,
-}
-
-impl Stats {
-    fn add(&mut self, golden: &Path, o: &Out, verbose: bool) {
-        let gp = golden.join(&o.path);
-        let Some(gb) = std::fs::read(&gp).ok() else {
-            self.no_golden.push(o.path.clone());
-            return;
-        };
-        let Some(gi) = lodforge_dds::parse(&gb).ok().and_then(|i| lodforge_dds::decode(&gb, &i, 0).ok()) else {
-            self.no_golden.push(format!("{} (unreadable golden)", o.path));
-            return;
-        };
-        if (gi.width, gi.height) != (o.w, o.h) {
-            self.size_mismatch.push(format!("{} ours {}x{} golden {}x{}", o.path, o.w, o.h, gi.width, gi.height));
-            return;
-        }
-        let (prgb, pa) = psnr(&gi.rgba, &o.rgba);
-        if std::env::var_os("TG_PNG").is_some() {
-            // Golden | ours, opaque, for eyeballing.
-            let (w, h) = (o.w as usize, o.h as usize);
-            let mut img = vec![0u8; w * 2 * h * 4];
-            for y in 0..h {
-                for x in 0..w {
-                    let s = (y * w + x) * 4;
-                    for (k, src) in [&gi.rgba, &o.rgba].into_iter().enumerate() {
-                        let d = (y * w * 2 + k * w + x) * 4;
-                        img[d..d + 3].copy_from_slice(&src[s..s + 3]);
-                        img[d + 3] = 255;
-                    }
-                }
-            }
-            let name = o.path.rsplit('\\').next().unwrap_or("x").replace(".dds", ".png");
-            let _ = std::fs::create_dir_all("bench/png");
-            if let Ok(f) = std::fs::File::create(format!("bench/png/{name}")) {
-                let mut e = png::Encoder::new(std::io::BufWriter::new(f), (w * 2) as u32, h as u32);
-                e.set_color(png::ColorType::Rgba);
-                if let Ok(mut wr) = e.write_header() {
-                    let _ = wr.write_image_data(&img);
-                }
-            }
-        }
-        if verbose {
-            let mean = |v: &[u8]| { let n = (v.len() / 4) as f64; let mut m = [0f64; 4]; for p in v.chunks_exact(4) { for k in 0..4 { m[k] += f64::from(p[k]) / n; } } m };
-            let (mg, mo) = (mean(&gi.rgba), mean(&o.rgba));
-            println!("  {:<64} {:>4}x{:<4} rgb {:6.2} dB  alpha {:6.2} dB  mean golden {:.0} {:.0} {:.0} {:.0} ours {:.0} {:.0} {:.0} {:.0}", o.path, o.w, o.h, prgb, pa, mg[0], mg[1], mg[2], mg[3], mo[0], mo[1], mo[2], mo[3]);
-        }
-        self.rows.push((o.path.clone(), o.w, o.h, o.path.ends_with("_n.dds"), prgb, pa));
-    }
-    fn print(&self) {
-        let summary = |name: &str, f: &dyn Fn(&&(String, u32, u32, bool, f64, f64)) -> bool| {
-            let r: Vec<_> = self.rows.iter().filter(f).collect();
-            if r.is_empty() {
-                return;
-            }
-            let mut v: Vec<f64> = r.iter().map(|x| x.4).collect();
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let mean = v.iter().sum::<f64>() / v.len() as f64;
-            let ge30 = v.iter().filter(|x| **x >= 30.0).count();
-            println!("  {name:<10} {:>4} compared: mean {:.2} dB, median {:.2}, min {:.2}, >=30 dB {}", v.len(), mean, v[v.len() / 2], v[0], ge30);
-        };
-        summary("diffuse", &|x| !x.3 && !x.0.contains("\\pbr\\") && !x.0.contains("pbr_lod"));
-        summary("pbr", &|x| !x.3 && (x.0.contains("\\pbr\\") || x.0.contains("pbr_lod")));
-        summary("normal", &|x| x.3);
-        let mut worst: Vec<_> = self.rows.iter().collect();
-        worst.sort_by(|a, b| a.4.partial_cmp(&b.4).unwrap());
-        println!("  worst:");
-        for w in worst.iter().take(12) {
-            println!("    {:<64} {:6.2} dB", w.0, w.4);
-        }
-        if !self.size_mismatch.is_empty() {
-            println!("  size mismatches: {}", self.size_mismatch.len());
-            for s in self.size_mismatch.iter().take(20) {
-                println!("    {s}");
-            }
-        }
-        if !self.no_golden.is_empty() {
-            println!("  not in golden: {}", self.no_golden.len());
-            for s in self.no_golden.iter().take(20) {
-                println!("    {s}");
-            }
-        }
-    }
-}
-
-/// The paths a golden TexGen output has for stitched textures: everything under `textures\`
-/// except billboards (`terrain\lodgen`, `DynDOLOD\LOD`).
-fn golden_files(golden: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let root = golden.join("textures");
-    let mut stack = vec![root.clone()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dds")) {
-                let rel = p.strip_prefix(golden).unwrap().to_string_lossy().to_ascii_lowercase();
-                if !rel.starts_with("textures\\terrain\\lodgen") && !rel.starts_with("textures\\dyndolod\\") {
-                    out.push(rel);
-                }
-            }
-        }
-    }
-    out.sort();
-    out
 }
 
 /// Stitches everything into `out` (the build stage). Returns what was made. `pbr` off

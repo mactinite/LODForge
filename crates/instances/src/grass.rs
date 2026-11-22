@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use half::f16;
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
+use crate::container::{tags, Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::hash::{dequantize_rel, grass_hash, quantize_rel};
 use crate::{Error, Result};
 
@@ -18,6 +18,12 @@ pub const LEVELS: usize = 8;
 pub const RECORD: usize = 11;
 /// Shade in a record: `round(shade * SHADE_SCALE)` (0..1.275 in steps of 0.005).
 pub const SHADE_SCALE: f32 = 200.0;
+/// Scale in a record: `round(scale * SCALE_STEPS)` (0 .. 3.98).
+pub const SCALE_STEPS: f32 = 64.0;
+/// Steps per full turn of a record's yaw byte.
+pub const YAW_STEPS: f32 = 256.0;
+/// Tilt nibble: `round(n * TILT_STEPS)`, a signed 4-bit value.
+pub const TILT_STEPS: f32 = 7.0;
 
 pub const FLAG_FITS_TO_SLOPE: u16 = 1;
 pub const FLAG_UNIFORM_SCALING: u16 = 2;
@@ -65,15 +71,15 @@ pub struct GrassRecord {
 
 impl GrassRecord {
     pub fn yaw_rad(&self) -> f32 {
-        f32::from(self.yaw) * std::f32::consts::TAU / 256.0
+        f32::from(self.yaw) * std::f32::consts::TAU / YAW_STEPS
     }
 
     pub fn scale_f32(&self) -> f32 {
-        f32::from(self.scale) / 64.0
+        f32::from(self.scale) / SCALE_STEPS
     }
 
     pub fn normal(&self) -> [f32; 3] {
-        let nib = |v: u8| -> f32 { f32::from(((v << 4) as i8) >> 4) / 7.0 };
+        let nib = |v: u8| -> f32 { f32::from(((v << 4) as i8) >> 4) / TILT_STEPS };
         let nx = nib(self.tilt >> 4);
         let ny = nib(self.tilt & 15);
         [nx, ny, (1.0 - nx * nx - ny * ny).max(0.0).sqrt()]
@@ -81,7 +87,7 @@ impl GrassRecord {
 }
 
 fn tilt_of(n: [f32; 3]) -> u8 {
-    let q = |v: f32| -> u8 { ((v.clamp(-1.0, 1.0) * 7.0).round() as i8 as u8) & 15 };
+    let q = |v: f32| -> u8 { ((v.clamp(-1.0, 1.0) * TILT_STEPS).round() as i8 as u8) & 15 };
     (q(n[0]) << 4) | q(n[1])
 }
 
@@ -124,8 +130,8 @@ impl GrassCell {
             let qx = quantize_rel(i.pos[0], i32::from(x));
             let qy = quantize_rel(i.pos[1], i32::from(y));
             let qz = (((i.pos[2] - z_min) / z_step).round()).clamp(0.0, 65535.0) as u16;
-            let yaw = ((i.yaw.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU * 256.0).round() as u32 % 256) as u8;
-            let scale = (i.scale * 64.0).round().clamp(0.0, 255.0) as u8;
+            let yaw = ((i.yaw.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU * YAW_STEPS).round() as u32 % 256) as u8;
+            let scale = (i.scale * SCALE_STEPS).round().clamp(0.0, 255.0) as u8;
             let shade = (i.shade * SHADE_SCALE).round().clamp(0.0, 255.0) as u8;
             keyed.push((grass_hash(x, y, qx, qy), k, GrassRecord { qx, qy, qz, type_: t, yaw, scale, tilt: tilt_of(i.normal), shade }));
         }
@@ -240,7 +246,7 @@ impl GrassFile {
             b.f32(t.wave_period);
             b.str(&t.model);
         }
-        Chunk { tag: *b"GTYP", data: b.0 }
+        Chunk { tag: tags::GTYP, data: b.0 }
     }
 
     pub fn records(&self) -> usize {
@@ -269,7 +275,7 @@ impl GrassFile {
                 b.0.extend(t.albedo);
                 b.f32(t.height);
             }
-            chunks.push(Chunk { tag: *b"GMPK", data: b.0 });
+            chunks.push(Chunk { tag: tags::GMPK, data: b.0 });
         }
         let sections = self.cells.values().map(|c| RawSection { level: 0, x: c.x, y: c.y, data: c.to_payload(), records: c.records.len() as u32 }).collect();
         write(Kind::Grass, &chunks, sections, opts)
@@ -280,14 +286,14 @@ impl GrassFile {
         c.verify()?;
         let common = c.common()?;
         let mut types = Vec::new();
-        if let Some(ch) = c.chunk(b"GTYP") {
+        if let Some(ch) = c.chunk(&tags::GTYP) {
             let mut r = Cur::new(&ch.data);
             for _ in 0..r.u32()? {
                 types.push(GrassType { plugin: r.u16()?, flags: r.u16()?, form: r.u32()?, wave_period: r.f32()?, model: r.str()? });
             }
         }
         let mut pack = Vec::new();
-        if let Some(ch) = c.chunk(b"GMPK") {
+        if let Some(ch) = c.chunk(&tags::GMPK) {
             let mut r = Cur::new(&ch.data);
             for _ in 0..r.u32()? {
                 let tiers = [r.u32()?, r.u32()?, r.u32()?];

@@ -38,6 +38,11 @@ impl AtlasRow {
         self.key.split(',').next().unwrap_or("")
     }
 
+    /// The key, typed (sources, alpha tag, repeats, half).
+    pub fn tile_key(&self) -> crate::tile_key::TileKey {
+        crate::tile_key::TileKey::parse(&self.key)
+    }
+
     /// Remapped UV (spec 5): `u' = (x + u * w) / W`, `v' = (y + v * h) / H`, after the row's scale.
     pub fn remap(&self, uv: [f32; 2]) -> [f32; 2] {
         let (su, sv) = self.scale.unwrap_or((1.0, 1.0));

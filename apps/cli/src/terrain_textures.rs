@@ -414,26 +414,20 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
     run_in(&ctx, a)
 }
 
-/// One worldspace and season with a shared [TerrainContext].
-pub fn run_in(ctx: &TerrainContext<'_>, a: &Args) -> Result<()> {
-    let total = Instant::now();
-    let Some(world) = ctx.worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(&a.world)) else { bail!("worldspace {} not found", a.world) };
-    for &l in &a.levels {
-        if ![4, 8, 16, 32].contains(&l) {
-            bail!("unsupported LOD level {l}");
-        }
-    }
-    let kinds: Vec<Kind> = a.kinds.iter().map(|k| parse_kind(k)).collect::<Result<_>>()?;
+/// One scored tile: kind, level, tile, PSNR against the golden texture (negative: sizes differ).
+type Score = (Kind, i32, (i32, i32), f32);
 
-    let t = Instant::now();
-    let lands = ctx.lands(world)?;
-    let decode_ms = t.elapsed().as_millis();
+/// What the season of a run changes: the default textures, the land textures as the season
+/// sees them, and per kind the tiles to bake when building a delta (`None` = everything).
+struct SeasonPlan {
+    spec_params: SpecParams,
+    ltex: HashMap<u32, lodforge_esp::LandTexture>,
+    only: HashMap<Kind, Option<HashSet<(i32, i32, i32)>>>,
+}
 
-    let season = match &a.season {
-        Some(s) => Some(Season::ALL.into_iter().find(|x| x.code().eq_ignore_ascii_case(s)).with_context(|| format!("unknown season {s}"))?),
-        None => None,
-    };
-    let season_code = season.map(|s| s.code());
+/// Plans a run's season: its LTEX swaps applied to the land textures and, with `--delta-from`,
+/// the tiles each kind has to bake.
+fn season_plan(ctx: &TerrainContext<'_>, a: &Args, world: &lodforge_esp::Worldspace, kinds: &[Kind], season: Option<Season>) -> Result<SeasonPlan> {
     let mut spec_params = SpecParams::default();
     // The land textures as this season sees them: a swapped LTEX id resolves to the texture of
     // the LTEX it is swapped for (an id swapped for an unknown LTEX resolves to nothing, i.e.
@@ -464,7 +458,7 @@ pub fn run_in(ctx: &TerrainContext<'_>, a: &Args) -> Result<()> {
         if a.delta_from.is_some() {
             // Plan on the unswapped textures: which cells use an LTEX whose texture of this kind changes.
             let cells = ctx.cell_textures(world)?;
-            for &kind in &kinds {
+            for &kind in kinds {
                 let tk = if kind == Kind::Normal { TextureKind::Normal } else { TextureKind::Diffuse };
                 let eff = effective_swaps(&swapped, &ctx.ltex, tk);
                 if eff.contains_key(&DEFAULT_LTEX) {
@@ -480,6 +474,225 @@ pub fn run_in(ctx: &TerrainContext<'_>, a: &Args) -> Result<()> {
             }
         }
     }
+    Ok(SeasonPlan { spec_params, ltex, only })
+}
+
+/// What the texture kinds of one run share.
+#[derive(Clone, Copy)]
+struct Bake<'a, 'p> {
+    ctx: &'a TerrainContext<'p>,
+    a: &'a Args,
+    world: &'a lodforge_esp::Worldspace,
+    lands: &'a HashMap<(i32, i32), lodforge_esp::Land>,
+    plan: &'a SeasonPlan,
+    /// LOD32 tiles (south-west cells) to build.
+    tops: &'a BTreeSet<(i32, i32)>,
+    out_dir: &'a std::path::Path,
+    season_code: Option<&'static str>,
+}
+
+/// Bakes, encodes and writes every tile of one texture kind, top tile by top tile; with
+/// `--golden`, the tiles' scores are added to `scores`.
+fn bake_kind(b: &Bake<'_, '_>, kind: Kind, scores: &mut Vec<Score>) -> Result<()> {
+    let Bake { ctx, a, world, lands, plan, tops, out_dir, season_code } = *b;
+    let SeasonPlan { spec_params, ltex, only } = plan;
+    let (gpu, cache) = (&ctx.gpu, &ctx.cache);
+    let kt = Instant::now();
+    // A season that changes no tile of this kind: every tile is reused, nothing is set up.
+    let all_reused = only[&kind].as_ref().is_some_and(|s| s.is_empty());
+    // Shrunk landscape textures (24 repeats per cell; texPx from the largest pixels-per-cell).
+    let max_ppc = a.levels.iter().map(|&l| level_settings(l, kind, a.mips, a.lod32).size / l as u32).max().unwrap_or(64);
+    let tex_px = SpecParams::tex_px_for(max_ppc);
+    let params = SpecParams { tex_px, ..spec_params.clone() };
+    let shrunk = ShrunkTextures::new(cache, tex_px, kind);
+    let baker = SpecBaker { textures: &shrunk, ltex: &ltex, params: params.clone() };
+    // Only the textures this worldspace's cells reference (a cell renders the same whichever
+    // other textures the set holds), shrunk once per build.
+    let set = (!all_reused).then(|| {
+        let ids: HashSet<u32> = lands.values().flat_map(|l| l.textures()).collect();
+        let paths = ids.iter().filter_map(|id| ltex.get(id)).map(|t| if kind == Kind::Normal { &t.normal } else { &t.diffuse }).filter(|p| !p.is_empty()).map(|p| texture_path(p));
+        SpecTextureSet::build_from(paths, &params.default_path(kind), tex_px, kind, |p| ctx.shrunk(p, tex_px, kind, a.pbr_scale))
+    });
+    let gtex = set.as_ref().map(|set| gpu.upload_spec_textures(tex_px, &set.images));
+
+    // Diffuse default tiles are all equivalent: bake one per level on the CPU. Normals have
+    // no default size (golden), so their default tiles are rendered like any other.
+    let mut default_dds: HashMap<i32, Vec<u8>> = HashMap::new();
+    if kind == Kind::Diffuse && !all_reused {
+        for &level in &a.levels {
+            let ls = level_settings(level, kind, a.mips, a.lod32);
+            let b = SpecBaker { textures: &shrunk, ltex: &ltex, params: SpecParams { gamma: ls.gamma, ..params.clone() } };
+            let (size, rgba) = match a.filter {
+                TerrainFilter::Xlodgen => {
+                    let (img, _) = b.bake_tile(&HashMap::new(), (0, 0), level, ls.size / level as u32);
+                    (img.width, img.to_rgba8())
+                }
+                TerrainFilter::Hq => b.default_tile_hq(level, ls.size / level as u32, max_ppc),
+            };
+            default_dds.insert(level, encode_dds(gpu, &[(size, &rgba)], ls.mips, kind, a.filter)?.remove(0));
+        }
+    }
+    let levels: Vec<LevelSpec> = a
+        .levels
+        .iter()
+        .map(|&l| {
+            let ls = level_settings(l, kind, a.mips, a.lod32);
+            LevelSpec { level: l as u32, ppc: ls.size / l as u32, gamma: ls.gamma, brightness: 0.0, contrast: 0.0 }
+        })
+        .collect();
+    let gkind = if kind == Kind::Normal { GpuKind::Normal } else { GpuKind::Diffuse };
+    let prep_ms = kt.elapsed().as_millis();
+
+    let mut st = Stages::default();
+    let mut counts: HashMap<i32, (usize, usize, usize)> = HashMap::new(); // level -> (baked, default, reused)
+    let bake_t = Instant::now();
+    for &top in tops {
+        let mut wanted: Vec<(i32, (i32, i32))> = Vec::new();
+        let mut reuse: Vec<(i32, (i32, i32))> = Vec::new();
+        for &level in &a.levels {
+            let per = TOP_LEVEL as i32 / level;
+            for ty in 0..per {
+                for tx in 0..per {
+                    let t = (top.0 + tx * level, top.1 + ty * level);
+                    match &only[&kind] {
+                        Some(s) if !s.contains(&(level, t.0, t.1)) => reuse.push((level, t)),
+                        _ => wanted.push((level, t)),
+                    }
+                }
+            }
+        }
+        let t0 = Instant::now();
+        if let (Some(src), Some(code)) = (&a.delta_from, season_code) {
+            let src_dir = src.join("textures").join("terrain").join(&world.editor_id);
+            reuse.par_iter().try_for_each(|&(level, t)| -> Result<()> {
+                let (from, to) = (src_dir.join(tile_name(&world.editor_id, level, t, None, kind)), out_dir.join(tile_name(&world.editor_id, level, t, Some(code), kind)));
+                // Hard link when possible (same volume): no data is copied.
+                let _ = std::fs::remove_file(&to);
+                if std::fs::hard_link(&from, &to).is_err() {
+                    std::fs::copy(&from, &to)?;
+                }
+                Ok(())
+            })?;
+            for &(level, _) in &reuse {
+                counts.entry(level).or_default().2 += 1;
+            }
+        }
+        st.reuse += t0.elapsed().as_millis();
+        if wanted.is_empty() {
+            continue;
+        }
+
+        let (Some(set), Some(gtex)) = (&set, &gtex) else { bail!("tiles wanted with nothing set up") };
+        let t0 = Instant::now();
+        let packed = top_tile(&baker, set, &lands, top, a.batch, kind);
+        st.pack += t0.elapsed().as_millis();
+        let constant_default = |level: i32, t: (i32, i32)| kind == Kind::Diffuse && packed.tile_is_default(level, (t.0 - top.0) / level, (t.1 - top.1) / level);
+        let needs_gpu = wanted.iter().any(|&(level, t)| !constant_default(level, t));
+        let t0 = Instant::now();
+        let images = if needs_gpu { gpu.bake_top_tile(gtex, gkind, 1.0, &levels, &packed.batches, a.filter.level_filter())? } else { Vec::new() };
+        st.gpu += t0.elapsed().as_millis();
+
+        for &level in &a.levels {
+            let ls = level_settings(level, kind, a.mips, a.lod32);
+            let mine: Vec<(i32, i32)> = wanted.iter().filter(|(l, _)| *l == level).map(|(_, t)| *t).collect();
+            let (defaults, full): (Vec<_>, Vec<_>) = mine.iter().partition(|t| constant_default(level, **t));
+            let t0 = Instant::now();
+            let mut files: Vec<((i32, i32), Vec<u8>)> = defaults.iter().map(|&&t| (t, default_dds[&level].clone())).collect();
+            if !full.is_empty() {
+                let img = images.iter().find(|i| i.level == level as u32).context("level image missing")?;
+                let tiles: Vec<(u32, &[u8])> = full.iter().map(|t| (img.tile_size, img.tile(((t.0 - top.0) / level) as u32, ((t.1 - top.1) / level) as u32))).collect();
+                for (t, dds) in full.iter().zip(encode_dds(gpu, &tiles, ls.mips, kind, a.filter)?) {
+                    files.push((**t, dds));
+                }
+            }
+            st.encode += t0.elapsed().as_millis();
+            let c = counts.entry(level).or_default();
+            c.0 += full.len();
+            c.1 += defaults.len();
+
+            let t0 = Instant::now();
+            let level_scores: Vec<Option<(Kind, i32, (i32, i32), f32)>> = files
+                .par_iter()
+                .map(|(t, dds)| -> Result<Option<(Kind, i32, (i32, i32), f32)>> {
+                    write_tile(&out_dir.join(tile_name(&world.editor_id, level, *t, season_code, kind)), dds)?;
+                    let Some(g) = &a.golden else { return Ok(None) };
+                    let gp = g.join("output").join("Textures").join("Terrain").join(&world.editor_id).join(tile_name(&world.editor_id, level, *t, season_code, kind));
+                    let Ok(gb) = std::fs::read(&gp) else { return Ok(None) };
+                    let (gi, oi) = (lodforge_dds::parse(&gb)?, lodforge_dds::parse(dds)?);
+                    if gi.width != oi.width {
+                        return Ok(Some((kind, level, *t, -1.0)));
+                    }
+                    let (gd, od) = (lodforge_dds::decode(&gb, &gi, 0)?, lodforge_dds::decode(dds, &oi, 0)?);
+                    let m = compare(&Image::from_rgba8(od.width, od.height, &od.rgba), &Image::from_rgba8(gd.width, gd.height, &gd.rgba));
+                    Ok(Some((kind, level, *t, m.psnr)))
+                })
+                .collect::<Result<_>>()?;
+            scores.extend(level_scores.into_iter().flatten());
+            st.write += t0.elapsed().as_millis();
+        }
+    }
+    let bake_ms = bake_t.elapsed().as_millis();
+    println!("{kind:?}: textures {} shrunk to {tex_px}px + setup in {prep_ms} ms", set.as_ref().map_or(0, |s| s.images.len()));
+    for &level in &a.levels {
+        let (b, d, r) = counts.get(&level).copied().unwrap_or_default();
+        println!("  LOD{level:<2}: {} tiles: {b} baked, {d} default, {r} reused", b + d + r);
+    }
+    println!(
+        "  stages (ms): reuse {} | pack {} | gpu render+downscale {} | bc7+mips {} | write{} {}  — {} top tiles in {bake_ms} ms",
+        st.reuse,
+        st.pack,
+        st.gpu,
+        st.encode,
+        if a.golden.is_some() { "+score" } else { "" },
+        st.write,
+        tops.len()
+    );
+    Ok(())
+}
+
+/// Prints the golden comparison per kind and level.
+fn print_scores(a: &Args, kinds: &[Kind], scores: &[Score]) {
+    for &kind in kinds {
+        for &level in &a.levels {
+            let s: Vec<&(Kind, i32, (i32, i32), f32)> = scores.iter().filter(|x| x.0 == kind && x.1 == level).collect();
+            let mism = s.iter().filter(|x| x.3 < 0.0).count();
+            let mut ok: Vec<&&(Kind, i32, (i32, i32), f32)> = s.iter().filter(|x| x.3 >= 0.0).collect();
+            if ok.is_empty() {
+                continue;
+            }
+            let mean = ok.iter().map(|x| x.3).sum::<f32>() / ok.len() as f32;
+            ok.sort_by(|x, y| x.3.total_cmp(&y.3));
+            println!(
+                "{kind:?} LOD{level:<2} vs golden (BC7 vs BC7): {} compared, mean PSNR {mean:.2} dB, min {:.2} dB, {mism} size mismatches; worst {}",
+                ok.len(),
+                ok[0].3,
+                ok.iter().take(4).map(|x| format!("{},{}", x.2 .0, x.2 .1)).collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
+}
+
+/// One worldspace and season with a shared [TerrainContext].
+pub fn run_in(ctx: &TerrainContext<'_>, a: &Args) -> Result<()> {
+    let total = Instant::now();
+    let Some(world) = ctx.worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(&a.world)) else { bail!("worldspace {} not found", a.world) };
+    for &l in &a.levels {
+        if ![4, 8, 16, 32].contains(&l) {
+            bail!("unsupported LOD level {l}");
+        }
+    }
+    let kinds: Vec<Kind> = a.kinds.iter().map(|k| parse_kind(k)).collect::<Result<_>>()?;
+
+    let t = Instant::now();
+    let lands = ctx.lands(world)?;
+    let decode_ms = t.elapsed().as_millis();
+
+    let season = match &a.season {
+        Some(s) => Some(Season::ALL.into_iter().find(|x| x.code().eq_ignore_ascii_case(s)).with_context(|| format!("unknown season {s}"))?),
+        None => None,
+    };
+    let season_code = season.map(|s| s.code());
+    let plan = season_plan(ctx, a, world, &kinds, season)?;
 
     let gpu = &ctx.gpu;
     let out_dir = a.out.join("textures").join("terrain").join(&world.editor_id);
@@ -490,180 +703,14 @@ pub fn run_in(ctx: &TerrainContext<'_>, a: &Args) -> Result<()> {
     }
     println!("{}: {} cells decoded in {decode_ms} ms; GPU {}", world.editor_id, lands.len(), gpu.adapter_info.name);
 
-    let cache = &ctx.cache;
-    let mut scores: Vec<(Kind, i32, (i32, i32), f32)> = Vec::new();
+    let mut scores: Vec<Score> = Vec::new();
+    let bake = Bake { ctx, a, world, lands: &lands, plan: &plan, tops: &tops, out_dir: &out_dir, season_code };
     for &kind in &kinds {
-        let kt = Instant::now();
-        // A season that changes no tile of this kind: every tile is reused, nothing is set up.
-        let all_reused = only[&kind].as_ref().is_some_and(|s| s.is_empty());
-        // Shrunk landscape textures (24 repeats per cell; texPx from the largest pixels-per-cell).
-        let max_ppc = a.levels.iter().map(|&l| level_settings(l, kind, a.mips, a.lod32).size / l as u32).max().unwrap_or(64);
-        let tex_px = SpecParams::tex_px_for(max_ppc);
-        let params = SpecParams { tex_px, ..spec_params.clone() };
-        let shrunk = ShrunkTextures::new(cache, tex_px, kind);
-        let baker = SpecBaker { textures: &shrunk, ltex: &ltex, params: params.clone() };
-        // Only the textures this worldspace's cells reference (a cell renders the same whichever
-        // other textures the set holds), shrunk once per build.
-        let set = (!all_reused).then(|| {
-            let ids: HashSet<u32> = lands.values().flat_map(|l| l.textures()).collect();
-            let paths = ids.iter().filter_map(|id| ltex.get(id)).map(|t| if kind == Kind::Normal { &t.normal } else { &t.diffuse }).filter(|p| !p.is_empty()).map(|p| texture_path(p));
-            SpecTextureSet::build_from(paths, &params.default_path(kind), tex_px, kind, |p| ctx.shrunk(p, tex_px, kind, a.pbr_scale))
-        });
-        let gtex = set.as_ref().map(|set| gpu.upload_spec_textures(tex_px, &set.images));
-
-        // Diffuse default tiles are all equivalent: bake one per level on the CPU. Normals have
-        // no default size (golden), so their default tiles are rendered like any other.
-        let mut default_dds: HashMap<i32, Vec<u8>> = HashMap::new();
-        if kind == Kind::Diffuse && !all_reused {
-            for &level in &a.levels {
-                let ls = level_settings(level, kind, a.mips, a.lod32);
-                let b = SpecBaker { textures: &shrunk, ltex: &ltex, params: SpecParams { gamma: ls.gamma, ..params.clone() } };
-                let (size, rgba) = match a.filter {
-                    TerrainFilter::Xlodgen => {
-                        let (img, _) = b.bake_tile(&HashMap::new(), (0, 0), level, ls.size / level as u32);
-                        (img.width, img.to_rgba8())
-                    }
-                    TerrainFilter::Hq => b.default_tile_hq(level, ls.size / level as u32, max_ppc),
-                };
-                default_dds.insert(level, encode_dds(gpu, &[(size, &rgba)], ls.mips, kind, a.filter)?.remove(0));
-            }
-        }
-        let levels: Vec<LevelSpec> = a
-            .levels
-            .iter()
-            .map(|&l| {
-                let ls = level_settings(l, kind, a.mips, a.lod32);
-                LevelSpec { level: l as u32, ppc: ls.size / l as u32, gamma: ls.gamma, brightness: 0.0, contrast: 0.0 }
-            })
-            .collect();
-        let gkind = if kind == Kind::Normal { GpuKind::Normal } else { GpuKind::Diffuse };
-        let prep_ms = kt.elapsed().as_millis();
-
-        let mut st = Stages::default();
-        let mut counts: HashMap<i32, (usize, usize, usize)> = HashMap::new(); // level -> (baked, default, reused)
-        let bake_t = Instant::now();
-        for &top in &tops {
-            let mut wanted: Vec<(i32, (i32, i32))> = Vec::new();
-            let mut reuse: Vec<(i32, (i32, i32))> = Vec::new();
-            for &level in &a.levels {
-                let per = TOP_LEVEL as i32 / level;
-                for ty in 0..per {
-                    for tx in 0..per {
-                        let t = (top.0 + tx * level, top.1 + ty * level);
-                        match &only[&kind] {
-                            Some(s) if !s.contains(&(level, t.0, t.1)) => reuse.push((level, t)),
-                            _ => wanted.push((level, t)),
-                        }
-                    }
-                }
-            }
-            let t0 = Instant::now();
-            if let (Some(src), Some(code)) = (&a.delta_from, season_code) {
-                let src_dir = src.join("textures").join("terrain").join(&world.editor_id);
-                reuse.par_iter().try_for_each(|&(level, t)| -> Result<()> {
-                    let (from, to) = (src_dir.join(tile_name(&world.editor_id, level, t, None, kind)), out_dir.join(tile_name(&world.editor_id, level, t, Some(code), kind)));
-                    // Hard link when possible (same volume): no data is copied.
-                    let _ = std::fs::remove_file(&to);
-                    if std::fs::hard_link(&from, &to).is_err() {
-                        std::fs::copy(&from, &to)?;
-                    }
-                    Ok(())
-                })?;
-                for &(level, _) in &reuse {
-                    counts.entry(level).or_default().2 += 1;
-                }
-            }
-            st.reuse += t0.elapsed().as_millis();
-            if wanted.is_empty() {
-                continue;
-            }
-
-            let (Some(set), Some(gtex)) = (&set, &gtex) else { bail!("tiles wanted with nothing set up") };
-            let t0 = Instant::now();
-            let packed = top_tile(&baker, set, &lands, top, a.batch, kind);
-            st.pack += t0.elapsed().as_millis();
-            let constant_default = |level: i32, t: (i32, i32)| kind == Kind::Diffuse && packed.tile_is_default(level, (t.0 - top.0) / level, (t.1 - top.1) / level);
-            let needs_gpu = wanted.iter().any(|&(level, t)| !constant_default(level, t));
-            let t0 = Instant::now();
-            let images = if needs_gpu { gpu.bake_top_tile(gtex, gkind, 1.0, &levels, &packed.batches, a.filter.level_filter())? } else { Vec::new() };
-            st.gpu += t0.elapsed().as_millis();
-
-            for &level in &a.levels {
-                let ls = level_settings(level, kind, a.mips, a.lod32);
-                let mine: Vec<(i32, i32)> = wanted.iter().filter(|(l, _)| *l == level).map(|(_, t)| *t).collect();
-                let (defaults, full): (Vec<_>, Vec<_>) = mine.iter().partition(|t| constant_default(level, **t));
-                let t0 = Instant::now();
-                let mut files: Vec<((i32, i32), Vec<u8>)> = defaults.iter().map(|&&t| (t, default_dds[&level].clone())).collect();
-                if !full.is_empty() {
-                    let img = images.iter().find(|i| i.level == level as u32).context("level image missing")?;
-                    let tiles: Vec<(u32, &[u8])> = full.iter().map(|t| (img.tile_size, img.tile(((t.0 - top.0) / level) as u32, ((t.1 - top.1) / level) as u32))).collect();
-                    for (t, dds) in full.iter().zip(encode_dds(gpu, &tiles, ls.mips, kind, a.filter)?) {
-                        files.push((**t, dds));
-                    }
-                }
-                st.encode += t0.elapsed().as_millis();
-                let c = counts.entry(level).or_default();
-                c.0 += full.len();
-                c.1 += defaults.len();
-
-                let t0 = Instant::now();
-                let level_scores: Vec<Option<(Kind, i32, (i32, i32), f32)>> = files
-                    .par_iter()
-                    .map(|(t, dds)| -> Result<Option<(Kind, i32, (i32, i32), f32)>> {
-                        write_tile(&out_dir.join(tile_name(&world.editor_id, level, *t, season_code, kind)), dds)?;
-                        let Some(g) = &a.golden else { return Ok(None) };
-                        let gp = g.join("output").join("Textures").join("Terrain").join(&world.editor_id).join(tile_name(&world.editor_id, level, *t, season_code, kind));
-                        let Ok(gb) = std::fs::read(&gp) else { return Ok(None) };
-                        let (gi, oi) = (lodforge_dds::parse(&gb)?, lodforge_dds::parse(dds)?);
-                        if gi.width != oi.width {
-                            return Ok(Some((kind, level, *t, -1.0)));
-                        }
-                        let (gd, od) = (lodforge_dds::decode(&gb, &gi, 0)?, lodforge_dds::decode(dds, &oi, 0)?);
-                        let m = compare(&Image::from_rgba8(od.width, od.height, &od.rgba), &Image::from_rgba8(gd.width, gd.height, &gd.rgba));
-                        Ok(Some((kind, level, *t, m.psnr)))
-                    })
-                    .collect::<Result<_>>()?;
-                scores.extend(level_scores.into_iter().flatten());
-                st.write += t0.elapsed().as_millis();
-            }
-        }
-        let bake_ms = bake_t.elapsed().as_millis();
-        println!("{kind:?}: textures {} shrunk to {tex_px}px + setup in {prep_ms} ms", set.as_ref().map_or(0, |s| s.images.len()));
-        for &level in &a.levels {
-            let (b, d, r) = counts.get(&level).copied().unwrap_or_default();
-            println!("  LOD{level:<2}: {} tiles: {b} baked, {d} default, {r} reused", b + d + r);
-        }
-        println!(
-            "  stages (ms): reuse {} | pack {} | gpu render+downscale {} | bc7+mips {} | write{} {}  — {} top tiles in {bake_ms} ms",
-            st.reuse,
-            st.pack,
-            st.gpu,
-            st.encode,
-            if a.golden.is_some() { "+score" } else { "" },
-            st.write,
-            tops.len()
-        );
+        bake_kind(&bake, kind, &mut scores)?;
     }
 
     if a.golden.is_some() {
-        for &kind in &kinds {
-            for &level in &a.levels {
-                let s: Vec<&(Kind, i32, (i32, i32), f32)> = scores.iter().filter(|x| x.0 == kind && x.1 == level).collect();
-                let mism = s.iter().filter(|x| x.3 < 0.0).count();
-                let mut ok: Vec<&&(Kind, i32, (i32, i32), f32)> = s.iter().filter(|x| x.3 >= 0.0).collect();
-                if ok.is_empty() {
-                    continue;
-                }
-                let mean = ok.iter().map(|x| x.3).sum::<f32>() / ok.len() as f32;
-                ok.sort_by(|x, y| x.3.total_cmp(&y.3));
-                println!(
-                    "{kind:?} LOD{level:<2} vs golden (BC7 vs BC7): {} compared, mean PSNR {mean:.2} dB, min {:.2} dB, {mism} size mismatches; worst {}",
-                    ok.len(),
-                    ok[0].3,
-                    ok.iter().take(4).map(|x| format!("{},{}", x.2 .0, x.2 .1)).collect::<Vec<_>>().join(" ")
-                );
-            }
-        }
+        print_scores(a, &kinds, &scores);
     }
     println!("total {} ms (output: {})", total.elapsed().as_millis(), out_dir.display());
     Ok(())

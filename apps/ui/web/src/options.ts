@@ -1,7 +1,8 @@
 // Every `lodforge build` option the UI exposes, with its flag, default and explanation. The
 // Advanced view renders from this list, the Guided view sets a subset through quality levels, and
 // toArgs() turns the values into the CLI argument list (the backend checks each flag against its
-// own allow-list). Reference: docs/build-options.md.
+// own allow-list). Reference: docs/build-options.md. The screens import all of this through
+// catalog.ts.
 
 export type OptionValue = string | number | boolean;
 
@@ -194,6 +195,19 @@ export const LEVELS: Record<string, { label: string; description: string; runtim
 
 export function levelOf(v: Values): string {
   return Object.entries(LEVELS).find(([, l]) => Object.entries(l.values).every(([k, x]) => v[k] === x))?.[0] ?? "custom";
+}
+
+/** The sizes the object texture detail slider steps through (`atlasMaxTile`). */
+export const ATLAS_TILES = [256, 512, 1024, 2048];
+
+/** Rough count of the stages a build with these options runs, for the progress bar. */
+export function expectedStages(values: Values, worlds: number, seasons: number): number {
+  const runtime = values.runtime === "lodforge";
+  const ultra = values.treeLod === "ultra" || runtime;
+  // Runtime: impostors, runtime-trees, objects-instancing and grass per worldspace; runtime-dyn and tree-pack once.
+  const perWorld = (values.terrain ? 3 + seasons : 0) + (values.objects ? 4 : 0) + (values.trees ? 1 : 0) + (runtime ? 3 + (values.runtimeGrass !== false ? 1 : 0) : 0);
+  const once = (values.texgen ? 2 : 0) + (values.objects ? 2 : 0) + (values.plugins ? 1 : 0) + (values.occlusion ? 1 : 0) + (ultra && values.treeModels !== "off" ? 1 : 0) + (values.lodModels ? 1 : 0) + (runtime ? 2 : 0);
+  return Math.max(1, perWorld * Math.max(1, worlds) + once);
 }
 
 export function optionByKey(key: string): Option | undefined {

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use half::f16;
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
+use crate::container::{tags, Buf, Chunk, Common, Container, Cur, Kind, PluginLookup, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::hash::{angle_rad, angle_u16, cell_of, dequantize_rel, quantize_rel, ref_hash};
 use crate::{Error, Result};
 
@@ -82,6 +82,10 @@ pub struct TreeFile {
     pub pack_meshes: Vec<u32>,
     /// Per cell, sorted by hash once [`TreeFile::finish`] ran (the writer sorts too).
     pub cells: BTreeMap<(i16, i16), Vec<TreeRecord>>,
+    /// Remembered `PLUG` indices ([`PluginLookup`]); public only so that `..Default::default()`
+    /// keeps working on this all-public struct.
+    #[doc(hidden)]
+    pub plugin_lookup: PluginLookup,
 }
 
 impl TreeFile {
@@ -90,7 +94,7 @@ impl TreeFile {
     pub fn add(&mut self, pos: [f32; 3], yaw: f32, scale: f32, type_: u16, plugin: &str, form: u32) -> Result<()> {
         let (cx, cy) = (cell_of(pos[0]), cell_of(pos[1]));
         let cell = (i16::try_from(cx).map_err(|_| Error::Invalid("cell out of range"))?, i16::try_from(cy).map_err(|_| Error::Invalid("cell out of range"))?);
-        let p = self.common.plugin_index(plugin);
+        let p = self.plugin_lookup.index(&mut self.common, plugin);
         let rec = TreeRecord { qx: quantize_rel(pos[0], cx), qy: quantize_rel(pos[1], cy), z: pos[2], yaw: angle_u16(yaw), scale: f16::from_f32(scale), type_, plugin: p, form, hash: ref_hash(plugin, form) };
         if let Some(t) = self.types.get_mut(usize::from(type_)) {
             t.references += 1;
@@ -129,7 +133,7 @@ impl TreeFile {
                 b.u32(f);
             }
         }
-        Chunk { tag: *b"TTYP", data: b.0 }
+        Chunk { tag: tags::TTYP, data: b.0 }
     }
 
     /// What the file stores in 16 bits must fit (records index `TTYP` with a `u16`).
@@ -167,7 +171,7 @@ impl TreeFile {
             for &m in &self.pack_meshes {
                 b.u32(m);
             }
-            chunks.push(Chunk { tag: *b"TMPK", data: b.0 });
+            chunks.push(Chunk { tag: tags::TMPK, data: b.0 });
         }
         let sections = self
             .cells
@@ -190,7 +194,7 @@ impl TreeFile {
         c.verify()?;
         let common = c.common()?;
         let mut types = Vec::new();
-        if let Some(ch) = c.chunk(b"TTYP") {
+        if let Some(ch) = c.chunk(&tags::TTYP) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()?;
             for _ in 0..n {
@@ -207,7 +211,7 @@ impl TreeFile {
                 types.push(TreeType { tree_record: flags & 1 != 0, model_crc32, bounds, references, name, model, lod4, bases });
             }
         }
-        let pack_meshes = match c.chunk(b"TMPK") {
+        let pack_meshes = match c.chunk(&tags::TMPK) {
             Some(ch) => {
                 let mut r = Cur::new(&ch.data);
                 let n = r.u32()?;
@@ -215,7 +219,7 @@ impl TreeFile {
             }
             None => Vec::new(),
         };
-        let meshes = match c.chunk(b"TMSH") {
+        let meshes = match c.chunk(&tags::TMSH) {
             Some(ch) => Self::read_meshes(&ch.data)?,
             None => Vec::new(),
         };
@@ -230,7 +234,7 @@ impl TreeFile {
             }
             cells.insert((e.x, e.y), v);
         }
-        Ok(TreeFile { common, types, meshes, pack_meshes, cells })
+        Ok(TreeFile { common, types, meshes, pack_meshes, cells, plugin_lookup: PluginLookup::default() })
     }
 }
 
@@ -291,7 +295,7 @@ impl TreeFile {
                 b.str(&s.normal);
             }
         }
-        Some(Chunk { tag: *b"TMSH", data: b.0 })
+        Some(Chunk { tag: tags::TMSH, data: b.0 })
     }
 
     fn read_meshes(data: &[u8]) -> Result<Vec<TreeMesh>> {

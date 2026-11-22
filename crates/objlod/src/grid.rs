@@ -21,9 +21,7 @@ pub fn level_index(level: i32) -> usize {
 pub use lodforge_btr::input::CELL_UNITS;
 
 /// Cell of a world position (floor division, so negative coordinates land in the right cell).
-pub fn cell_of(x: f32, y: f32) -> (i32, i32) {
-    ((x / CELL_UNITS).floor() as i32, (y / CELL_UNITS).floor() as i32)
-}
+pub use lodforge_btr::geometry::cell_of;
 
 /// `Data\lodsettings\<World>.lod`: 16 bytes, little endian: `i16 swX, i16 swY, i32 stride,
 /// i32 minLevel, i32 maxLevel` (UESP; spec 1.3). Tamriel: `-96, -96, 256, 4, 32`.
@@ -115,8 +113,7 @@ impl LodGrid {
     /// South-west cell of the level-`level` block containing `cell`: `sw + floor((c - sw) /
     /// level) * level` per axis.
     pub fn block_origin(&self, cell: (i32, i32), level: i32) -> (i32, i32) {
-        let sw = self.south_west;
-        (sw.0 + (cell.0 - sw.0).div_euclid(level) * level, sw.1 + (cell.1 - sw.1).div_euclid(level) * level)
+        lodforge_btr::geometry::block_origin(cell, self.south_west, level)
     }
 
     pub fn quad_for(&self, cell: (i32, i32), level: i32) -> Quad {

@@ -254,7 +254,7 @@ fn rows(m: Mat3, t: [f32; 3]) -> [[f32; 4]; 3] {
 }
 
 /// The bounding sphere of a model-space AABB under rows.
-fn sphere(r: &[[f32; 4]; 3], b: &[f32; 6]) -> ([f32; 3], f32) {
+pub(crate) fn sphere(r: &[[f32; 4]; 3], b: &[f32; 6]) -> ([f32; 3], f32) {
     let c = [(b[0] + b[3]) * 0.5, (b[1] + b[4]) * 0.5, (b[2] + b[5]) * 0.5];
     let half = Vec3::new(b[3] - b[0], b[4] - b[1], b[5] - b[2]).length() * 0.5;
     let scale = (0..3).map(|i| Vec3::new(r[0][i], r[1][i], r[2][i]).length()).fold(0.0f32, f32::max);
@@ -343,7 +343,7 @@ pub fn pack_meshes(p: &MeshPack) -> Vec<PackMesh> {
 
 /// A frame's instances of one pack: instances grouped by mesh, and the draws (page, index range,
 /// instance range).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PackFrame {
     pub instances: Vec<PackInstance>,
     pub draws: Vec<(u16, Range<u32>, Range<u32>)>,
@@ -351,7 +351,7 @@ pub struct PackFrame {
 }
 
 impl PackFrame {
-    fn from_pairs(mut pairs: Vec<(u32, PackInstance)>, meshes: &[PackMesh]) -> PackFrame {
+    pub(crate) fn from_pairs(mut pairs: Vec<(u32, PackInstance)>, meshes: &[PackMesh]) -> PackFrame {
         pairs.sort_unstable_by_key(|p| p.0);
         let mut f = PackFrame { instances: Vec::with_capacity(pairs.len()), ..Default::default() };
         let mut i = 0;
@@ -376,7 +376,7 @@ impl PackFrame {
     }
 }
 
-fn sphere_visible(planes: &[Vec4; 5], c: Vec3, r: f32) -> bool {
+pub(crate) fn sphere_visible(planes: &[Vec4; 5], c: Vec3, r: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
 }
 

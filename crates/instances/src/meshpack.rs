@@ -3,7 +3,7 @@
 //! their textures on shared atlas pages, so the runtime draws every visible (instance, cluster)
 //! pair of a page with one indirect draw.
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
+use crate::container::{tags, Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::{Error, Result};
 
 pub const FILE_NAME: &str = "TreeMeshes.bin";
@@ -152,7 +152,7 @@ impl MeshPack {
             b.str(&p.albedo);
             b.str(&p.normal);
         }
-        chunks.push(Chunk { tag: *b"MPPG", data: b.0 });
+        chunks.push(Chunk { tag: tags::MPPG, data: b.0 });
         if self.pages.iter().any(|p| p.snow.is_some()) {
             let mut b = Buf::default();
             b.u32(self.pages.len() as u32);
@@ -162,7 +162,7 @@ impl MeshPack {
                     sn.write(&mut b);
                 }
             }
-            chunks.push(Chunk { tag: *b"MPSN", data: b.0 });
+            chunks.push(Chunk { tag: tags::MPSN, data: b.0 });
         }
         if self.pages.iter().any(|p| !p.rmaos.is_empty()) {
             let mut b = Buf::default();
@@ -170,7 +170,7 @@ impl MeshPack {
             for p in &self.pages {
                 b.str(&p.rmaos);
             }
-            chunks.push(Chunk { tag: *b"MPRM", data: b.0 });
+            chunks.push(Chunk { tag: tags::MPRM, data: b.0 });
         }
         let mut b = Buf::default();
         b.u32(self.meshes.len() as u32);
@@ -185,7 +185,7 @@ impl MeshPack {
             }
             b.str(&m.model);
         }
-        chunks.push(Chunk { tag: *b"MPMS", data: b.0 });
+        chunks.push(Chunk { tag: tags::MPMS, data: b.0 });
         let mut vb = Buf(Vec::with_capacity(self.vertices.len() * VERTEX_SIZE));
         for v in &self.vertices {
             for c in v.pos {
@@ -225,7 +225,7 @@ impl MeshPack {
         let c = Container::parse(bytes, Kind::MeshPack)?;
         c.verify()?;
         let mut pack = MeshPack { common: c.common()?, ..Default::default() };
-        if let Some(ch) = c.chunk(b"MPPG") {
+        if let Some(ch) = c.chunk(&tags::MPPG) {
             let mut r = Cur::new(&ch.data);
             for _ in 0..r.u32()? {
                 let (width, height, mips, alpha_threshold) = (r.u32()?, r.u32()?, u32::from(r.u16()?), r.u8()?);
@@ -233,7 +233,7 @@ impl MeshPack {
                 pack.pages.push(Page { width, height, mips, alpha_threshold, class, albedo: r.str()?, normal: r.str()?, snow: None, rmaos: String::new() });
             }
         }
-        if let Some(ch) = c.chunk(b"MPSN") {
+        if let Some(ch) = c.chunk(&tags::MPSN) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()? as usize;
             for i in 0..n {
@@ -243,7 +243,7 @@ impl MeshPack {
                 }
             }
         }
-        if let Some(ch) = c.chunk(b"MPRM") {
+        if let Some(ch) = c.chunk(&tags::MPRM) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()? as usize;
             for i in 0..n {
@@ -253,7 +253,7 @@ impl MeshPack {
                 }
             }
         }
-        if let Some(ch) = c.chunk(b"MPMS") {
+        if let Some(ch) = c.chunk(&tags::MPMS) {
             let mut r = Cur::new(&ch.data);
             for _ in 0..r.u32()? {
                 let (first_cluster, cluster_count, first_vertex, vertex_count, triangles) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
@@ -410,6 +410,7 @@ mod tests {
         assert!(pack.indices[3 * 192..].iter().all(|&i| (390..393).contains(&i)));
         assert_eq!(pack.meshes[0].triangles, 130);
         let bytes = pack.to_bytes(WriteOptions { zstd: Some(3), crc: true }).unwrap();
+        crate::pin_bytes(100, &bytes);
         let back = MeshPack::from_bytes(&bytes).unwrap();
         assert_eq!(back, pack);
         assert_eq!(back.mesh_index("M2"), Some(1));

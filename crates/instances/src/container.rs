@@ -11,6 +11,43 @@ pub const HEADER_SIZE: usize = 64;
 pub const INDEX_ENTRY: usize = 32;
 pub const FLAG_ZSTD: u8 = 1;
 
+/// Meta chunk tags (docs/runtime/instance-formats.md section 3.2 and the per-file sections).
+pub mod tags {
+    pub const WRLD: [u8; 4] = *b"WRLD";
+    pub const PLUG: [u8; 4] = *b"PLUG";
+    pub const PARM: [u8; 4] = *b"PARM";
+    pub const BTOK: [u8; 4] = *b"BTOK";
+    pub const TTYP: [u8; 4] = *b"TTYP";
+    pub const TMSH: [u8; 4] = *b"TMSH";
+    pub const TMPK: [u8; 4] = *b"TMPK";
+    pub const MESH: [u8; 4] = *b"MESH";
+    pub const MTEX: [u8; 4] = *b"MTEX";
+    pub const MCLS: [u8; 4] = *b"MCLS";
+    pub const MSNO: [u8; 4] = *b"MSNO";
+    pub const SMPK: [u8; 4] = *b"SMPK";
+    pub const NEAR: [u8; 4] = *b"NEAR";
+    pub const GTYP: [u8; 4] = *b"GTYP";
+    pub const GMPK: [u8; 4] = *b"GMPK";
+    pub const MPPG: [u8; 4] = *b"MPPG";
+    pub const MPSN: [u8; 4] = *b"MPSN";
+    pub const MPRM: [u8; 4] = *b"MPRM";
+    pub const MPMS: [u8; 4] = *b"MPMS";
+    pub const DHDR: [u8; 4] = *b"DHDR";
+    pub const DMDL: [u8; 4] = *b"DMDL";
+    pub const DMVT: [u8; 4] = *b"DMVT";
+    pub const DSEA: [u8; 4] = *b"DSEA";
+    pub const DRST: [u8; 4] = *b"DRST";
+    pub const DDIS: [u8; 4] = *b"DDIS";
+    pub const DBAS: [u8; 4] = *b"DBAS";
+    pub const DMIG: [u8; 4] = *b"DMIG";
+    pub const DCHW: [u8; 4] = *b"DCHW";
+    pub const DUND: [u8; 4] = *b"DUND";
+    pub const DLRG: [u8; 4] = *b"DLRG";
+
+    /// Every tag with its name, in the order above (for the generated C++ header).
+    pub const ALL: &[(&str, [u8; 4])] = &[("WRLD", WRLD), ("PLUG", PLUG), ("PARM", PARM), ("BTOK", BTOK), ("TTYP", TTYP), ("TMSH", TMSH), ("TMPK", TMPK), ("MESH", MESH), ("MTEX", MTEX), ("MCLS", MCLS), ("MSNO", MSNO), ("SMPK", SMPK), ("NEAR", NEAR), ("GTYP", GTYP), ("GMPK", GMPK), ("MPPG", MPPG), ("MPSN", MPSN), ("MPRM", MPRM), ("MPMS", MPMS), ("DHDR", DHDR), ("DMDL", DMDL), ("DMVT", DMVT), ("DSEA", DSEA), ("DRST", DRST), ("DDIS", DDIS), ("DBAS", DBAS), ("DMIG", DMIG), ("DCHW", DCHW), ("DUND", DUND), ("DLRG", DLRG)];
+}
+
 /// The three file kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -235,11 +272,11 @@ impl Common {
         }
         let mut m = Buf::default();
         m.str(&self.params);
-        let mut v = vec![Chunk { tag: *b"WRLD", data: w.0 }, Chunk { tag: *b"PLUG", data: p.0 }, Chunk { tag: *b"PARM", data: m.0 }];
+        let mut v = vec![Chunk { tag: tags::WRLD, data: w.0 }, Chunk { tag: tags::PLUG, data: p.0 }, Chunk { tag: tags::PARM, data: m.0 }];
         if !self.token.is_empty() {
             let mut t = Buf::default();
             t.str(&self.token);
-            v.push(Chunk { tag: *b"BTOK", data: t.0 });
+            v.push(Chunk { tag: tags::BTOK, data: t.0 });
         }
         v
     }
@@ -249,17 +286,17 @@ impl Common {
         for ch in chunks {
             let mut r = Cur::new(&ch.data);
             match &ch.tag {
-                b"WRLD" => {
+                &tags::WRLD => {
                     c.world = r.str()?;
                     c.season = r.str()?;
                     c.generator = r.str()?;
                 }
-                b"PLUG" => {
+                &tags::PLUG => {
                     let n = r.u32()? as usize;
                     c.plugins = (0..n).map(|_| r.str()).collect::<Result<_>>()?;
                 }
-                b"PARM" => c.params = r.str()?,
-                b"BTOK" => c.token = r.str()?,
+                &tags::PARM => c.params = r.str()?,
+                &tags::BTOK => c.token = r.str()?,
                 _ => {}
             }
         }
@@ -278,6 +315,34 @@ impl Common {
     /// The file name of this world / season: `<World>[.<SEASON>].<ext>`.
     pub fn file_name(&self, ext: &str) -> String {
         if self.season.is_empty() { format!("{}.{ext}", self.world) } else { format!("{}.{}.{ext}", self.world, self.season) }
+    }
+}
+
+/// The `PLUG` indices a file builder has handed out, by plugin name as the caller spelled it, so
+/// that naming a record's plugin is one hash lookup instead of a case-insensitive scan of the
+/// table per record. It only remembers what [`Common::plugin_index`] answered, and that table
+/// only grows at its end (through `plugin_index`), so the answers stay the same. Not part of a
+/// file's content: two files compare equal whatever their lookups hold.
+#[derive(Debug, Clone, Default)]
+pub struct PluginLookup(std::collections::HashMap<String, u16>);
+
+impl PartialEq for PluginLookup {
+    fn eq(&self, _: &PluginLookup) -> bool {
+        true
+    }
+}
+
+impl PluginLookup {
+    /// [`Common::plugin_index`] of `name`, remembered.
+    pub(crate) fn index(&mut self, common: &mut Common, name: &str) -> u16 {
+        if let Some(&i) = self.0.get(name)
+            && common.plugins.get(usize::from(i)).is_some_and(|p| p.eq_ignore_ascii_case(name))
+        {
+            return i;
+        }
+        let i = common.plugin_index(name);
+        self.0.insert(name.to_string(), i);
+        i
     }
 }
 

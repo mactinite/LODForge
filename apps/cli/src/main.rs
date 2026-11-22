@@ -7,6 +7,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod btr_compare;
+mod compare;
 mod detail_bake;
 mod dyndolod_build;
 mod dyn_export;
@@ -260,6 +261,14 @@ fn high_qos() {
 fn main() -> Result<()> {
     #[cfg(windows)]
     high_qos();
+    // `build --describe` prints the build options and needs none of them.
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(i) = argv.iter().position(|a| a == "build")
+        && argv[i..].iter().any(|a| a == "--describe")
+    {
+        println!("{}", build::describe());
+        return Ok(());
+    }
     let cli = Cli::parse();
     lodforge_gpu::bc7_cpu::set_default_quality(match cli.bc7 {
         Bc7Arg::Fast => lodforge_gpu::Bc7Quality::Fast,

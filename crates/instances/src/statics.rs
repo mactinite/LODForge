@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use half::f16;
 
-use crate::container::{Buf, Chunk, Common, Container, Cur, Kind, RawSection, WriteOptions, fits_str, fits_u16, write};
+use crate::container::{tags, Buf, Chunk, Common, Container, Cur, Kind, PluginLookup, RawSection, WriteOptions, fits_str, fits_u16, write};
 use crate::hash::{angle_rad, angle_u16, position_hash, ref_hash};
 use crate::{Error, Result};
 
@@ -115,6 +115,7 @@ pub struct StaticsFile {
     /// between the loaded grid and the large-reference grid (full-model near tier).
     pub near: Vec<NearRef>,
     mesh_index: std::collections::HashMap<String, u16>,
+    plugin_lookup: PluginLookup,
 }
 
 /// One near-tier reference: the reference (as its records name it), its full model (Data-relative,
@@ -193,7 +194,7 @@ impl StaticsFile {
     #[allow(clippy::too_many_arguments)]
     pub fn add(&mut self, level: u8, block: (i16, i16), pos: [f32; 3], angles: [f32; 3], scale: f32, mesh: u16, plugin: Option<&str>, form: u32) {
         let (p, hash) = match plugin {
-            Some(name) => (self.common.plugin_index(name), ref_hash(name, form)),
+            Some(name) => (self.plugin_lookup.index(&mut self.common, name), ref_hash(name, form)),
             None => (NO_PLUGIN, position_hash(pos)),
         };
         let rec = StaticRecord { pos, angles: angles.map(angle_u16), scale: f16::from_f32(scale), mesh, plugin: p, form, hash };
@@ -203,8 +204,8 @@ impl StaticsFile {
     /// Adds a near-tier reference (plugin names as in `add`).
     /// `alt`: (shape, index, TXST plugin, TXST local form id).
     pub fn add_near(&mut self, plugin: &str, form: u32, model: &str, radius: f32, snow: Option<Snow>, alt: &[(&str, i32, &str, u32)]) -> &mut NearRef {
-        let plugin = self.common.plugin_index(plugin);
-        let alt = alt.iter().map(|&(shape, index, p, f)| NearAlt { shape: shape.to_string(), index, plugin: self.common.plugin_index(p), form: f }).collect();
+        let plugin = self.plugin_lookup.index(&mut self.common, plugin);
+        let alt = alt.iter().map(|&(shape, index, p, f)| NearAlt { shape: shape.to_string(), index, plugin: self.plugin_lookup.index(&mut self.common, p), form: f }).collect();
         self.near.push(NearRef { plugin, form, model: model.to_ascii_lowercase(), radius, snow, alt, snow_pbr: None });
         self.near.last_mut().unwrap()
     }
@@ -224,7 +225,7 @@ impl StaticsFile {
             b.u32(m.triangles);
             b.str(&m.model);
         }
-        Chunk { tag: *b"MESH", data: b.0 }
+        Chunk { tag: tags::MESH, data: b.0 }
     }
 
     /// What the file stores in 16 bits must fit: records index `MESH` with a `u16`
@@ -268,7 +269,7 @@ impl StaticsFile {
                     b.str(n);
                 }
             }
-            chunks.push(Chunk { tag: *b"MTEX", data: b.0 });
+            chunks.push(Chunk { tag: tags::MTEX, data: b.0 });
         }
         if self.meshes.iter().any(|m| !m.classes.is_empty()) {
             let mut b = Buf::default();
@@ -277,7 +278,7 @@ impl StaticsFile {
                 b.u16(m.classes.len() as u16);
                 b.0.extend(&m.classes);
             }
-            chunks.push(Chunk { tag: *b"MCLS", data: b.0 });
+            chunks.push(Chunk { tag: tags::MCLS, data: b.0 });
         }
         if self.meshes.iter().any(|m| m.snow.is_some()) {
             let mut b = Buf::default();
@@ -288,7 +289,7 @@ impl StaticsFile {
                     sn.write(&mut b);
                 }
             }
-            chunks.push(Chunk { tag: *b"MSNO", data: b.0 });
+            chunks.push(Chunk { tag: tags::MSNO, data: b.0 });
         }
         if !self.pack_meshes.is_empty() {
             let mut b = Buf::default();
@@ -296,7 +297,7 @@ impl StaticsFile {
             for &m in &self.pack_meshes {
                 b.u32(m);
             }
-            chunks.push(Chunk { tag: *b"SMPK", data: b.0 });
+            chunks.push(Chunk { tag: tags::SMPK, data: b.0 });
         }
         if !self.near.is_empty() {
             let mut b = Buf::default();
@@ -328,7 +329,7 @@ impl StaticsFile {
                     }
                 }
             }
-            chunks.push(Chunk { tag: *b"NEAR", data: b.0 });
+            chunks.push(Chunk { tag: tags::NEAR, data: b.0 });
         }
         let sections = self
             .blocks
@@ -351,7 +352,7 @@ impl StaticsFile {
         c.verify()?;
         let common = c.common()?;
         let mut f = StaticsFile { common, ..Default::default() };
-        if let Some(ch) = c.chunk(b"MESH") {
+        if let Some(ch) = c.chunk(&tags::MESH) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()?;
             for _ in 0..n {
@@ -363,7 +364,7 @@ impl StaticsFile {
                 f.meshes.push(m);
             }
         }
-        if let Some(ch) = c.chunk(b"MTEX") {
+        if let Some(ch) = c.chunk(&tags::MTEX) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()? as usize;
             for i in 0..n {
@@ -374,7 +375,7 @@ impl StaticsFile {
                 }
             }
         }
-        if let Some(ch) = c.chunk(b"MCLS") {
+        if let Some(ch) = c.chunk(&tags::MCLS) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()? as usize;
             for i in 0..n {
@@ -385,7 +386,7 @@ impl StaticsFile {
                 }
             }
         }
-        if let Some(ch) = c.chunk(b"MSNO") {
+        if let Some(ch) = c.chunk(&tags::MSNO) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()? as usize;
             for i in 0..n {
@@ -395,12 +396,12 @@ impl StaticsFile {
                 }
             }
         }
-        if let Some(ch) = c.chunk(b"SMPK") {
+        if let Some(ch) = c.chunk(&tags::SMPK) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()?;
             f.pack_meshes = (0..n).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
         }
-        if let Some(ch) = c.chunk(b"NEAR") {
+        if let Some(ch) = c.chunk(&tags::NEAR) {
             let mut r = Cur::new(&ch.data);
             let n = r.u32()?;
             for _ in 0..n {

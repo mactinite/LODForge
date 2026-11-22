@@ -1,7 +1,8 @@
-// Stage ids of `lodforge build --json` and how the build log's lines are graded.
+// Stage ids of `lodforge build --json` and how the build log's lines are graded. The screens
+// import all of this through catalog.ts.
 
 /** Plain names for the CLI's stage ids; runtime stages are marked so a runtime build's extra work is visible. */
-export const STAGE_LABELS: Record<string, { label: string; runtime?: boolean }> = {
+const STAGE_LABELS: Record<string, { label: string; runtime?: boolean }> = {
   texgen: { label: "Billboards (TexGen)" },
   "texgen-stitched": { label: "Stitched LOD textures" },
   "dyndolod-config": { label: "Rules and LOD models" },
@@ -29,6 +30,9 @@ export const STAGE_LABELS: Record<string, { label: string; runtime?: boolean }> 
 };
 
 export const stageLabel = (stage: string) => STAGE_LABELS[stage]?.label ?? stage;
+
+/** Whether the stage belongs to the LODForge Runtime's part of a build. */
+export const stageIsRuntime = (stage: string) => STAGE_LABELS[stage]?.runtime === true;
 
 export type LogLevel = "error" | "warning" | "info";
 
