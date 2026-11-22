@@ -206,15 +206,21 @@ pub fn discover_trees(p: &crate::profile::Profile, bases: &HashMap<u32, lodforge
 
 /// Largest reference scale per base over every worldspace.
 pub fn max_ref_scales(lo: &lodforge_esp::LoadOrder) -> Result<HashMap<u32, f32>> {
+    Ok(max_ref_scales_in(&lodforge_esp::scan_worldspaces(lo)?))
+}
+
+/// [`max_ref_scales`] over worldspaces already scanned. `worlds` must be the scan of the load
+/// order the billboards are made for (every worldspace of it).
+pub fn max_ref_scales_in(worlds: &[lodforge_esp::Worldspace]) -> HashMap<u32, f32> {
     let mut max_scale: HashMap<u32, f32> = HashMap::new();
-    for w in lodforge_esp::scan_worldspaces(lo)? {
+    for w in worlds {
         for r in w.refs.values() {
             let s = if r.has_scale { r.scale } else { 1.0 };
             let e = max_scale.entry(r.base).or_insert(0.0);
             *e = e.max(s);
         }
     }
-    Ok(max_scale)
+    max_scale
 }
 
 /// One finished tree billboard.

@@ -214,8 +214,28 @@ export function optionByKey(key: string): Option | undefined {
   return OPTIONS.find((o) => o.key === key);
 }
 
-/** The CLI arguments for the options (only those that differ from the CLI's defaults, plus visible ones). */
-export function toArgs(v: Values): string[] {
+/** Flags the UI sends that are not in the option table (`buildArgs` in state.ts, and `--atlas-full-max-tile` below). */
+export const FIXED_FLAGS = ["--json", "--instance", "--profile", "--mode", "--worlds", "--seasons", "--mo2-mod", "--enable", "--out", "--atlas-full-max-tile"];
+
+/**
+ * Whether a value is the option's default, so its flag can be left out. The CLI's own default
+ * decides where it is known (`cliDefault`, from the catalogue the CLI describes itself with): a
+ * default the CLI changed is then not mistaken for "nothing to send". Where it is not known
+ * (no catalogue, or the CLI names no default for the option) the UI's copy decides, as before.
+ */
+export function isCliDefault(o: Option, x: OptionValue, cliDefault?: (flag: string) => string | null | undefined): boolean {
+  const d = cliDefault?.(o.flag);
+  if (d === undefined || d === null) return x === o.default;
+  const [a, b] = [String(x), d];
+  const numeric = (s: string) => s.trim() !== "" && Number.isFinite(Number(s));
+  return a === b || (numeric(a) && numeric(b) && Number(a) === Number(b));
+}
+
+/**
+ * The CLI arguments for the options (only those that differ from the CLI's defaults, plus visible ones).
+ * `cliDefault`: the CLI's default of a flag, see [`isCliDefault`].
+ */
+export function toArgs(v: Values, cliDefault?: (flag: string) => string | null | undefined): string[] {
   const args: string[] = [];
   for (const o of OPTIONS) {
     if (o.when && !o.when(v)) continue;
@@ -225,10 +245,10 @@ export function toArgs(v: Values): string[] {
         if (o.negate ? x === false : x === true) args.push(o.flag);
         break;
       case "choice":
-        if (x !== o.default || ["preset", "materials", "bc7", "treeLod"].includes(o.key)) args.push(o.flag, String(x));
+        if (!isCliDefault(o, x, cliDefault) || ["preset", "materials", "bc7", "treeLod"].includes(o.key)) args.push(o.flag, String(x));
         break;
       case "number":
-        if (x !== o.default || o.key === "atlasMaxTile") {
+        if (!isCliDefault(o, x, cliDefault) || o.key === "atlasMaxTile") {
           args.push(o.flag, String(x));
           if (o.key === "atlasMaxTile") args.push("--atlas-full-max-tile", String(Math.max(64, Number(x) / 4)));
         }

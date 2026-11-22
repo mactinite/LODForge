@@ -313,12 +313,26 @@ pub fn skip_ref(r: &lodforge_esp::world::Placement) -> bool {
 /// references use, plus their season swaps) into its set.
 #[allow(clippy::too_many_arguments)]
 pub fn bake_world(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, dyndolod: &Path, out: &Path, world: &str, seasons: &[String], filter: Option<&str>, preview: bool, opts: &Opts, extra: &std::collections::HashSet<u32>) -> Result<SetReport> {
+    bake_world_in(p, gpu, renderer, dyndolod, out, world, seasons, filter, preview, opts, extra, None)
+}
+
+/// [`bake_world`] with the worldspaces already scanned: `worlds` must be the scan of
+/// `p.load_order` (the same open profile), or `None` to scan it here.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_world_in(p: &Profile, gpu: &lodforge_gpu::Gpu, renderer: &Renderer, dyndolod: &Path, out: &Path, world: &str, seasons: &[String], filter: Option<&str>, preview: bool, opts: &Opts, extra: &std::collections::HashSet<u32>, worlds: Option<&[lodforge_esp::Worldspace]>) -> Result<SetReport> {
     let lo = &p.load_order;
     let t = Instant::now();
     let bases = lodforge_dyndolod::bases::read_bases(lo)?;
     let cands = crate::texgen_billboards::discover_trees(p, &bases, dyndolod);
     let accepted: HashMap<u32, &Candidate> = cands.iter().filter(|c| c.accepted || extra.contains(&c.base)).map(|c| (c.base, c)).collect();
-    let worlds = lodforge_esp::scan_worldspaces(lo)?;
+    let scanned;
+    let worlds = match worlds {
+        Some(w) => w,
+        None => {
+            scanned = lodforge_esp::scan_worldspaces(lo)?;
+            &scanned[..]
+        }
+    };
     let Some(ws) = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(world)) else { bail!("worldspace {world} not found") };
     // Season swaps of tree bases.
     let mut swaps: Vec<HashMap<u32, u32>> = Vec::new();
@@ -762,9 +776,16 @@ fn fnv64(b: &[u8]) -> u64 {
 
 /// `build --impostors`: the worldspace's set into the build output.
 pub fn build_stage(p: &Profile, dyndolod: &Path, out: &Path, world: &str, seasons: &[String], opts: &Opts, extra: &std::collections::HashSet<u32>) -> Result<SetReport> {
+    build_stage_in(p, dyndolod, out, world, seasons, opts, extra, None)
+}
+
+/// [`build_stage`] with the worldspaces already scanned: `worlds` must be the scan of
+/// `p.load_order` (the same open profile), or `None` to scan it here.
+#[allow(clippy::too_many_arguments)]
+pub fn build_stage_in(p: &Profile, dyndolod: &Path, out: &Path, world: &str, seasons: &[String], opts: &Opts, extra: &std::collections::HashSet<u32>, worlds: Option<&[lodforge_esp::Worldspace]>) -> Result<SetReport> {
     let gpu = lodforge_gpu::Gpu::shared()?;
     let renderer = Renderer::new(gpu);
-    let r = bake_world(p, gpu, &renderer, dyndolod, out, world, seasons, None, false, opts, extra)?;
+    let r = bake_world_in(p, gpu, &renderer, dyndolod, out, world, seasons, None, false, opts, extra, worlds)?;
     std::fs::write(report_path(out, world), report_csv(&r))?;
     print_summary(world, &r);
     Ok(r)

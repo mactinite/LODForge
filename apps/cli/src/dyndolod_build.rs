@@ -1183,6 +1183,7 @@ pub fn write_plugins(p: &Profile, c: &Config, opts: &Opts, worlds: &[PluginWorld
     };
     let base_data = base_lod_data(p, c, worlds.iter().flat_map(|w| w.lod_bases.iter().copied()))?;
     let mut m = lodforge_dyndolod::dynplugins::build_worlds_with_tilt(&p.load_order, &inputs, &c.bases, c.num("NearGrid", DEFAULT_NEAR_GRID), c.num("FarGrid", DEFAULT_FAR_GRID), &token, &rolling, workarounds, Some(&swaps), c.num("TreeLODMaxTilt", DEFAULT_TREE_MAX_TILT)).map_err(anyhow::Error::msg)?;
+    print_copy_warnings("DynDOLOD.esm/.esp", std::mem::take(&mut m.warnings));
     m.worlds_txt.push_str(&base_data);
     let data = out.join("SKSE").join("Plugins").join("DynDOLOD_Data");
     std::fs::create_dir_all(&data)?;
@@ -1207,6 +1208,19 @@ fn occlusion_key_world(key: &str) -> Option<&str> {
     // `get`: a key with non-ASCII text has no boundary guarantee at the prefix length.
     let (head, world) = (key.get(..PREFIX.len())?, key.get(PREFIX.len()..)?);
     (head.eq_ignore_ascii_case(PREFIX) && !world.is_empty()).then_some(world)
+}
+
+/// Prints what a plugin builder noticed while copying records (`PluginBuilder::copy_warnings`,
+/// `MultiOutput::warnings`) on stderr, each warning once, sorted. They are not failures: the
+/// plugin is complete without them.
+pub fn print_copy_warnings(plugin: &str, warnings: impl IntoIterator<Item = String>) {
+    for w in copy_warning_lines(plugin, warnings) {
+        eprintln!("{w}");
+    }
+}
+
+fn copy_warning_lines(plugin: &str, warnings: impl IntoIterator<Item = String>) -> Vec<String> {
+    warnings.into_iter().collect::<std::collections::BTreeSet<String>>().into_iter().map(|w| format!("warning: {plugin}: {w}")).collect()
 }
 
 /// The occlusion settings of a main worldspace: params, and `mode(world, is_main)`.
@@ -1288,6 +1302,7 @@ pub fn write_occlusion_with(p: &Profile, c: &Config, worlds: &[String], out: &Pa
         done.extend(crate::occlusion::add_worlds(&lo, &all, &read, &p.language, &computed, inputs.params, &mut pb)?);
     }
     if !pb.worlds.is_empty() {
+        print_copy_warnings("Occlusion.esp", pb.copy_warnings());
         std::fs::write(out.join("Occlusion.esp"), pb.write(&lo))?;
     }
     Ok(done)
@@ -1894,6 +1909,13 @@ mod tests {
         assert!(BuildSettings::default().build_txt_lines().iter().all(|(k, _)| k.starts_with("build_")));
         let d = BuildSettings::default();
         assert_eq!((d.preset.as_str(), d.child_parent.as_str(), d.ultra, d.pbr, d.keep_levels), ("Medium", "Low", false, true, false));
+    }
+
+    #[test]
+    fn copy_warnings_are_printed_once_and_sorted() {
+        let w = ["WRLD XXXX: 2 records", "CELL YYYY: 1 record", "WRLD XXXX: 2 records"].map(String::from);
+        assert_eq!(copy_warning_lines("Occlusion.esp", w), ["warning: Occlusion.esp: CELL YYYY: 1 record", "warning: Occlusion.esp: WRLD XXXX: 2 records"]);
+        assert!(copy_warning_lines("Occlusion.esp", Vec::new()).is_empty());
     }
 
     #[test]

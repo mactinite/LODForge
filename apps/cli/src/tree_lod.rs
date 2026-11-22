@@ -266,8 +266,9 @@ pub fn run(a: &Args) -> Result<()> {
 /// Ultra tree LOD: an empty `<World>[.SEASON].lst` (type count 0) for the default season and
 /// each built season, so the game draws no tree LOD while the trees are in object LOD (DynDOLOD's
 /// default, `CreateEmptyBTT=0`). Worldspaces the load order has no tree LOD for are left alone.
-pub fn write_empty_lists(p: &Profile, a: &Args) -> Result<()> {
-    let worlds = scan_worldspaces(&p.load_order)?;
+/// `worlds` must be the scan of the load order the lists are written for (the build's open
+/// profile).
+pub fn write_empty_lists_in(a: &Args, worlds: &[lodforge_esp::Worldspace]) -> Result<()> {
     let Some(world) = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(&a.world)) else { bail!("worldspace {} not found", a.world) };
     let empty = TreeLod { world: world.editor_id.clone(), ..Default::default() };
     let mut seasons: Vec<Option<&str>> = vec![None];
@@ -286,8 +287,17 @@ pub fn write_empty_lists(p: &Profile, a: &Args) -> Result<()> {
 
 pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
     let t0 = Instant::now();
+    run_in(p, a, &scan_worldspaces(&p.load_order)?, t0)
+}
+
+/// [`run_with`] with the worldspaces already scanned. `worlds` must be the scan of
+/// `p.load_order` (the same open profile).
+pub fn run_with_worlds(p: &Profile, a: &Args, worlds: &[lodforge_esp::Worldspace]) -> Result<()> {
+    run_in(p, a, worlds, Instant::now())
+}
+
+fn run_in(p: &Profile, a: &Args, worlds: &[lodforge_esp::Worldspace], t0: Instant) -> Result<()> {
     let lo = &p.load_order;
-    let worlds = scan_worldspaces(lo)?;
     let Some(world) = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(&a.world)) else { bail!("worldspace {} not found", a.world) };
     let bases = read_tree_bases(lo)?;
     let lod = p.vfs.read(&format!("lodsettings\\{}.lod", world.editor_id))?.context("lodsettings missing")?;

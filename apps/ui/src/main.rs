@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod catalogue;
 mod cli;
 mod config;
 #[cfg(windows)]
@@ -158,6 +159,14 @@ async fn profile_info(instance: String, profile: String) -> Result<serde_json::V
     tauri::async_runtime::spawn_blocking(move || profile::scan_profile(&instance, &profile)).await.map_err(|e| e.to_string())?
 }
 
+/// What `lodforge build --describe` says a build takes (options with their kinds and defaults,
+/// stage ids), for the frontend to check its option table against; `null` from a lodforge.exe
+/// that cannot describe itself. The CLI is asked once (see [`catalogue::known`]).
+#[tauri::command(async)]
+fn build_catalogue() -> Result<Option<catalogue::Catalogue>, String> {
+    Ok(catalogue::known()?.catalogue().cloned())
+}
+
 /// A build's events as the window's: `build-line` / `build-error` with the line, `build-exit`
 /// with [`session::BuildExit`].
 fn build_events(window: Window) -> session::Emit {
@@ -286,10 +295,17 @@ fn main() {
     if args.is_empty() {
         args = take_handoff();
     }
+    // Asks the CLI what a build takes while the window opens, so neither the frontend's
+    // question nor the first build waits for it.
+    std::thread::spawn(|| {
+        if let Err(e) = catalogue::known() {
+            log(&format!("the build options of the CLI are not known yet: {e}"));
+        }
+    });
     tauri::Builder::default()
         .manage(Arc::new(Builds::default()))
         .manage(args)
-        .invoke_handler(tauri::generate_handler![launch_args, list_profiles, mo2_running, profile_info, start_build, cancel_build, open_viewer, config_files, read_config, write_config, reset_config, read_report])
+        .invoke_handler(tauri::generate_handler![launch_args, list_profiles, mo2_running, profile_info, build_catalogue, start_build, cancel_build, open_viewer, config_files, read_config, write_config, reset_config, read_report])
         .build(tauri::generate_context!())
         .expect("error while running LODForge UI")
         .run(|app, event| {

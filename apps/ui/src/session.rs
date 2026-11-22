@@ -20,33 +20,13 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::cli::{cli, command};
+use crate::cli::command;
 use crate::log;
 
 /// How often the build's exit is looked for once its output has ended.
 const EXIT_POLL: Duration = Duration::from_millis(50);
 /// How long closing the UI waits for a killed build to go before it removes its work folder.
 const EXIT_KILL_WAIT: Duration = Duration::from_secs(3);
-
-/// The flags `lodforge build --help` lists, read once: `start_build` refuses anything else.
-pub(crate) fn build_flags() -> Result<&'static std::collections::HashSet<String>, String> {
-    static FLAGS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
-    if let Some(f) = FLAGS.get() {
-        return Ok(f);
-    }
-    let out = command().args(["build", "--help"]).output().map_err(|e| format!("running {}: {e}", cli().display()))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut set = std::collections::HashSet::new();
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
-        if word.len() > 2 && word.starts_with("--") {
-            set.insert(word.to_string());
-        }
-    }
-    if set.is_empty() {
-        return Err("lodforge build --help listed no flags".into());
-    }
-    Ok(FLAGS.get_or_init(|| set))
-}
 
 /// Checks a `build` command line from the frontend: `build` first, every `--flag` one the CLI
 /// knows, DynDOLOD style only.
@@ -167,10 +147,11 @@ pub(crate) enum BuildEvent {
 /// Where a session's events go.
 pub(crate) type Emit = Arc<dyn Fn(BuildEvent) + Send + Sync>;
 
-/// The command line of a build the frontend asked for, checked against the CLI's own flags
-/// (this runs `lodforge build --help` the first time): the command to spawn and its arguments.
+/// The command line of a build the frontend asked for, checked against the options the CLI
+/// says a build takes ([`crate::catalogue::known`], which asks the CLI the first time): the
+/// command to spawn and its arguments.
 pub(crate) fn build_command(args: Vec<String>) -> Result<(Command, Vec<String>), String> {
-    check_build_args(&args, build_flags()?)?;
+    check_build_args(&args, &crate::catalogue::known()?.flags())?;
     log(&format!("build {args:?}"));
     let mut c = command();
     c.args(&args);
@@ -324,7 +305,17 @@ impl Builds {
 
     /// The UI is closing: a build still running is killed and its work folder removed.
     pub(crate) fn stop_on_exit(&self) {
-        let slot = std::mem::take(&mut *self.0.lock().unwrap());
+        let slot = {
+            let mut guard = self.0.lock().unwrap();
+            if let Slot::Starting { cancelled } = &mut *guard {
+                // Not spawned yet: `start` cancels it as soon as the process exists (and the
+                // job object ends it with this process in any case).
+                *cancelled = true;
+                log("closing with a build starting: it is cancelled as soon as it has started");
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
         if let Slot::Running(session) = slot {
             log("closing with a build running: killing it");
             session.stop();

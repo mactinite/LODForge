@@ -128,6 +128,44 @@ pub struct Args {
     pub runtime: Option<crate::instances::RuntimeObjects>,
 }
 
+/// The values the command line gives when only the required arguments are passed (kept equal
+/// to the `#[arg]` defaults above by the `defaults_match_the_command_line` test). The one
+/// required argument, `profile.instance`, has no default and is empty here; `runtime` is not
+/// an argument and is `None`.
+impl Default for Args {
+    fn default() -> Self {
+        Args {
+            profile: ProfileArgs { instance: PathBuf::new(), profile: "Default".into(), game: None, exclude_mod: Vec::new(), exclude_plugin: Vec::new() },
+            export: Vec::new(),
+            seasons: Vec::new(),
+            atlas: None,
+            terrain: None,
+            hidden_rule: None,
+            no_hidden: false,
+            reuv: false,
+            loose_atlas_uv: false,
+            hidden_study: false,
+            out: PathBuf::from("bench/out"),
+            golden: None,
+            level: None,
+            only: None,
+            explain: Vec::new(),
+            compare_only: None,
+            dry_run: false,
+            flavor: FlavorArg::Auto,
+            tolerant: false,
+            geometry_only: false,
+            side_files: None,
+            grid: 0.1,
+            grass: None,
+            grass_map: None,
+            grass_flat: None,
+            grass_density: None,
+            runtime: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum FlavorArg {
     Auto,
@@ -212,7 +250,7 @@ fn lod_grid(vfs: &lodforge_archive::Vfs, world: &str, export: &ExportFile) -> Lo
 
 /// The build options of one export: its header, side files, grass inputs, terrain sources for the
 /// hidden-face test and the command's switches.
-fn stage_options<'a>(p: &'a Profile, a: &Args, export: &'a ExportFile, world: &str, grid: LodGrid) -> Result<Options<'a>> {
+fn stage_options<'a>(p: &'a Profile, a: &Args, export: &'a ExportFile, world: &str, grid: LodGrid, worlds: Option<&[lodforge_esp::Worldspace]>) -> Result<Options<'a>> {
     let vfs = &p.vfs;
     let mut opts = Options::from_export(export);
     // Side files: the header's absolute paths, or the same file names under --side-files.
@@ -272,7 +310,7 @@ fn stage_options<'a>(p: &'a Profile, a: &Args, export: &'a ExportFile, world: &s
         let dir = terrain_dir.clone();
         move |name: &str| std::fs::read(dir.join(name)).ok().or_else(|| vfs.read(&format!("meshes\\terrain\\{world_l}\\{name}")).ok().flatten())
     };
-    let land = match land_heights(p, &world, export.south_west) {
+    let land = match land_heights(p, worlds, &world, export.south_west) {
         Ok(l) => Some(l),
         Err(e) => {
             println!("  warning: no LAND heights for the water test: {e}");
@@ -460,6 +498,17 @@ fn print_counts(s: &Stats) {
 }
 
 pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
+    run_in(p, a, None)
+}
+
+/// [`run_with`] with the worldspaces already scanned (for the LAND heights of the hidden-face
+/// and water tests). `worlds` must be the scan of `p.load_order` (the same open profile).
+pub fn run_with_worlds(p: &Profile, a: &Args, worlds: &[lodforge_esp::Worldspace]) -> Result<()> {
+    run_in(p, a, Some(worlds))
+}
+
+/// `worlds`: the scan of `p.load_order`, or `None` to scan it for each export.
+fn run_in(p: &Profile, a: &Args, worlds: Option<&[lodforge_esp::Worldspace]>) -> Result<()> {
     let total = Instant::now();
     let vfs = &p.vfs;
     let mode = CompareMode::from_args(a);
@@ -478,7 +527,7 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
         let out_dir = a.out.join("meshes").join("terrain").join(&world).join("Objects");
         std::fs::create_dir_all(&out_dir)?;
         let grid = lod_grid(vfs, &world, export);
-        let mut opts = stage_options(p, a, export, &world, grid)?;
+        let mut opts = stage_options(p, a, export, &world, grid, worlds)?;
         if let Some(rt) = &a.runtime {
             let mut inst = rt.instancing(&export.season);
             let counts = inst.count_world(&export.statics, |r| opts.alt_textures.has_ref(&r.ref_id));
@@ -580,9 +629,47 @@ pub fn run_with(p: &Profile, a: &Args) -> Result<()> {
 }
 
 /// LAND heights and water of a worldspace from the profile's load order.
-fn land_heights(p: &Profile, world: &str, south_west: (i32, i32)) -> Result<TerrainHeights> {
-    let worlds = lodforge_esp::scan_worldspaces(&p.load_order)?;
+fn land_heights(p: &Profile, worlds: Option<&[lodforge_esp::Worldspace]>, world: &str, south_west: (i32, i32)) -> Result<TerrainHeights> {
+    let scanned;
+    let worlds = match worlds {
+        Some(w) => w,
+        None => {
+            scanned = lodforge_esp::scan_worldspaces(&p.load_order)?;
+            &scanned[..]
+        }
+    };
     let w = worlds.iter().find(|w| w.editor_id.eq_ignore_ascii_case(world)).with_context(|| format!("worldspace {world} not in the load order"))?;
     let parent = w.parent.and_then(|pid| worlds.iter().find(|x| x.form_id == pid));
     Ok(TerrainHeights::from_load_order(&p.load_order, w, parent, south_west, 32)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    #[test]
+    fn defaults_match_the_command_line() {
+        use clap::Parser;
+        // Only the required argument.
+        let Cli { args: parsed } = Cli::parse_from(["object-lod", "--instance", "X"]);
+        let default = Args::default();
+        // Every field is named, so a new one does not compile until it is compared here.
+        let Args { profile, export, seasons, atlas, terrain, hidden_rule, no_hidden, reuv, loose_atlas_uv, hidden_study, out, golden, level, only, explain, compare_only, dry_run, flavor, tolerant, geometry_only, side_files, grid, grass, grass_map, grass_flat, grass_density, runtime } = default;
+        // `--instance` is required and has no default.
+        assert_eq!(profile.instance, PathBuf::new());
+        assert_eq!(parsed.profile.instance, PathBuf::from("X"));
+        assert_eq!((profile.profile, profile.game, profile.exclude_mod, profile.exclude_plugin), (parsed.profile.profile, parsed.profile.game, parsed.profile.exclude_mod, parsed.profile.exclude_plugin));
+        assert_eq!((export, seasons, atlas, terrain, hidden_rule), (parsed.export, parsed.seasons, parsed.atlas, parsed.terrain, parsed.hidden_rule));
+        assert_eq!((no_hidden, reuv, loose_atlas_uv, hidden_study, dry_run, tolerant, geometry_only), (parsed.no_hidden, parsed.reuv, parsed.loose_atlas_uv, parsed.hidden_study, parsed.dry_run, parsed.tolerant, parsed.geometry_only));
+        assert_eq!((out, golden, level, only, explain, compare_only), (parsed.out, parsed.golden, parsed.level, parsed.only, parsed.explain, parsed.compare_only));
+        assert!(flavor == parsed.flavor);
+        assert_eq!((side_files, grid, grass, grass_map, grass_flat, grass_density), (parsed.side_files, parsed.grid, parsed.grass, parsed.grass_map, parsed.grass_flat, parsed.grass_density));
+        assert!(runtime.is_none() && parsed.runtime.is_none());
+    }
 }

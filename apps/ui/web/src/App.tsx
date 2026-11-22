@@ -5,7 +5,7 @@ import { IconAdjustments, IconChartBar, IconEye, IconFileSettings, IconMoon, Ico
 
 import { COMMANDS, EVENTS, ProfileInfo, invoke, isTauri, listen } from "./backend";
 import { BuildPanel } from "./components/BuildPanel";
-import { DEFAULTS, LEVELS, Values, expectedStages, levelOf } from "./catalog";
+import { Catalogue, DEFAULTS, LEVELS, Values, expectedStages, levelOf, loadCatalogue } from "./catalog";
 import { Advanced } from "./pages/Advanced";
 import { ConfigFiles } from "./pages/ConfigFiles";
 import { Guided } from "./pages/Guided";
@@ -18,6 +18,8 @@ export function App() {
   const [values, setValues] = useStored<Values>("values", { ...DEFAULTS, ...LEVELS.balanced.values });
   const [output, setOutput] = useStored<Output>("output", { dest: "mo2", modName: "LODForge Output", folder: "", enable: false });
   const [info, setInfo] = useState<ProfileInfo | null>(null);
+  // What the CLI says a build takes; the command line follows its defaults once it is known.
+  const [catalogue, setCatalogue] = useState<Catalogue | null>(null);
   const [step, setStep] = useState(0);
   const [showBuild, setShowBuild] = useState(false);
   const build = useBuild();
@@ -33,6 +35,14 @@ export function App() {
     });
   }, [setTarget]);
 
+  // The option table is checked against the CLI in use; an option it would refuse is shown.
+  useEffect(() => {
+    loadCatalogue().then(({ catalogue, errors }) => {
+      setCatalogue(catalogue);
+      if (errors.length) notifications.show({ color: "red", title: "This lodforge.exe does not match the UI", message: errors.map((e) => e.message).join("\n"), autoClose: false });
+    });
+  }, []);
+
   // A scan belongs to the instance and profile it read: another one needs its own scan before
   // anything is built from it or its config files are shown.
   useEffect(() => setInfo(null), [target.instance, target.profile]);
@@ -45,7 +55,8 @@ export function App() {
     };
   }, []);
 
-  const command = useMemo(() => buildArgs(target, values, output), [target, values, output]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- the catalogue changes what buildArgs leaves out
+  const command = useMemo(() => buildArgs(target, values, output), [target, values, output, catalogue]);
   // Rough stage count for the progress bar.
   const expected = useMemo(() => expectedStages(values, target.worlds.length, target.seasons.length), [values, target]);
 

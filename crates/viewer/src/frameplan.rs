@@ -283,7 +283,14 @@ pub struct FramePlan {
     quad_in_view: Vec<bool>,
     cells: RuntimeCells,
     packs: [PackSlot; 2],
-    revisions: u64,
+}
+
+/// A pack revision no plan has used: the renderer keeps its instance buffers (and the revision
+/// each holds) across a world or season switch, where the plan is made anew, so the numbers of
+/// two plans must not meet.
+fn next_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl FramePlan {
@@ -367,8 +374,7 @@ impl FramePlan {
             if slot.key != Some(key) {
                 slot.frame = self.cells.select_tree_meshes(&p.meshes, view.eye, planes, end, band);
                 slot.key = Some(key);
-                self.revisions += 1;
-                slot.revision = self.revisions;
+                slot.revision = next_revision();
             }
         }
         if let (true, Some(p)) = (s.layers.statics && s.layers.objects, &rt.static_pack) {
@@ -383,8 +389,7 @@ impl FramePlan {
             if slot.key != Some(key) {
                 slot.frame = self.cells.select_statics(&rt.statics, &p.meshes, view.eye, planes, s.mode, d, s.runtime.static_band, s.layers.large_refs_only);
                 slot.key = Some(key);
-                self.revisions += 1;
-                slot.revision = self.revisions;
+                slot.revision = next_revision();
             }
         }
     }

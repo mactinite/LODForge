@@ -350,6 +350,15 @@ impl<'a> TerrainContext<'a> {
     pub fn new(p: &'a Profile) -> Result<TerrainContext<'a>> {
         let gpu = Gpu::new()?;
         let worlds = scan_worldspaces(&p.load_order)?;
+        Self::build(p, gpu, worlds)
+    }
+
+    /// The worldspaces of this context's load order (scanned once).
+    pub fn worlds(&self) -> &[lodforge_esp::Worldspace] {
+        &self.worlds
+    }
+
+    fn build(p: &'a Profile, gpu: Gpu, worlds: Vec<lodforge_esp::Worldspace>) -> Result<TerrainContext<'a>> {
         let ltex = land_textures(&p.load_order)?;
         Ok(TerrainContext { p, gpu, worlds, ltex, swaps: OnceLock::new(), cache: TextureCache::new(&p.vfs), lands: Mutex::new(HashMap::new()), cell_textures: Mutex::new(HashMap::new()), shrunk: Mutex::new(HashMap::new()) })
     }

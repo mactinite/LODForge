@@ -527,6 +527,7 @@ pub fn run(a: &Args) -> Result<()> {
         );
     }
     if let Some(out) = &a.out {
+        crate::dyndolod_build::print_copy_warnings("Occlusion.esp", pb.copy_warnings());
         let bytes = pb.write(lo);
         std::fs::write(out, &bytes)?;
         let pl = lodforge_esp::Plugin::open(out)?;

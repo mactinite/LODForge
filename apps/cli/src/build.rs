@@ -794,7 +794,7 @@ fn global_stages(cx: &mut Ctx<'_>, st: &mut Stages) -> Result<()> {
 /// `--texgen`: tree billboards, then the stitched LOD textures.
 fn texgen_stages(cx: &mut Ctx<'_>, st: &mut Stages) -> Result<()> {
     let a = cx.a;
-    st.stage(Scope::All, stage::TEXGEN, None, || texgen_stage(a, &cx.p, &cx.out));
+    st.stage(Scope::All, stage::TEXGEN, None, || texgen_stage(a, &cx.p, &cx.out, &cx.scan));
     // The mini atlases DynDOLOD's LOD models use (textures\lod\..., stitched from full
     // textures by the TexGen rules), so no installed TexGen output is needed.
     st.stage(Scope::All, stage::TEXGEN_STITCHED, None, || {
@@ -971,7 +971,12 @@ fn world_stages(cx: &mut Ctx<'_>, st: &mut Stages, world: &str) {
     // after the export, for every tree the runtime draws; see `runtime-trees` below.)
     let impostor_dir = dyndolod_dir(a);
     if a.impostors && !a.rt.on() {
-        st.stage(scope, stage::IMPOSTORS, None, || crate::impostors::build_stage(&cx.p, &impostor_dir, &cx.out, world, &a.seasons, &a.impostor_opts, &std::collections::HashSet::new()).map(|_| ()));
+        st.stage(scope, stage::IMPOSTORS, None, || {
+            // The build's scan when there is one; a scan that fails here is left to the stage,
+            // which then scans (and fails) where it always did.
+            let worlds = cx.scan.get(&cx.p.load_order).ok();
+            crate::impostors::build_stage_in(&cx.p, &impostor_dir, &cx.out, world, &a.seasons, &a.impostor_opts, &std::collections::HashSet::new(), worlds).map(|_| ())
+        });
     }
     // Object LOD that ends early (no DynDOLOD configuration, no such worldspace, a failed
     // export) is skipped for this worldspace only: the underside below is still made. Tree LOD
@@ -987,9 +992,9 @@ fn world_stages(cx: &mut Ctx<'_>, st: &mut Stages, world: &str) {
                 Err(anyhow::anyhow!("not made: this worldspace has no object LOD export, which says the trees to leave out"))
             } else if cx.cfg.as_ref().is_some_and(|c| c.ultra) {
                 // Ultra: the trees are in object LOD; empty lists switch the game's tree LOD off.
-                crate::tree_lod::write_empty_lists(&cx.p, &args)
+                crate::tree_lod::write_empty_lists_in(&args, cx.scan.get(&cx.p.load_order)?)
             } else {
-                crate::tree_lod::run_with(&cx.p, &args)
+                crate::tree_lod::run_with_worlds(&cx.p, &args, cx.scan.get(&cx.p.load_order)?)
             }
         });
     }
@@ -1048,7 +1053,8 @@ fn object_stages(cx: &mut Ctx<'_>, st: &mut Stages, world: &str, impostor_dir: &
     if cx.rt.form_names.is_some() && w.pending.is_some() {
         let mut set: Option<crate::impostors::SetReport> = None;
         st.stage(scope, stage::IMPOSTORS, None, || {
-            set = Some(crate::impostors::build_stage(&cx.p, impostor_dir, &cx.out, world, &a.seasons, &a.impostor_opts, &w.rt_bases)?);
+            let worlds = cx.scan.get(&cx.p.load_order).ok();
+            set = Some(crate::impostors::build_stage_in(&cx.p, impostor_dir, &cx.out, world, &a.seasons, &a.impostor_opts, &w.rt_bases, worlds)?);
             Ok(())
         });
         st.stage(scope, stage::RUNTIME_TREES, None, || runtime_trees_stage(cx, world, &mut w, set.as_ref()));
@@ -1132,7 +1138,9 @@ fn object_stages(cx: &mut Ctx<'_>, st: &mut Stages, world: &str, impostor_dir: &
         let child_copy_ids = cx.rt.copy_ids.as_ref().and_then(|ci| ci.world(world_id)).cloned().map(std::sync::Arc::new).unwrap_or_default();
         args.runtime = Some(crate::instances::RuntimeObjects { refs: std::mem::take(&mut w.rt_refs), tree_models: a.rt.runtime_tree_statics, snow: !a.rt.runtime_no_static_snow, min_copies: a.rt.runtime_min_copies, large_refs_always: !a.rt.runtime_no_large_refs, model_masks: a.rt.runtime_model_masks.clone(), names: names.clone(), child_copy_ids, write: a.rt.write_options(), full_models: cx.rt.full_models.clone(), snow_variants: cx.rt.snow_variants.clone(), alt_variants: cx.rt.alt_variants.clone(), snow_pbr_variants: cx.rt.snow_pbr_variants.clone(), near_min_radius: if a.rt.no_near_tier { 0.0 } else { a.rt.near_tier_min_radius } });
     }
-    st.stage(scope, stage::OBJECTS, None, || crate::object_lod::run_with(&cx.p, &args));
+    // The scan is the one the configuration stage made (there is no object LOD without it), so
+    // the stage has no scan of its own left to fail.
+    st.stage(scope, stage::OBJECTS, None, || crate::object_lod::run_with_worlds(&cx.p, &args, cx.scan.loaded()));
     if let (Some(l), Some(c)) = (&cx.occ_lane, &cx.cfg) {
         l.send(world, crate::dyndolod_build::OcclusionInputs::new(c, world));
     }
@@ -1547,14 +1555,14 @@ fn own_output(p: &mut Profile, out: &std::path::Path, before: &lodforge_archive:
 
 /// TexGen stage: tree billboards, their report and the rendered trunk billboards, written into
 /// `out` (`textures\terrain\lodgen\...`, `textures\DynDOLOD\LOD\trees\...`).
-fn texgen_stage(a: &Args, p: &Profile, out: &std::path::Path) -> Result<()> {
+fn texgen_stage(a: &Args, p: &Profile, out: &std::path::Path, scan: &WorldScan) -> Result<()> {
     use crate::texgen_billboards as tg;
     let gpu = lodforge_gpu::Gpu::shared()?;
     let renderer = lodforge_texgen::Renderer::new(&gpu);
     let dyndolod = dyndolod_dir(a);
     let lo = &p.load_order;
     let bases = lodforge_dyndolod::bases::read_bases(lo)?;
-    let max_scale = tg::max_ref_scales(lo)?;
+    let max_scale = tg::max_ref_scales_in(scan.get(lo)?);
     let cands = tg::discover_trees(p, &bases, &dyndolod);
     let accepted: Vec<&tg::Candidate> = cands.iter().filter(|c| c.accepted).collect();
     let report = out.join(r"textures\terrain\lodgen\TexGen_SSE_Tree_Billboards.txt");
@@ -1568,37 +1576,11 @@ fn texgen_stage(a: &Args, p: &Profile, out: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// `object-lod` arguments for one worldspace of the build.
+/// `object-lod` arguments for one worldspace of the build: the command's defaults with the
+/// build's profile, export files, output folder and flavour (the caller adds grass and the
+/// runtime instancing).
 fn object_lod_args(a: &Args, out: &std::path::Path, export: Vec<PathBuf>, flavor: crate::object_lod::FlavorArg) -> crate::object_lod::Args {
-    crate::object_lod::Args {
-        profile: a.profile.clone(),
-        export,
-        seasons: Vec::new(),
-        atlas: None,
-        terrain: None,
-        hidden_rule: None,
-        no_hidden: false,
-        reuv: false,
-        loose_atlas_uv: false,
-        hidden_study: false,
-        out: out.to_path_buf(),
-        golden: None,
-        level: None,
-        only: None,
-        explain: Vec::new(),
-        compare_only: None,
-        dry_run: false,
-        flavor,
-        tolerant: false,
-        geometry_only: false,
-        side_files: None,
-        grid: 0.1,
-        grass: None,
-        grass_map: None,
-        grass_flat: None,
-        grass_density: None,
-        runtime: None,
-    }
+    crate::object_lod::Args { profile: a.profile.clone(), export, out: out.to_path_buf(), flavor, ..Default::default() }
 }
 
 /// One option of `lodforge build`, as [`describe`] lists it.
@@ -1816,6 +1798,18 @@ mod tests {
             assert_eq!(text.iter().filter(|l| l.starts_with("LODForge build finished")).count(), 1);
             assert_eq!(&text[text.len() - 2..], ["LODForge build finished in 1.5 s; 1 failed stage(s)", "  Tamriel objects: reading"]);
         }
+    }
+
+    #[test]
+    fn object_lod_arguments_keep_the_command_defaults() {
+        // The fields the build leaves to `object_lod::Args::default()` have the values it set by
+        // hand before.
+        let d = crate::object_lod::Args::default();
+        assert!(d.seasons.is_empty() && d.explain.is_empty());
+        assert!(d.atlas.is_none() && d.terrain.is_none() && d.hidden_rule.is_none() && d.golden.is_none() && d.level.is_none() && d.only.is_none() && d.compare_only.is_none() && d.side_files.is_none());
+        assert!(!d.no_hidden && !d.reuv && !d.loose_atlas_uv && !d.hidden_study && !d.dry_run && !d.tolerant && !d.geometry_only);
+        assert_eq!(d.grid, 0.1);
+        assert!(d.grass.is_none() && d.grass_map.is_none() && d.grass_flat.is_none() && d.grass_density.is_none() && d.runtime.is_none());
     }
 
     #[test]

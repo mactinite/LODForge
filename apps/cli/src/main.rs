@@ -262,7 +262,8 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     high_qos();
     // `build --describe` prints the build options and needs none of them.
-    let argv: Vec<String> = std::env::args().collect();
+    // (`args_os`: an argument that is not Unicode, such as an odd path, must reach clap.)
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(i) = argv.iter().position(|a| a == "build")
         && argv[i..].iter().any(|a| a == "--describe")
     {

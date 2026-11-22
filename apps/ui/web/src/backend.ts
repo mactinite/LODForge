@@ -9,6 +9,7 @@ export const COMMANDS = {
   listProfiles: "list_profiles",
   mo2Running: "mo2_running",
   profileInfo: "profile_info",
+  buildCatalogue: "build_catalogue",
   startBuild: "start_build",
   cancelBuild: "cancel_build",
   openViewer: "open_viewer",
@@ -119,6 +120,9 @@ const mock = (() => {
           return r(["Default", "Testing"]);
         case COMMANDS.profileInfo:
           return r({ plugins: 236, worlds: ["Tamriel", "MarkarthWorld", "Blackreach", "DLC2SolstheimWorld"], seasons: ["SPR", "SUM", "AUT", "WIN"], missing_archives: 0, runtime_plugin: true, grass_cache: 0, dyndolod_dll: false, ms: 212 });
+        case COMMANDS.buildCatalogue:
+          // The preview has no CLI to ask: the option table stands unchecked.
+          return r(null);
         case COMMANDS.mo2Running:
           return r(false);
         case COMMANDS.configFiles:

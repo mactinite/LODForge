@@ -29,10 +29,32 @@ const STAGE_LABELS: Record<string, { label: string; runtime?: boolean }> = {
   occlusion: { label: "Occlusion" },
 };
 
-export const stageLabel = (stage: string) => STAGE_LABELS[stage]?.label ?? stage;
+/** Stage ids the CLI reports that have no entry above, with a label made from the id. */
+const CLI_STAGES: Record<string, { label: string; runtime?: boolean }> = {};
+
+const stageInfo = (stage: string) => STAGE_LABELS[stage] ?? CLI_STAGES[stage];
+
+/** A label for a stage id without one of its own: `runtime-heightfield` reads "Runtime heightfield". */
+export function genericStageLabel(stage: string): string {
+  const words = stage.replace(/-/g, " ").trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : stage;
+}
+
+/**
+ * Takes the stage ids the CLI says it reports: those the table above lacks get a generic label
+ * (and count as stages when the build log is graded) instead of being passed over. Returns
+ * them, and the ids the table has that the CLI does not name.
+ */
+export function addCliStages(ids: string[]): { unlabelled: string[]; unknownToCli: string[] } {
+  const unlabelled = ids.filter((id) => !STAGE_LABELS[id]);
+  for (const id of unlabelled) CLI_STAGES[id] = { label: genericStageLabel(id) };
+  return { unlabelled, unknownToCli: Object.keys(STAGE_LABELS).filter((id) => !ids.includes(id)) };
+}
+
+export const stageLabel = (stage: string) => stageInfo(stage)?.label ?? stage;
 
 /** Whether the stage belongs to the LODForge Runtime's part of a build. */
-export const stageIsRuntime = (stage: string) => STAGE_LABELS[stage]?.runtime === true;
+export const stageIsRuntime = (stage: string) => stageInfo(stage)?.runtime === true;
 
 export type LogLevel = "error" | "warning" | "info";
 
@@ -62,7 +84,7 @@ export function classify(text: string, stderr: boolean): LogLine {
   }
   if (INFO.some((r) => r.test(t))) return { text, level: "info" };
   const m = /^(?:(\S+) )?([a-z0-9-]+): /.exec(t);
-  if (m && STAGE_LABELS[m[2]]) return { text, level: "error", failed: { world: m[1] ?? "all", stage: m[2] } };
+  if (m && stageInfo(m[2])) return { text, level: "error", failed: { world: m[1] ?? "all", stage: m[2] } };
   if (WARN.some((r) => r.test(t))) return { text, level: "warning" };
   // Anything else on the error stream: shown as a warning, never counted as a failure.
   return { text, level: "warning" };
