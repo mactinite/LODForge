@@ -378,6 +378,19 @@ fn load_parts(cx: &PackCtx<'_>, models: &BTreeMap<String, PackModel>, load: &dyn
                 part
             };
             let snow = model_snow.filter(|_| matches!(class, lodforge_instances::meshpack::CLASS_SNOW | lodforge_instances::meshpack::CLASS_SNOW_HD | lodforge_instances::meshpack::CLASS_ASH | lodforge_instances::meshpack::CLASS_ASH_HD));
+            // Without its own snow material an HD page is drawn with the engine's HD LOD snow,
+            // which reads vertex alpha as a bias, not as the factor a generated model's alpha
+            // (copied from its full model) is: re-expressed as in the object LOD builder.
+            let hd_engine = snow.is_none() && matches!(class, lodforge_instances::meshpack::CLASS_SNOW_HD | lodforge_instances::meshpack::CLASS_ASH_HD);
+            let part = if hd_engine && lodforge_objlod::tiling::is_generated_model(model) {
+                let mut part = part;
+                let n = part.positions.len();
+                let src = part.colors.take().unwrap_or_else(|| vec![[255u8; 4]; n]);
+                part.colors = Some(src.into_iter().map(|v| [v[0], v[1], v[2], lodforge_objlod::build::hd_snow_alpha(v[3])]).collect());
+                part
+            } else {
+                part
+            };
             parts.push(Part { part, key, class, whiten, snow });
         }
         if !parts.is_empty() {

@@ -817,6 +817,17 @@ impl<'a> ObjectLod<'a> {
                     colors = Some(Cow::Owned(c.iter().map(|v| [scale(v[0], m[0]), scale(v[1], m[1]), scale(v[2], m[2]), if opaque { 255 } else { v[3] }]).collect()));
                 }
             }
+            // A LOD model LODForge generated from a full model keeps the full model's vertex
+            // alpha, which the full model's snow uses as a factor (255: full snow on faces
+            // that point up). The HD snow shader adds (alpha - 0.5) * 2.5 instead, so 255 there
+            // is snow on every face (skyrim-cs-base 2026-12-01: LOD4 mountains white down
+            // their cliffs). Re-expressed in the HD convention, as DynDOLOD's own `_lod_0h`
+            // models store it: equal snow on a face pointing straight up, 255 -> 127.
+            if hd_part && class.is_snow_or_ash() && crate::tiling::is_generated_model(model_l) {
+                let n = part.positions.len();
+                let src = colors.as_deref().map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(vec![[255u8; 4]; n]));
+                colors = Some(Cow::Owned(src.iter().map(|v| [v[0], v[1], v[2], hd_snow_alpha(v[3])]).collect()));
+            }
             let mut material = Material::for_part(part, textures, ctx, row);
             if level > 4 {
                 let has_color = colors.as_ref().is_some_and(|c| c.iter().any(|v| v[0] != 255 || v[1] != 255 || v[2] != 255));
@@ -838,6 +849,13 @@ impl<'a> ObjectLod<'a> {
         };
         Recipe { part: prepared, remap, colors, material, rule, reuv, overshoot, repeat_tiled }
     }
+}
+
+/// The HD snow shader's vertex alpha that gives a face pointing straight up the snow a full
+/// model's alpha `a` gives it: `dot * a` there, `dot + (h - 0.5) * 2.5` here, so
+/// `h = 0.5 - (1 - a) / 2.5` (255 -> 127, DynDOLOD's `_lod_0h` value; 0 -> 25).
+pub fn hd_snow_alpha(a: u8) -> u8 {
+    (127.0 - f32::from(255 - a) * 0.4).round().clamp(0.0, 255.0) as u8
 }
 
 /// `LODFORGE_PAGE_UV_TRACE=1`: print the parts whose UVs land outside their atlas page after the
@@ -1005,6 +1023,14 @@ mod tests {
     use super::*;
     use crate::export::StaticRef;
     use lodforge_nif::{AvObject, Block, LightingShader, Node, ObjectNet, Transform, TriShape};
+
+    #[test]
+    fn hd_snow_alpha_matches_dyndolod_hd_models() {
+        // Full snow on a full model is DynDOLOD's `_lod_0h` value; less stays less.
+        assert_eq!(hd_snow_alpha(255), 127);
+        assert_eq!(hd_snow_alpha(0), 25);
+        assert!(hd_snow_alpha(128) < 127);
+    }
 
     /// A one-triangle model with its shape under a translated node.
     fn model(colors: bool) -> Vec<u8> {
