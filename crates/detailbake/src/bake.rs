@@ -12,7 +12,7 @@ pub struct Baked {
     pub diffuse: Vec<u8>,
     pub normal: Vec<u8>,
     /// PBR full models: BC7 RMAOS (roughness, metallic, AO, specular level; linear) for the
-    /// TruePBR LOD shaders. The albedo is then the full model's own (no PBR_SCALE, no AO: the
+    /// TruePBR LOD shaders. The albedo is then the full model's own (no PBR scale, no AO: the
     /// baked self-occlusion goes into the AO channel, which only darkens indirect light).
     pub rmaos: Option<Vec<u8>>,
     pub width: u32,
@@ -93,7 +93,7 @@ pub fn bake(src: &Source, lod_mesh: &LodMesh, tex: &Textures<'_>, p: &Params, ou
         bail!("too many vertices after unwrapping ({} in {} charts)", uw.verts.len(), uw.charts);
     }
     // With `pbr` (opt-in), a PBR full model gets a PBR bake (albedo as it is, RMAOS beside it)
-    // for the TruePBR LOD shaders; otherwise the vanilla bake (PBR albedo x PBR_SCALE, AO in the
+    // for the TruePBR LOD shaders; otherwise the vanilla bake (PBR albedo x the PBR scale, AO in the
     // albedo).
     let pbr_out = p.pbr && src.is_pbr();
     // Output mesh attributes; the tangent frame in the Bethesda layout.
@@ -222,7 +222,7 @@ pub fn bake(src: &Source, lod_mesh: &LodMesh, tex: &Textures<'_>, p: &Params, ou
         }
         if s.pbr && !pbr_out {
             for c in &mut albedo {
-                *c *= PBR_SCALE;
+                *c *= crate::pbr_scale();
             }
         }
         let mut normal = ns;

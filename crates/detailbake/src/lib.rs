@@ -36,8 +36,10 @@ use lodforge_objlod::mesh::{LodMesh, MeshPart, ShaderSource};
 use rayon::prelude::*;
 
 use lodforge_nif::flags::{ALPHA_BLEND, ALPHA_TEST, SLSF2_VERTEX_COLORS};
-/// DynDOLOD's PBR albedo scale for LOD (`pbr_linear::SCALE` in the CLI).
-pub const PBR_SCALE: f32 = 0.65;
+/// The PBR albedo scale for LOD ([`lodforge_dds::pbr_scale`], a build's `--pbr-scale`).
+pub fn pbr_scale() -> f32 {
+    lodforge_dds::pbr_scale()
+}
 /// Supersamples per texel along each axis.
 const SS: u32 = 2;
 /// Packing grid cell in texels; charts keep one free cell around them (the gutter).
@@ -75,7 +77,7 @@ pub struct Params {
     /// PBR bakes for PBR full models: albedo as it is plus an RMAOS map, for the static pack's
     /// PBR pages (TruePBR LOD shaders). Off by default: measured 2026-10-31 in Community Shaders
     /// 1.9.1, the TruePBR LOD path draws them about 25% brighter than the full rocks, while the
-    /// vanilla bake (PBR albedo x PBR_SCALE, AO in the albedo) matches them.
+    /// vanilla bake (PBR albedo x the PBR scale, AO in the albedo) matches them.
     pub pbr: bool,
 }
 

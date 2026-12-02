@@ -204,6 +204,12 @@ fn entry_textures(t: &[String], whole_set: bool, src: &Sources<'_>) -> Vec<Strin
     out
 }
 
+/// Whether [`entry_textures`] turns this texture set's diffuse into its `...linear.dds` copy.
+fn linear_copy_of(t: &[String], src: &Sources<'_>) -> bool {
+    let Some(d) = t.first().map(|d| texture_path(d)) else { return false };
+    src.usable(t) && src.pbr && is_pbr(&d) && !d.ends_with("linear.dds") && d.strip_suffix(".dds").is_some_and(|s| (src.exists)(&format!("{s}_rmaos.dds")))
+}
+
 fn same_texture(a: &str, b: &str) -> bool {
     texture_path(a) == texture_path(b)
 }
@@ -235,6 +241,7 @@ fn lod_entries(base: Option<&Base>, full: Option<&Arc<Vec<ShapeInfo>>>, model: &
     }
     let Some(shapes) = cache.shapes(src.read, model) else { return out };
     let full_pbr = src.pbr && full.is_some_and(|f| f.iter().any(|s| s.textures.first().is_some_and(|t| is_pbr(t))));
+    let generated = model.to_ascii_lowercase().replace('/', "\\").starts_with("meshes\\lod\\lodforge\\");
     let alt = |name: &str| -> Option<&Vec<String>> {
         let a = base?.alt_textures.iter().find(|a| a.shape.eq_ignore_ascii_case(name))?;
         src.texture_sets.get(&a.txst).filter(|t| src.usable(t))
@@ -266,6 +273,13 @@ fn lod_entries(base: Option<&Base>, full: Option<&Arc<Vec<ShapeInfo>>>, model: &
                 v[0] = p;
                 v
             })
+        } else if generated && linear_copy_of(&s.textures, src) {
+            // A LOD model LODForge generated names the full model's own textures, so the swap
+            // below never sees a difference: its PBR diffuse still goes to the `...linear.dds`
+            // copy, as an installed LOD model's would, or its LOD4 shapes keep the raw albedo
+            // while the stitched LOD8/16 textures take the PBR scale (skyrim-cs-base
+            // 2026-12-01: mountains a step darker behind LOD4).
+            Some(entry_textures(&s.textures, false, src))
         } else {
             let source = full.and_then(|f| f.iter().find(|f| f.name.eq_ignore_ascii_case(&s.name))).map(|f| &f.textures);
             source.filter(|t| !t.is_empty() && !same_texture(&t[0], own) && src.usable(t)).map(|t| entry_textures(t, false, src))

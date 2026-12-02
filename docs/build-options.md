@@ -14,8 +14,9 @@ exposes a subset through its option catalog, `apps/ui/web/src/options.ts`.
   `--dyndolod-config`, `--dyndolod`, `--static-lod`, `--no-plugins`, `--no-occlusion`,
   `--new-token`, `--renumber`, `--no-large-ref-workarounds`, `--windows`, `--work-dir`.
 - **Terrain:** `--no-lod-fill`, `--terrain-mips full|golden|none`, `--terrain-filter hq|xlodgen`,
-  `--lod32 step|golden`, `--terrain-pbr-scale` (0.65..1), `--no-underside`.
-- **Objects / atlas:** `--atlas-max-tile`, `--atlas-full-max-tile` (pow2 64..4096),
+  `--lod32 step|golden`, `--terrain-pbr-scale` (default: `--pbr-scale`), `--no-underside`.
+- **Objects / atlas:** `--pbr-scale` (PBR LOD brightness, default 0.65 as DynDOLOD; 1 keeps the
+  albedo), `--atlas-max-tile`, `--atlas-full-max-tile` (pow2 64..4096),
   `--lod-texture-tone flat|dyndolod`, `--far-lod-match` (0..1), `--keep-far-lod-models`,
   `--lod-models`, `--lod-model-cache`, `--lod-model-min-size` (3 sizes),
   `--level-coverage auto|rules|keep` (auto = keep with `--preset High`: generated LOD8/16 models

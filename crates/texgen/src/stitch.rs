@@ -257,7 +257,7 @@ pub struct StitchParams {
     pub base: u32,
     /// Mip LOD bias of the sampler (fitted to the golden; see the module docs).
     pub bias: f32,
-    /// `StitchPBRScale`.
+    /// `StitchPBRScale` ([`lodforge_dds::pbr_scale`] by default).
     pub pbr_scale: f32,
     /// Apply each rule's brightness and gamma columns (TexGen's behaviour). Off, every tile keeps
     /// its source's tone (the PBR scale still applies), so LOD8/16 textures match the full
@@ -268,7 +268,7 @@ pub struct StitchParams {
 
 impl Default for StitchParams {
     fn default() -> Self {
-        StitchParams { base: 256, bias: -1.25, pbr_scale: 0.65, rule_tone: true }
+        StitchParams { base: 256, bias: -1.25, pbr_scale: lodforge_dds::pbr_scale(), rule_tone: true }
     }
 }
 

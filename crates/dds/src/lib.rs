@@ -9,6 +9,24 @@
 
 use texture2ddecoder as t2d;
 
+/// DynDOLOD's PBR albedo scale for LOD (TexGen's `StitchPBRScale`, its `...linear.dds` copies):
+/// the vanilla LOD shaders show a PBR albedo too bright.
+pub const DEFAULT_PBR_SCALE: f32 = 0.65;
+
+static PBR_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F26_6666); // 0.65
+
+/// The RGB factor every LOD texture made from a PBR albedo gets (linear copies, stitched LOD8/16
+/// textures, atlas tiles, the runtime's bakes, terrain by default). One setting for the whole
+/// process, so the LOD levels stay alike: [`DEFAULT_PBR_SCALE`] unless [`set_pbr_scale`] ran.
+pub fn pbr_scale() -> f32 {
+    f32::from_bits(PBR_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Sets [`pbr_scale`] (a build's `--pbr-scale`), before any texture is made.
+pub fn set_pbr_scale(s: f32) {
+    PBR_SCALE_BITS.store(s.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 pub mod bc1;
 pub mod mips;
 

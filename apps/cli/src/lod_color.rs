@@ -7,14 +7,14 @@
 //!
 //! - full model: its shapes' diffuse textures through their UVs, times the vertex colours where
 //!   the shader's `Vertex_Colors` flag is set (the engine ignores a colour array without it),
-//!   times [`lodforge_detailbake::PBR_SCALE`] for `\pbr\` diffuses (the factor the build's PBR
+//!   times [`lodforge_detailbake::pbr_scale`] for `\pbr\` diffuses (the factor the build's PBR
 //!   copies and bakes use for what a PBR albedo looks like through the LOD shader);
 //! - LOD: its mesh in `StaticMeshes.bin` through the atlas page it is drawn from, times the
 //!   pack's vertex colours (the runtime turns `Vertex_Colors` on for every page).
 //!
 //! Both are means over the surface area, taken in linear light. The ratio LOD / full is of those
 //! means encoded back to stored (sRGB) values, the terms the build's own factors are in (a PBR
-//! diffuse put on a page without `PBR_SCALE` reads x1.54); it says how much brighter (> 1) or
+//! diffuse put on a page without the PBR scale reads x1.54 at 0.65); it says how much brighter (> 1) or
 //! darker the LOD is; `tex` and `vc` split it
 //! into the texture's share and the vertex colours' share. Lighting, snow and the reference's
 //! alternate textures are not part of it (rows with alternate textures are marked).
@@ -120,7 +120,7 @@ impl Mean {
             return;
         }
         let share = area * hits.len() as f64 / W.len() as f64 / hits.len() as f64;
-        let scale = if pbr { lodforge_detailbake::PBR_SCALE } else { 1.0 };
+        let scale = if pbr { lodforge_detailbake::pbr_scale() } else { 1.0 };
         for (t, v) in hits {
             self.shown += share * lum([t[0] * v[0] * scale, t[1] * v[1] * scale, t[2] * v[2] * scale]);
             self.tex += share * lum(t.map(|x| x * scale));

@@ -447,7 +447,7 @@ fn mean_color(p: &Profile, path: &str) -> Option<[f32; 3]> {
         None => {
             // A linear copy this build writes later: its source times the PBR scale.
             let src = path.strip_suffix("linear.dds").map(|s| format!("{s}.dds"))?;
-            scale = crate::pbr_linear::SCALE;
+            scale = crate::pbr_linear::scale();
             p.vfs.read(&src).ok().flatten()?
         }
     };

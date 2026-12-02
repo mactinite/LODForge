@@ -76,7 +76,7 @@ pub struct Report {
     pub snow_pages: usize,
     /// Atlas pages of PBR bakes (with an RMAOS map; drawn through the TruePBR LOD shaders).
     pub pbr_pages: usize,
-    /// Tiles of PBR diffuses on plain pages, scaled by `pbr_linear::SCALE`.
+    /// Tiles of PBR diffuses on plain pages, scaled by `pbr_linear::scale`.
     pub pbr_scaled: usize,
     pub page_bytes: u64,
     pub vertices: usize,
@@ -456,7 +456,7 @@ fn build_pages(cx: &PackCtx<'_>, loaded: &[LoadedModel], sizes: &BTreeMap<(u8, S
         let mut layout = lodforge_objlod::atlas_build::layout(&list, s.page, s.page, &base);
         // A PBR albedo (`textures\pbr\...`) drawn through the plain LOD shader shows brighter than
         // the PBR full model it stands for. The detail bake and the `...linear.dds` copies scale
-        // it (`pbr_linear::SCALE`), but a LOD model that names the PBR diffuse itself (one
+        // it (`pbr_linear::scale`), but a LOD model that names the PBR diffuse itself (one
         // generated from a PBR full model and not baked) put it on the page as stored, half
         // again as bright as its full model (`lodforge lod-color`: dragon mounds, tundra rocks).
         if !pbr {
@@ -464,7 +464,7 @@ fn build_pages(cx: &PackCtx<'_>, loaded: &[LoadedModel], sizes: &BTreeMap<(u8, S
                 let d = lodforge_objlod::tiling::split_key(k).0.split('=').next().unwrap_or("").split(',').next().unwrap_or("").to_ascii_lowercase();
                 if is_raw_pbr_diffuse(&d) {
                     rep.pbr_scaled += 1;
-                    layout.tones.insert(d, [crate::pbr_linear::SCALE; 3]);
+                    layout.tones.insert(d, [crate::pbr_linear::scale(); 3]);
                 }
             }
         }

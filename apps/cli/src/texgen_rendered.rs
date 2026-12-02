@@ -178,8 +178,11 @@ pub struct Rendered {
     pub normal: Vec<u8>,
 }
 
-/// TexGen's `RenderObjects*` lighting: direct 0, ambient 1.0 (unlit albedo), `RenderPBRScale`.
-pub const LIGHT: lodforge_texgen::Light = lodforge_texgen::Light { direct: 0.0, ambient: 1.0, dir: [0.0, -1.0, 0.0], pbr_scale: 0.65, normal_pull: 1.0 };
+/// TexGen's `RenderObjects*` lighting: direct 0, ambient 1.0 (unlit albedo), `RenderPBRScale` (the PBR
+/// scale, [`lodforge_dds::pbr_scale`]).
+pub fn light() -> lodforge_texgen::Light {
+    lodforge_texgen::Light { direct: 0.0, ambient: 1.0, dir: [0.0, -1.0, 0.0], pbr_scale: lodforge_dds::pbr_scale(), normal_pull: 1.0 }
+}
 
 /// Renders every render NIF whose pieces' textures are all in the load order (TexGen leaves out
 /// the Enderal, SMIM and HPP ones here), plus a PBR twin when some piece has a `textures\pbr\`
@@ -252,8 +255,8 @@ pub fn render_all(p: &crate::profile::Profile, gpu: &lodforge_gpu::Gpu, renderer
             let sc = pbr_scene.as_ref().unwrap_or(&scene);
             let tex = lodforge_texgen::load_textures(sc, |t| crate::texgen_billboards::load_texture(gpu, &p.vfs, t));
             let jobs = [
-                lodforge_texgen::Job { scene: sc, textures: &tex, view, light: LIGHT, pass: lodforge_texgen::Pass::Diffuse },
-                lodforge_texgen::Job { scene: sc, textures: &tex, view, light: LIGHT, pass: lodforge_texgen::Pass::Normal },
+                lodforge_texgen::Job { scene: sc, textures: &tex, view, light: light(), pass: lodforge_texgen::Pass::Diffuse },
+                lodforge_texgen::Job { scene: sc, textures: &tex, view, light: light(), pass: lodforge_texgen::Pass::Normal },
             ];
             let mut imgs = renderer.try_render_many(gpu, &jobs).map_err(|e| anyhow::anyhow!("rendering {}: {e}", if pbr { pbr_dest(&path) } else { path.clone() }))?.into_iter();
             let (mut rgba, mut normal) = (imgs.next().unwrap_or_default(), imgs.next().unwrap_or_default());

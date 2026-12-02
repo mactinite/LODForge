@@ -85,11 +85,17 @@ pub struct Args {
     /// the default) or `golden` (the golden xLODGen run: 512 px, gamma 1.0, quality 10).
     #[arg(long, value_enum, default_value = "step")]
     pub lod32: crate::terrain_textures::Lod32,
-    /// Colour scale for PBR landscape albedo in the terrain LOD textures: 0.65 (default,
-    /// DynDOLOD's PBR scale, so terrain LOD matches the darker in-game PBR terrain and the object
-    /// LOD) or 1 (the albedo unchanged, as xLODGen).
-    #[arg(long, default_value_t = crate::terrain_textures::DEFAULT_PBR_SCALE)]
-    pub terrain_pbr_scale: f32,
+    /// Colour scale for every LOD texture made from a PBR albedo: the `...linear.dds` copies,
+    /// the stitched LOD8/16 textures, atlas tiles, rendered LOD textures, the runtime's bakes and
+    /// (unless `--terrain-pbr-scale` says otherwise) the terrain LOD. 0.65 (default) is
+    /// DynDOLOD's hardcoded value; 1 keeps the albedo (skyrim-cs-base 2026-12-01: LOD4 drawing
+    /// the raw albedo looked like the full models, the 0.65 levels behind it darker).
+    #[arg(long, default_value_t = lodforge_dds::DEFAULT_PBR_SCALE)]
+    pub pbr_scale: f32,
+    /// Colour scale for PBR landscape albedo in the terrain LOD textures; default: `--pbr-scale`
+    /// (1 keeps the albedo unchanged, as xLODGen).
+    #[arg(long)]
+    pub terrain_pbr_scale: Option<f32>,
     /// Tone of the stitched object LOD textures (the LOD8/16 mini atlases): `flat` (the default;
     /// every texture keeps its source's brightness, so distant rocks and buildings match the
     /// full textures LOD4 shows) or `dyndolod` (TexGen's rule brightness and gamma columns,
@@ -516,6 +522,8 @@ pub fn run(a: &Args) -> Result<()> {
         println!("{}", describe());
         return Ok(());
     }
+    anyhow::ensure!(a.pbr_scale.is_finite() && a.pbr_scale > 0.0, "--pbr-scale must be above 0");
+    lodforge_dds::set_pbr_scale(a.pbr_scale);
     let total = Instant::now();
     START.get_or_init(Instant::now);
     let timing_path = open_timing_log();
@@ -755,7 +763,7 @@ fn open_build<'a>(a: &'a Args, out: &std::path::Path, work: &std::path::Path) ->
     // Terrain meshes and textures of every worldspace and season run on their own thread from
     // here on; the object stages wait per worldspace for its meshes. The lane reads the same
     // input as every other stage (`prof`: without earlier LOD output).
-    let lane = (!a.no_terrain).then(|| crate::terrain_lane::TerrainLane::start(crate::terrain_lane::LaneArgs { profile: prof.clone(), out: out.clone(), worlds: worlds.clone(), seasons: a.seasons.clone(), mips: a.terrain_mips, filter: a.terrain_filter, lod32: a.lod32, pbr_scale: a.terrain_pbr_scale, json: a.json, lod_fill: !a.no_lod_fill, heightfield: a.rt.on() }));
+    let lane = (!a.no_terrain).then(|| crate::terrain_lane::TerrainLane::start(crate::terrain_lane::LaneArgs { profile: prof.clone(), out: out.clone(), worlds: worlds.clone(), seasons: a.seasons.clone(), mips: a.terrain_mips, filter: a.terrain_filter, lod32: a.lod32, pbr_scale: a.terrain_pbr_scale.unwrap_or(a.pbr_scale), json: a.json, lod_fill: !a.no_lod_fill, heightfield: a.rt.on() }));
     Ok(Ctx { a, prof, p, out, work, before, worlds, scan, lane, occ_lane: None, cfg: None, resources_mod: String::new(), linear: Default::default(), linear_done: Default::default(), results: Vec::new(), tree_exclude: Default::default(), undersides: Default::default(), mini_rows: Vec::new(), tree_billboards: Vec::new(), rt: RuntimeState::default() })
 }
 

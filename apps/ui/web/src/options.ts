@@ -147,10 +147,11 @@ export const OPTIONS: Option[] = [
     { value: "golden", label: "As xLODGen", explain: "The mip count xLODGen writes." },
     { value: "none", label: "None", explain: "Top level only." },
   ] },
-  { key: "terrainPbrScale", flag: "--terrain-pbr-scale", kind: "number", default: 0.65, min: 0.65, max: 1, step: 0.05, group: "terrain", expert: true, label: "PBR landscape brightness", explain: "Colour scale for PBR landscape albedo in terrain LOD.", format: (n) => n.toFixed(2) },
+  { key: "terrainPbrScale", flag: "--terrain-pbr-scale", kind: "number", default: 0.65, min: 0.5, max: 1.2, step: 0.05, group: "terrain", expert: true, label: "PBR landscape brightness", explain: "Colour scale for PBR landscape albedo in terrain LOD. Left at 0.65, terrain follows the PBR LOD brightness option.", format: (n) => n.toFixed(2) },
   { key: "lodFill", flag: "--no-lod-fill", negate: true, kind: "bool", default: true, group: "terrain", expert: true, label: "Fill cells without LAND", explain: "Fill cells without landscape from the shipped terrain LOD instead of leaving them flat." },
   { key: "underside", flag: "--no-underside", negate: true, kind: "bool", default: true, group: "terrain", expert: true, label: "Terrain underside", explain: "DynDOLOD's terrain underside mesh that hides gaps under the terrain LOD." },
   // Textures
+  { key: "pbrScale", flag: "--pbr-scale", kind: "number", default: 0.65, min: 0.5, max: 1.2, step: 0.05, group: "textures", label: "PBR LOD brightness", explain: "Colour scale for LOD textures made from PBR albedo (object LOD at every level, and terrain unless set there). 0.65 is DynDOLOD's value; 1 keeps the albedo, as the full models show it.", format: (n) => n.toFixed(2) },
   { key: "materials", flag: "--materials", kind: "choice", default: "pbr", group: "textures", label: "Materials", explain: "Which texture variants LOD uses.", choices: [
     { value: "pbr", label: "PBR (Community Shaders)", explain: "pbr_lod texture twins and PBR texture sets from textures\\pbr\\." },
     { value: "standard", label: "Standard", explain: "Plain textures for non-PBR lists (ENB complex material, parallax or vanilla)." },

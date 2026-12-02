@@ -337,7 +337,7 @@ pub fn run(p: &Profile, out: &Path, full_of: &FullModels, write: WriteOptions, p
     // so their snow gets the PBR albedo scale and no snow flag, baked or not; PBR bakes (opt-in)
     // sit on PBR pages, which draw it through the PBR path.
     let dim = |sn: &mut lodforge_instances::statics::Snow| {
-        sn.color = sn.color.map(|c| c * lodforge_detailbake::PBR_SCALE);
+        sn.color = sn.color.map(|c| c * lodforge_detailbake::pbr_scale());
         sn.flags &= !1;
     };
     let mut pbr_cache: HashMap<String, bool> = HashMap::new();

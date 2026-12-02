@@ -16,8 +16,10 @@ use anyhow::{Context, Result};
 use lodforge_archive::Vfs;
 use lodforge_gpu::Gpu;
 
-/// RGB factor of an opaque texel: DynDOLOD's hardcoded PBR scale (TexGen's `StitchPBRScale`).
-pub const SCALE: f32 = 0.65;
+/// RGB factor of an opaque texel: the PBR scale ([`lodforge_dds::pbr_scale`]; DynDOLOD hardcodes 0.65).
+pub fn scale() -> f32 {
+    lodforge_dds::pbr_scale()
+}
 
 fn logistic(x: f32, center: f32, width: f32) -> f32 {
     1.0 / (1.0 + (-(x - center) / width).exp())
@@ -27,7 +29,7 @@ fn logistic(x: f32, center: f32, width: f32) -> f32 {
 pub fn texel(p: [u8; 4], has_pbr: bool) -> [u8; 4] {
     let a = f32::from(p[3]);
     let weight = (1.1 * a / 255.0).max(logistic(a, 83.0, 7.0)).min(1.0);
-    let scale = if has_pbr { SCALE } else { 1.0 };
+    let scale = if has_pbr { scale() } else { 1.0 };
     let c = |v: u8| (f32::from(v) * scale * weight).round().clamp(0.0, 255.0) as u8;
     [
         c(p[0]),
@@ -42,7 +44,7 @@ pub fn texel(p: [u8; 4], has_pbr: bool) -> [u8; 4] {
 /// opaque. Darkening by that alpha (as [`texel`] does) printed the height map onto the LOD as
 /// black blotches (Vanaheimr's coastbeach01 on the Solitude coast rocks).
 pub fn landscape_texel(p: [u8; 4], has_pbr: bool) -> [u8; 4] {
-    let scale = if has_pbr { SCALE } else { 1.0 };
+    let scale = if has_pbr { scale() } else { 1.0 };
     let c = |v: u8| (f32::from(v) * scale).round().clamp(0.0, 255.0) as u8;
     [c(p[0]), c(p[1]), c(p[2]), 255]
 }
