@@ -1337,7 +1337,12 @@ fn far_lod_models_stage(cx: &mut Ctx<'_>, w: &mut WorldObjects) -> Vec<String> {
 fn grass_stage(cx: &mut Ctx<'_>, w: &mut WorldObjects) -> Result<()> {
     let Some(c) = cx.cfg.as_ref() else { return Ok(()) };
     let ws = &cx.scan.loaded()[w.index];
-    let g = crate::dyndolod_build::prepare_grass(&cx.p, c, &cx.prof, ws, &cx.work, &cx.out)?;
+    let Some(g) = crate::dyndolod_build::prepare_grass(&cx.p, c, &cx.prof, ws, &cx.work, &cx.out)? else {
+        if !cx.a.json {
+            println!("  grass: no NGIO grass cache files for {}, no grass LOD", ws.editor_id);
+        }
+        return Ok(());
+    };
     if !cx.a.json {
         println!("  grass placements: {} cache files ({} with form ids fixed for this load order)", g.cached, g.remapped);
     }

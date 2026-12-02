@@ -1481,7 +1481,7 @@ pub fn grass_billboard_views(files: &[String]) -> Vec<String> {
 /// (NGIO cache files hard-linked; cells without one get no grass) and renders the grass billboards into
 /// `out` with the grass map next to them in the work folder. With complex grass the FlatTextures
 /// lines use DynDOLOD's complex grass template ([`complex_grass_flat`]).
-pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs, world: &Worldspace, work: &Path, out: &Path) -> Result<GrassInputs> {
+pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs, world: &Worldspace, work: &Path, out: &Path) -> Result<Option<GrassInputs>> {
     let w = &world.editor_id;
     let dir = work.join("grass").join(w);
     if dir.exists() {
@@ -1494,6 +1494,11 @@ pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs
     let (mut cached, mut remapped) = (0, 0);
     let current: HashMap<(String, u32), u32> = src.gras.iter().map(|g| ((lodforge_grass::cgid::strip_meshes(&g.model).to_ascii_lowercase(), object_id(g.form_id)), g.form_id)).collect();
     let files: Vec<(String, PathBuf)> = p.vfs.list_prefix(&prefix).into_iter().filter_map(|rel| Some((rel.strip_prefix("grass\\")?.to_string(), p.vfs.loose_path(&rel)?.to_path_buf()))).collect();
+    // A worldspace NGIO never precached (or one without grass) has no billboards to render: no
+    // grass LOD, not a failed stage (skyrim-cs-base 2026-12-01: 39 such worldspaces failed).
+    if files.is_empty() {
+        return Ok(None);
+    }
     // Cache files that do not parse (cut short when the precache crashed): linked as they are,
     // and reported, since their cells get no grass.
     let unparsed = std::sync::atomic::AtomicUsize::new(0);
@@ -1548,7 +1553,7 @@ pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs
         let flat = bb.join("grass_flat.txt");
         std::fs::write(&flat, complex_grass_flat(c, &std::fs::read_to_string(&flat).unwrap_or_default()))?;
     }
-    Ok(GrassInputs { dir, map: bb.join("grass_map.txt"), flat: bb.join("grass_flat.txt"), cached, remapped, files })
+    Ok(Some(GrassInputs { dir, map: bb.join("grass_map.txt"), flat: bb.join("grass_flat.txt"), cached, remapped, files }))
 }
 
 /// Rewrites the GRAS form ids of a `.cgid` for the current load order. NGIO stores load-order
