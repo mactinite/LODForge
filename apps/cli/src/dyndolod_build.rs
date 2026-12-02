@@ -1547,6 +1547,12 @@ pub fn prepare_grass(p: &Profile, c: &Config, prof: &crate::profile::ProfileArgs
     let bb_data = bb.join("Data");
     let args = crate::texgen_billboards::GrassArgs { profile: prof.clone(), grass: dir.clone(), world: w.clone(), out: bb_data.clone(), all_types: false, hd: complex_grass(p) };
     crate::texgen_billboards::run_grass(&args)?;
+    // No billboard for any cached grass type (ccKRTSSE001QNWorld: only rock and water grass,
+    // which TexGen makes none for): nothing to place, so no grass LOD.
+    if !bb_data.exists() {
+        eprintln!("warning: {w}: none of the cached grass types has a TexGen billboard, no grass LOD");
+        return Ok(None);
+    }
     copy_tree(&bb_data, out)?;
     let files = relative_files(&bb_data);
     if complex_grass(p) {
@@ -1765,6 +1771,10 @@ pub fn write_grass_lod1(p: &Profile, prof: &crate::profile::ProfileArgs, world: 
     let bb_data = bb.join("Data");
     let args = crate::texgen_billboards::GrassArgs { profile: prof.clone(), grass: dir, world: world.editor_id.clone(), out: bb_data.clone(), all_types: false, hd: false };
     crate::texgen_billboards::run_grass(&args)?;
+    // No used grass type has a billboard: nothing to write.
+    if !bb_data.exists() {
+        return Ok((0, 0));
+    }
     copy_tree(&bb_data, out)?;
     // Grass map: `MODELSTEM_FORMID8.DDS<TAB>billboard`.
     let map = std::fs::read_to_string(bb.join("grass_map.txt")).unwrap_or_default();

@@ -503,6 +503,8 @@ pub fn run_grass_with(p: &crate::profile::Profile, a: &GrassArgs) -> Result<()> 
         made += 1;
     }
     let parent = a.out.parent().unwrap_or(&a.out).to_path_buf();
+    // Nothing rendered (every type left out) creates no folder under it.
+    std::fs::create_dir_all(&parent)?;
     std::fs::write(parent.join("grass_map.txt"), map)?;
     std::fs::write(parent.join("grass_flat.txt"), flat)?;
     println!("grass types left out by TexGen's rule: {skipped}; placements kept: {kept_placements} of {placements}");
