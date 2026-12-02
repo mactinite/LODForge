@@ -139,7 +139,8 @@ pub const LEVELS: [LevelParams; 3] = [
 /// (`keep_glow`). 10: the root is written as the BSFadeNode it was meant to be, a mesh beyond
 /// 65,535 vertices or triangles goes on in a further shape instead of losing triangles, equal
 /// largest parts are told apart by id, and triangles with a non-finite vertex are left out.
-pub const GENERATOR_VERSION: u32 = 10;
+/// 11: refraction shapes (heat haze, distortion) are left out.
+pub const GENERATOR_VERSION: u32 = 11;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {

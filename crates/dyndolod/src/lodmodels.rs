@@ -20,6 +20,10 @@ pub struct LodIndex {
     fallback: Option<Box<LodIndex>>,
     /// Generic models outside the fallback ([`LodIndex::with_generic_paths`]).
     generic_extra: HashSet<String>,
+    /// [`prefer_generated`]: DynDOLOD's own discovery (without generated models) and the
+    /// generated models alone; [`lod_set_with`] takes the discovery's choice per level and a
+    /// generated model only where that choice is generic.
+    split: Option<Box<(LodIndex, LodIndex)>>,
 }
 
 impl LodIndex {
@@ -39,7 +43,7 @@ impl LodIndex {
                 by_name.insert(name.to_string(), p.to_string());
             }
         }
-        LodIndex { by_name, fallback: None, generic_extra: HashSet::new() }
+        LodIndex { by_name, ..Default::default() }
     }
 
     /// This index with `fallback` behind it: name lookups ([`LodIndex::get`]) try this index
@@ -52,7 +56,7 @@ impl LodIndex {
 
     /// This index without its fallback.
     pub fn without_fallback(&self) -> LodIndex {
-        LodIndex { by_name: self.by_name.clone(), fallback: None, generic_extra: HashSet::new() }
+        LodIndex { by_name: self.by_name.clone(), ..Default::default() }
     }
 
     /// The fallback index, if any.
@@ -85,6 +89,11 @@ impl LodIndex {
         self
     }
 
+    /// The paths this index picked (one per file name), without the fallback's.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.by_name.values().map(String::as_str)
+    }
+
     pub fn len(&self) -> usize {
         self.by_name.len()
     }
@@ -97,6 +106,32 @@ impl LodIndex {
     pub fn any_with_prefix(&self, prefix: &str) -> bool {
         self.by_name.keys().any(|k| k.starts_with(prefix)) || self.fallback.as_ref().is_some_and(|f| f.any_with_prefix(prefix))
     }
+}
+
+/// The `--lod-models` index: generic LOD models (`generic`: base game, DynDOLOD Resources) behind
+/// the others as a fallback, so generated models (below `generated_dir`) replace them.
+///
+/// Only the models `plain` (DynDOLOD's own discovery over all `paths`) picks take part, plus the
+/// generated ones. A mod's same-named model in a folder of its own
+/// (`meshes\ec\expeditions\ss\lod\demmountains\mountaincliff04_lod_0l.nif`, made for its own
+/// worldspace) loses to `meshes\lod\mountains\...` there (a later folder replaces an earlier one)
+/// and must not win just because that generic winner moved to the fallback (skyrim-cs-base
+/// 2026-12-01: Tamriel's mountains drew Saints and Seducers' amber rock and King of the
+/// Murkmire's limestone at every level).
+///
+/// Per level the same holds for names: where DynDOLOD's lookup picks a generic snow variant
+/// (`mountaincliffsm01_lod_0h.nif`, DynDOLOD Resources) over a mod's plain-named file it also
+/// finds (`mountaincliffsm01_lod_0.nif`, Saints and Seducers only), the level is generic, and so
+/// generated or kept generic, never the mod's file ([`lod_set_with`]).
+pub fn prefer_generated(paths: &[String], folders: &[String], ignore: &[String], misnamed: &HashSet<String>, generated_dir: &str, mut generic: impl FnMut(&str) -> bool) -> LodIndex {
+    let (generated, installed): (Vec<&str>, Vec<&str>) = paths.iter().map(String::as_str).partition(|m| m.starts_with(generated_dir));
+    let discovery = LodIndex::scan(installed.iter().copied(), folders, ignore, misnamed);
+    let generated = LodIndex::scan(generated.into_iter(), folders, ignore, misnamed);
+    let (fallback, mut own): (Vec<&str>, Vec<&str>) = discovery.paths().partition(|m| generic(m));
+    own.extend(generated.paths());
+    let mut index = LodIndex::scan(own.into_iter(), folders, ignore, misnamed).with_fallback(LodIndex::scan(fallback.into_iter(), folders, ignore, misnamed));
+    index.split = Some(Box::new((discovery, generated)));
+    index
 }
 
 /// Snow variant of a base (from its directional material).
@@ -152,6 +187,19 @@ pub fn lod_set(index: &LodIndex, stem: &str, crc: Option<u32>, snow: [Snow; 4], 
 /// [`lod_set`]; `allow_plain = false` only accepts `<stem>_<crc>` models (a full model that a
 /// replacer mod changed, see [`MeshCrcTable`]).
 pub fn lod_set_with(index: &LodIndex, stem: &str, crc: Option<u32>, snow: [Snow; 4], passthru_first: bool, allow_plain: bool) -> [Option<String>; 4] {
+    if let Some((discovery, generated)) = index.split.as_deref() {
+        let chosen = lod_set_own(discovery, stem, crc, snow, passthru_first, allow_plain);
+        let made = lod_set_own(generated, stem, crc, snow, passthru_first, allow_plain);
+        let mut levels: [Option<String>; 4] = Default::default();
+        for (k, l) in levels.iter_mut().enumerate() {
+            *l = match (&chosen[k], &made[k]) {
+                (Some(c), Some(m)) if index.is_generic(c) => Some(m.clone()),
+                (None, Some(m)) => Some(m.clone()),
+                (c, _) => c.clone(),
+            };
+        }
+        return levels;
+    }
     let mut levels = lod_set_own(index, stem, crc, snow, passthru_first, allow_plain);
     if let Some(fb) = index.fallback()
         && levels.iter().any(Option::is_none)
@@ -318,6 +366,47 @@ mod tests {
         assert_eq!(n(&lod_set(&i, "farm", None, [Snow::None; 4], false)), ["farm_lod.nif", "farm_lod.nif", "farm_lod.nif", ""]);
         assert_eq!(n(&lod_set(&i, "mc", None, [Snow::Light; 4], false)), ["mc_lod_0l.nif", "mc_lod_1.nif", "mc_lod_2.nif", ""]);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// `--lod-models`: a mod's same-named LOD model in its own folder, which DynDOLOD's discovery
+    /// passes over for `meshes\lod\...`, stays out; generated models still replace the generic
+    /// ones, and a mod model that wins discovery keeps winning.
+    #[test]
+    fn prefer_generated_keeps_discovery_winners() {
+        let paths: Vec<String> = [
+            r"meshes\ec\expeditions\ss\lod\demmountains\mountaincliff04_lod_0l.nif",
+            r"meshes\argonia\lod\mountains\mountaincliff04_lod_1.nif",
+            r"meshes\lod\mountains\mountaincliff04_lod_0l.nif",
+            r"meshes\lod\mountains\mountaincliff04_lod_1.nif",
+            r"meshes\lod\mountains\rock01_lod_0.nif",
+            r"meshes\lod\lodforge\landscape\rocks\rock01_lod_0.nif",
+            r"meshes\lod\riften\riftenhouse_lod_0.nif",
+            // Only the mod has the plain name; the generic set has the snow variants.
+            r"meshes\ec\expeditions\ss\lod\manmountains\mountaincliffsm01_lod_0.nif",
+            r"meshes\lod\mountains\mountaincliffsm01_lod_0h.nif",
+            r"meshes\lod\mountains\mountaincliffsm01_lod_1.nif",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let folders: Vec<String> = vec!["meshes".into(), r"meshes\lod".into()];
+        let generic = |m: &str| m.starts_with(r"meshes\lod\mountains\");
+        let i = prefer_generated(&paths, &folders, &[], &Default::default(), r"meshes\lod\lodforge\", generic);
+        // Generic winners sit in the fallback, the mods' same-named copies are gone.
+        assert_eq!(i.get_own("mountaincliff04_lod_0l.nif"), None);
+        assert_eq!(i.get("mountaincliff04_lod_0l.nif"), Some(r"meshes\lod\mountains\mountaincliff04_lod_0l.nif"));
+        let set = |stem: &str, snow: Snow| lod_set(&i, stem, None, [snow; 4], false).map(|l| l.unwrap_or_default());
+        assert_eq!(set("mountaincliff04", Snow::Light)[..2], [r"meshes\lod\mountains\mountaincliff04_lod_0l.nif", r"meshes\lod\mountains\mountaincliff04_lod_1.nif"]);
+        // A generated model beats the generic one; a mod's winning model stays.
+        assert_eq!(set("rock01", Snow::None)[0], r"meshes\lod\lodforge\landscape\rocks\rock01_lod_0.nif");
+        assert_eq!(set("riftenhouse", Snow::None)[0], r"meshes\lod\riften\riftenhouse_lod_0.nif");
+        // Heavy snow: discovery picks the generic `_lod_0h`, not the mod's `_lod_0`, so the level
+        // is generic (generated where the planner makes one). Without snow the plain name is
+        // discovery's own pick, and the mod's.
+        let heavy = set("mountaincliffsm01", Snow::Heavy);
+        assert_eq!(heavy[..2], [r"meshes\lod\mountains\mountaincliffsm01_lod_0h.nif", r"meshes\lod\mountains\mountaincliffsm01_lod_1.nif"]);
+        assert!(i.is_generic(&heavy[0]));
+        assert_eq!(set("mountaincliffsm01", Snow::None)[0], r"meshes\ec\expeditions\ss\lod\manmountains\mountaincliffsm01_lod_0.nif");
     }
 
     /// The fallback fills only levels the index leaves empty: a generated `_lod_0` keeps level 0

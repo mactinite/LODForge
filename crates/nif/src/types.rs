@@ -139,6 +139,11 @@ pub mod flags {
     pub const SLSF1_VERTEX_ALPHA: u32 = 1 << 3;
     pub const SLSF1_ENVIRONMENT_MAPPING: u32 = 1 << 7;
     pub const SLSF1_PARALLAX: u32 = 1 << 11;
+    /// Screen-space distortion (heat haze over forges and fires, the Eye of Magnus barrier): the
+    /// shape bends what is behind it and shows none of its own textures; its normal map
+    /// (`textures\effects\vaportilenormal_n.dds`) drives the distortion.
+    pub const SLSF1_REFRACTION: u32 = 1 << 15;
+    pub const SLSF1_FIRE_REFRACTION: u32 = 1 << 16;
     pub const SLSF1_EYE_ENVIRONMENT_MAPPING: u32 = 1 << 17;
     pub const SLSF1_OWN_EMIT: u32 = 1 << 22;
     pub const SLSF1_DECAL: u32 = 1 << 26;

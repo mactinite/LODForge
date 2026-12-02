@@ -488,8 +488,9 @@ fn lod_index(p: &Profile, ini: &Ini, dir: &Path, prefer_generated: bool) -> (Lod
         .map(|b| lodforge_dyndolod::ini::decode(&b).lines().map(|l| l.trim().to_ascii_lowercase()).filter(|l| !l.is_empty() && !l.starts_with("//")).collect())
         .unwrap_or_default();
     let meshes = p.vfs.list_prefix("meshes\\");
+    let seen = meshes.len();
     if !prefer_generated {
-        return (LodIndex::scan(meshes.iter().map(String::as_str), &folders, &ignore, &misnamed), meshes.len());
+        return (LodIndex::scan(meshes.iter().map(String::as_str), &folders, &ignore, &misnamed), seen);
     }
     // Per mod folder: whether it is DynDOLOD Resources.
     let mut resources: HashMap<PathBuf, bool> = HashMap::new();
@@ -498,14 +499,14 @@ fn lod_index(p: &Profile, ini: &Ini, dir: &Path, prefer_generated: bool) -> (Lod
         Some(lodforge_archive::vfs::Origin::Loose(path)) => mod_root(path, m).is_some_and(|root| *resources.entry(root.to_path_buf()).or_insert_with(|| is_dyndolod_resources(root))),
         None => false,
     };
-    let (fallback, own): (Vec<&String>, Vec<&String>) = meshes.iter().partition(|m| m.contains("_lod") && generic(m));
     // Generic LOD models discovery does not index but a base's MNAM names (`farmhouse01_hlod.nif`).
-    let unindexed: Vec<String> = own.iter().filter(|m| !m.contains("_lod") && m.rsplit('\\').next().is_some_and(|n| n.contains("lod")) && generic(m)).map(|m| m.to_string()).collect();
-    let index = LodIndex::scan(own.iter().map(|m| m.as_str()), &folders, &ignore, &misnamed)
-        .with_fallback(LodIndex::scan(fallback.iter().map(|m| m.as_str()), &folders, &ignore, &misnamed))
-        .with_generic_paths(unindexed.into_iter());
-    (index, meshes.len())
+    let unindexed: Vec<String> = meshes.iter().filter(|m| !m.contains("_lod") && m.rsplit('\\').next().is_some_and(|n| n.contains("lod")) && generic(m)).map(|m| m.to_string()).collect();
+    let index = lodforge_dyndolod::lodmodels::prefer_generated(&meshes, &folders, &ignore, &misnamed, GENERATED_LOD_DIR, generic).with_generic_paths(unindexed.into_iter());
+    (index, seen)
 }
+
+/// Where `--lod-models` writes its generated LOD models (Data-relative, lower case).
+pub const GENERATED_LOD_DIR: &str = r"meshes\lod\lodforge\";
 
 /// The folder a loose file `rel` (Data-relative) was found in: `path` minus `rel`.
 fn mod_root<'a>(path: &'a Path, rel: &str) -> Option<&'a Path> {

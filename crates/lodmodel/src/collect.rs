@@ -27,7 +27,7 @@ pub(crate) fn normalize(v: [f32; 3]) -> [f32; 3] {
     if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { v }
 }
 
-use lodforge_nif::flags::{ALPHA_BLEND, ALPHA_TEST, AV_HIDDEN, SLSF1_DECAL, SLSF1_DYNAMIC_DECAL, SLSF2_GLOW_MAP};
+use lodforge_nif::flags::{ALPHA_BLEND, ALPHA_TEST, AV_HIDDEN, SLSF1_DECAL, SLSF1_DYNAMIC_DECAL, SLSF1_FIRE_REFRACTION, SLSF1_REFRACTION, SLSF2_GLOW_MAP};
 
 /// BSLightingShaderProperty shader type of glow shaders.
 pub(crate) const SHADER_TYPE_GLOW: u32 = 2;
@@ -59,7 +59,10 @@ pub(crate) fn add_shape(nif: &Nif, s: &TriShape, parent: &Xf, own: bool, pose: O
         return false;
     }
     let Some(Block::LightingShader(sh)) = s.shader_property.and_then(|r| nif.blocks.get(r as usize)) else { return false };
-    if sh.flags1 & (SLSF1_DECAL | SLSF1_DYNAMIC_DECAL) != 0 {
+    // Refraction shapes are invisible distortion in the full model; kept, they drew as solid
+    // surfaces with their distortion normal map on the diffuse atlas page (skyrim-cs-base
+    // 2026-12-01: forges, campfires, beehives, the Eye of Magnus barrier).
+    if sh.flags1 & (SLSF1_DECAL | SLSF1_DYNAMIC_DECAL | SLSF1_REFRACTION | SLSF1_FIRE_REFRACTION) != 0 {
         return false;
     }
     let alpha = match s.alpha_property.and_then(|r| nif.blocks.get(r as usize)) {

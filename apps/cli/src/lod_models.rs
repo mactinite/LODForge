@@ -175,7 +175,6 @@ pub fn plan(p: &Profile, c: &Config, worlds: &[&Worldspace], policy: &Policy) ->
     // Per full model: the levels any of its bases needs.
     #[allow(clippy::type_complexity)]
     let mut by_model: BTreeMap<String, (HashSet<u8>, [f32; 3], usize, Vec<String>, usize)> = BTreeMap::new();
-    let own_index = c.prefer_generated_lod.then(|| c.index.without_fallback());
     crate::dyndolod_build::with_resolver(p, c, |r| {
         for (id, (refs, scale, open)) in &used {
             let Some(b) = c.bases.get(id) else { continue };
@@ -199,12 +198,15 @@ pub fn plan(p: &Profile, c: &Config, worlds: &[&Worldspace], policy: &Policy) ->
             // as files rather than through the index): counted as installed, they left a base
             // with generic models at the levels its MNAM names and generated ones at the rest
             // (farmhouses: DynDOLOD Resources' model at LOD4 and LOD8, a generated one at LOD16).
-            let lod = match &own_index {
-                Some(own) => {
-                    let exists = |path: &str| (r.exists)(path) && !c.index.is_generic(path);
-                    lodforge_dyndolod::assign::Resolver { index: own, exists: &exists, ..*r }.resolve(b)
-                }
-                None => r.resolve(b),
+            // A level counts as installed only where discovery's own choice is not generic: a mod's
+            // same-named model that discovery passes over does not count.
+            let lod = if c.prefer_generated_lod {
+                let exists = |path: &str| (r.exists)(path) && !c.index.is_generic(path);
+                let mut lod = lodforge_dyndolod::assign::Resolver { exists: &exists, ..*r }.resolve(b);
+                lod.levels = lod.levels.map(|l| l.filter(|p| !c.index.is_generic(p)));
+                lod
+            } else {
+                r.resolve(b)
             };
             let had = match c.index.fallback().filter(|_| c.prefer_generated_lod) {
                 Some(fb) => lodforge_dyndolod::assign::Resolver { index: fb, ..*r }.resolve(b).levels.map(|l| l.is_some()),
