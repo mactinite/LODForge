@@ -38,6 +38,8 @@ param(
     # Default, WIN, SPR, SUM, AUT; comma-separated works too (pwsh -File passes "WIN,SPR" as one string).
     [string[]] $Season = @('Default'),
     [string] $SeasonsMod = 'Seasons of Skyrim SKSE',
+    # po3_SeasonsOfSkyrim.ini the game reads (default: the copy in overwrite; pass the mod's copy when a mod ships it).
+    [string] $SeasonsIni,
     [int] $MaxLaunches = 40,
     [int] $TimeoutHours = 6,
     [switch] $CloseGameWhenDone,
@@ -60,7 +62,7 @@ $modlist = Join-Path $Instance "profiles\$Mo2Profile\modlist.txt"
 $grassDir = Join-Path $Instance 'overwrite\Grass'
 $mo2Log = Join-Path $Instance 'logs\mo_interface.log'
 $ngioLog = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games\Skyrim Special Edition\SKSE\NGIO-NG.log'
-$sosIni = Join-Path $Instance 'overwrite\SKSE\Plugins\po3_SeasonsOfSkyrim.ini'
+$sosIni = if ($SeasonsIni) { $SeasonsIni } else { Join-Path $Instance 'overwrite\SKSE\Plugins\po3_SeasonsOfSkyrim.ini' }
 $mo2Ini = Join-Path $Instance 'ModOrganizer.ini'
 $seasonType = @{ WIN = 1; SPR = 2; SUM = 3; AUT = 4 }
 

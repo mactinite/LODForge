@@ -444,6 +444,23 @@ impl<'a> ObjectLod<'a> {
                 if row.is_some() {
                     atlased += 1;
                 }
+                if let Some(t) = trace_model()
+                    && model_l.contains(t)
+                {
+                    eprintln!(
+                        "model-trace	level {}	{}	{model_l}	part {pi} {}	{}	{} tris ({} as loaded)	reuv {} overshoot {} repeat_tiled {}	rows {:?}",
+                        q.level,
+                        r.ref_id,
+                        part.name,
+                        textures[0],
+                        part.triangles.len(),
+                        mesh.parts[pi].triangles.len(),
+                        recipe.reuv,
+                        recipe.overshoot,
+                        recipe.repeat_tiled,
+                        remap.map(|m| m.rows.iter().map(|r| (r.key.clone(), r.scale)).collect::<Vec<_>>())
+                    );
+                }
                 vc_white += usize::from(whiten);
                 let source: &MeshPart = part;
                 let colors: Option<&[[u8; 4]]> = match &recipe.colors {
@@ -856,6 +873,12 @@ impl<'a> ObjectLod<'a> {
 /// `h = 0.5 - (1 - a) / 2.5` (255 -> 127, DynDOLOD's `_lod_0h` value; 0 -> 25).
 pub fn hd_snow_alpha(a: u8) -> u8 {
     (127.0 - f32::from(255 - a) * 0.4).round().clamp(0.0, 255.0) as u8
+}
+
+/// `LODFORGE_TRACE_MODEL=<substring>`: one line per part of the matching LOD models as they are appended.
+fn trace_model() -> Option<&'static str> {
+    static ON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var("LODFORGE_TRACE_MODEL").ok().map(|v| v.to_ascii_lowercase())).as_deref()
 }
 
 /// `LODFORGE_PAGE_UV_TRACE=1`: print the parts whose UVs land outside their atlas page after the
