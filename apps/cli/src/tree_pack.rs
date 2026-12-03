@@ -579,6 +579,8 @@ pub fn make(p: &Profile, out: &Path, models: &BTreeMap<String, PackModel>, s: &S
     let mut pack = MeshPack { common: Common { world: String::new(), season: String::new(), generator: crate::instances::generator(), plugins: Vec::new(), params: format!("tile_cap={}\npage={}\nalpha_threshold={ALPHA_THRESHOLD}", s.tile_cap, s.page), token: crate::instances::build_token() }, ..Default::default() };
     let entry = build_pages(&cx, &loaded, &sizes, &mut pack, &mut rep)?;
     let mesh_of = build_meshes(loaded, &entry, &mut pack, &mut rep);
+    // Equal vertices of a mesh become one (the source shapes repeat them along seams and shape borders).
+    pack.weld()?;
     rep.meshes = pack.meshes.len();
     rep.vertices = pack.vertices.len();
     rep.triangles = pack.meshes.iter().map(|m| m.triangles as usize).sum();

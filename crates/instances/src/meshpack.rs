@@ -122,6 +122,48 @@ impl MeshPack {
         self.meshes.iter().position(|m| m.model.eq_ignore_ascii_case(model)).map(|i| i as u32)
     }
 
+    /// Merges vertices of a mesh that are equal in every attribute and drops the ones no index uses.
+    /// Each mesh keeps one contiguous vertex range, now ordered by first use along its clusters;
+    /// clusters, their order and every triangle stay as they were. Returns the vertices removed.
+    pub fn weld(&mut self) -> Result<usize> {
+        let before = self.vertices.len();
+        let mut out: Vec<Vertex> = Vec::with_capacity(before);
+        let mut map: std::collections::HashMap<([u32; 3], u32, u32, [u16; 2], [u8; 4]), u32> = std::collections::HashMap::new();
+        let mut remap: Vec<u32> = Vec::new();
+        for mi in 0..self.meshes.len() {
+            let (fv, vc) = (self.meshes[mi].first_vertex, self.meshes[mi].vertex_count);
+            let first = out.len() as u32;
+            map.clear();
+            remap.clear();
+            remap.resize(vc as usize, u32::MAX);
+            let (c0, c1) = (self.meshes[mi].first_cluster as usize, (self.meshes[mi].first_cluster + self.meshes[mi].cluster_count) as usize);
+            for ci in c0..c1 {
+                let i0 = self.clusters[ci].first_index as usize;
+                for slot in i0..i0 + 3 * CLUSTER_TRIANGLES {
+                    let old = self.indices[slot];
+                    if old < fv || old - fv >= vc {
+                        return Err(Error::Invalid("a cluster index is outside its mesh's vertices"));
+                    }
+                    let local = (old - fv) as usize;
+                    if remap[local] == u32::MAX {
+                        let v = self.vertices[old as usize];
+                        let key = (v.pos.map(f32::to_bits), v.normal, v.tangent, v.uv, v.color);
+                        remap[local] = *map.entry(key).or_insert_with(|| {
+                            out.push(v);
+                            out.len() as u32 - 1
+                        });
+                    }
+                    self.indices[slot] = remap[local];
+                }
+                self.clusters[ci].first_vertex = first;
+            }
+            self.meshes[mi].first_vertex = first;
+            self.meshes[mi].vertex_count = out.len() as u32 - first;
+        }
+        self.vertices = out;
+        Ok(before - self.vertices.len())
+    }
+
     /// GPU bytes of the three buffers.
     pub fn buffer_bytes(&self) -> usize {
         self.vertices.len() * VERTEX_SIZE + self.indices.len() * 4 + self.clusters.len() * CLUSTER_SIZE
@@ -385,6 +427,24 @@ mod tests {
 
     fn v(x: f32, y: f32, z: f32) -> Vertex {
         Vertex { pos: [x, y, z], normal: pack_unit([0.0, 0.0, 1.0], 0), tangent: pack_unit([1.0, 0.0, 0.0], 1), uv: [100, 65535], color: [255, 128, 0, 255] }
+    }
+
+    #[test]
+    fn weld_merges_equal_vertices() {
+        let mut pack = MeshPack::default();
+        // Two triangles sharing an edge, given as six separate vertices, plus one unused vertex.
+        let q = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [9.0, 9.0, 9.0]];
+        let vertices: Vec<Vertex> = q.iter().map(|p| v(p[0], p[1], p[2])).collect();
+        pack.add_mesh(MeshInput { model: "a.nif".into(), vertices: vertices.clone(), triangles: vec![([0, 1, 2], 0), ([3, 4, 5], 0)] });
+        pack.add_mesh(MeshInput { model: "b.nif".into(), vertices, triangles: vec![([0, 1, 2], 0), ([3, 4, 5], 0)] });
+        let pos = |p: &MeshPack| -> Vec<[f32; 3]> { p.indices.iter().map(|&i| p.vertices[i as usize].pos).collect() };
+        let before = pos(&pack);
+        assert_eq!(pack.weld().unwrap(), 6);
+        assert_eq!(pack.vertices.len(), 8);
+        assert_eq!(pos(&pack), before);
+        assert_eq!((pack.meshes[1].first_vertex, pack.meshes[1].vertex_count), (4, 4));
+        assert_eq!(pack.clusters[1].first_vertex, 4);
+        assert!(pack.indices[192..].iter().all(|&i| (4..8).contains(&i)));
     }
 
     #[test]
