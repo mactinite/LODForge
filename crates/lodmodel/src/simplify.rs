@@ -92,14 +92,16 @@ pub(crate) fn simplify(meshes: &[Mesh], p: &LevelParams) -> (Vec<Vec<u32>>, Vec<
     let mut moved = positions.clone();
     let mut out: Vec<u32> = Vec::new();
     let mut rep = Simplified { error: 0.0, error_limit: p.max_error, fill: 0.0, loss: 0.0, shade: 0.0 };
-    for g in &groups {
+    // One group's passes, from the error limit `start`; `uncapped` leaves the triangle cap out (a
+    // rerun for the cover check, whose smaller limit the cap pass would undo).
+    let run = |g: &Group, start: f32, uncapped_run: bool, moved: &mut Vec<[f32; 3]>| -> Option<GroupResult> {
         let source = g.indices.len() / 3;
         if source == 0 {
-            continue;
+            return None;
         }
         // A part of its own keeps at least a few triangles; the rest keeps the level's floor.
         let (floor, min_goal) = if g.part.is_some() { (4usize, 4usize) } else { (p.min_triangles, p.min_triangles) };
-        let mut cap = if g.keep { source } else { ((source as f32 * p.max_ratio).ceil() as usize).max(floor) };
+        let mut cap = if g.keep || uncapped_run { source } else { ((source as f32 * p.max_ratio).ceil() as usize).max(floor) };
         let box_in = extent_of(&positions, &g.indices);
         let frames = check.then(|| Frames::new(&positions, &g.indices, p.max_error / 16.0));
         let source_masks = frames.as_ref().map(|f| f.masks(&positions, &g.indices));
@@ -109,7 +111,7 @@ pub(crate) fn simplify(meshes: &[Mesh], p: &LevelParams) -> (Vec<Vec<u32>>, Vec<
             _ => 0.0,
         };
         let mut goal = min_goal.min(source);
-        let mut max_error = if g.keep { p.min_error } else { p.max_error };
+        let mut max_error = if g.keep { p.min_error } else { start };
         let mut err = 0.0f32;
         let mut cov;
         let mut lit;
@@ -149,12 +151,12 @@ pub(crate) fn simplify(meshes: &[Mesh], p: &LevelParams) -> (Vec<Vec<u32>>, Vec<
             let before: Vec<(u32, [f32; 3])> = got.iter().map(|&v| (v, moved[v as usize])).collect();
             // The fit keeps itself only where it brings the surface closer to the source; it
             // must also not merge what the silhouette check keeps apart.
-            if fit_outward(&positions, &g.indices, &got, &extent, p.max_error, &mut moved) {
+            if fit_outward(&positions, &g.indices, &got, &extent, p.max_error, moved) {
                 let fitted = match (&frames, &source_masks) {
-                    (Some(f), Some(s)) => coverage(s, &f.masks(&moved, &got)),
+                    (Some(f), Some(s)) => coverage(s, &f.masks(moved, &got)),
                     _ => cov,
                 };
-                let fitted_lit = shading(&moved, &got);
+                let fitted_lit = shading(moved, &got);
                 if fitted.0 > p.fill_tol.max(cov.0) || fitted_lit > p.shade_tol.max(lit) {
                     for (v, q) in before {
                         moved[v as usize] = q;
@@ -168,12 +170,49 @@ pub(crate) fn simplify(meshes: &[Mesh], p: &LevelParams) -> (Vec<Vec<u32>>, Vec<
         if dbg {
             eprintln!("  group {:?}: {source} -> {} triangles, error {err:.1} (limit {max_error}), fill {:.2} loss {:.2} shade {lit:.3}", g.part, got.len() / 3, cov.0, cov.1);
         }
-        rep.shade = rep.shade.max(lit);
-        rep.error =rep.error.max(err);
-        rep.error_limit = rep.error_limit.min(max_error);
-        rep.fill = rep.fill.max(cov.0);
-        rep.loss = rep.loss.max(cov.1);
-        out.extend(got);
+        Some(GroupResult { indices: got, error: err, limit: max_error, cov, lit })
+    };
+    let mut results: Vec<Option<GroupResult>> = groups.iter().map(|g| run(g, p.max_error, false, &mut moved)).collect();
+    // The cover check on the whole model: a group whose result no longer covers what it covered
+    // (the back of a surface shows where the group's front did) is redone with half its error
+    // limit and no triangle cap, down to `min_error`.
+    if p.cover_tol < 1.0 {
+        let all: Vec<u32> = groups.iter().flat_map(|g| g.indices.iter().copied()).collect();
+        let frames = Frames::new(&positions, &all, p.max_error / 16.0);
+        let lists: Vec<&[u32]> = groups.iter().map(|g| &g.indices[..]).collect();
+        let source = frames.facing(&positions, &lists);
+        let inside = inside(&source, p.max_error);
+        loop {
+            let got: Vec<&[u32]> = results.iter().map(|r| r.as_ref().map_or(&[][..], |r| &r.indices[..])).collect();
+            let open = see_through(&source, &inside, &frames.facing(&moved, &got), groups.len());
+            let mut again = false;
+            for (k, g) in groups.iter().enumerate() {
+                let Some(limit) = results[k].as_ref().map(|r| r.limit) else { continue };
+                let (bad, shown) = open[k];
+                if g.keep || limit <= p.min_error || bad < COVER_MIN_TEXELS || (bad as f32) < p.cover_tol * shown as f32 {
+                    continue;
+                }
+                if dbg {
+                    eprintln!("  group {:?}: {bad} of {shown} texels it covered show a back face at limit {limit}", g.part);
+                }
+                for &v in &g.indices {
+                    moved[v as usize] = positions[v as usize];
+                }
+                results[k] = run(g, (limit * 0.5).max(p.min_error), true, &mut moved);
+                again = true;
+            }
+            if !again {
+                break;
+            }
+        }
+    }
+    for r in results.into_iter().flatten() {
+        rep.shade = rep.shade.max(r.lit);
+        rep.error = rep.error.max(r.error);
+        rep.error_limit = rep.error_limit.min(r.limit);
+        rep.fill = rep.fill.max(r.cov.0);
+        rep.loss = rep.loss.max(r.cov.1);
+        out.extend(r.indices);
     }
     let mut per: Vec<Vec<u32>> = vec![Vec::new(); meshes.len()];
     for t in out.chunks_exact(3) {
@@ -189,6 +228,18 @@ pub(crate) fn simplify(meshes: &[Mesh], p: &LevelParams) -> (Vec<Vec<u32>>, Vec<
     (per, per_pos, rep)
 }
 
+
+/// Fewer texels than this showing a back face are not a hole (a texel at a moved outline).
+pub(crate) const COVER_MIN_TEXELS: u32 = 12;
+
+/// One group's simplified triangles and what its passes measured.
+struct GroupResult {
+    indices: Vec<u32>,
+    error: f32,
+    limit: f32,
+    cov: (f32, f32),
+    lit: f32,
+}
 
 /// What [`simplify`] reports besides the triangles.
 pub(crate) struct Simplified {

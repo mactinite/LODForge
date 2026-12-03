@@ -2722,6 +2722,7 @@ version = "0.1.0"
 dependencies = [
  "lodforge-nif",
  "meshopt",
+ "png 0.17.16",
 ]
 
 [[package]]

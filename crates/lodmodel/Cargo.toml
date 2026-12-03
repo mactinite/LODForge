@@ -8,3 +8,6 @@ rust-version.workspace = true
 [dependencies]
 lodforge-nif.workspace = true
 meshopt = "0.7"
+
+[dev-dependencies]
+png.workspace = true

@@ -48,6 +48,7 @@
 //! while collecting, so a gate a reference flags open by default gets an open LOD model.
 
 mod collect;
+mod cover;
 mod fit;
 mod parts;
 mod shade;
@@ -58,6 +59,7 @@ mod write;
 pub use collect::{MAX_SANE_UV, repair_uvs};
 
 use collect::*;
+use cover::*;
 use fit::*;
 use parts::*;
 use silhouette::*;
@@ -111,6 +113,10 @@ pub struct LevelParams {
     /// `min_error`. Each pane is a part of its own and far below the size limit, so without
     /// this a house loses every lit window.
     pub keep_glow: bool,
+    /// Cover tolerance ([`cover`]): the share of the texels a group showed from its front that
+    /// may show the back of a surface in the result (a seam it covered now open) before the group
+    /// is redone with a smaller error limit; 1 or more turns the check off.
+    pub cover_tol: f32,
 }
 
 /// Defaults for model levels 0, 1, 2 (object LOD 4, 8, 16). LOD4 starts around 5 cells away
@@ -121,9 +127,9 @@ pub struct LevelParams {
 /// smallest error limit (`mountainpeak01.nif` 391 -> 3,150 triangles) for detail that does not
 /// show at that distance.
 pub const LEVELS: [LevelParams; 3] = [
-    LevelParams { max_error: 32.0, max_ratio: 0.3, min_triangles: 12, normal_weight: 0.5, uv_weight: 0.05, permissive: true, fill_tol: 0.2, loss_tol: 0.03, min_error: 4.0, fit_outward: true, shade_tol: 0.15, checked_cap: true, keep_glow: true },
-    LevelParams { max_error: 56.0, max_ratio: 0.15, min_triangles: 8, normal_weight: 0.25, uv_weight: 0.02, permissive: true, fill_tol: 0.25, loss_tol: 0.06, min_error: 8.0, fit_outward: true, shade_tol: 0.15, checked_cap: true, keep_glow: true },
-    LevelParams { max_error: 140.0, max_ratio: 0.08, min_triangles: 4, normal_weight: 0.1, uv_weight: 0.01, permissive: true, fill_tol: 0.4, loss_tol: 0.10, min_error: 20.0, fit_outward: true, shade_tol: f32::INFINITY, checked_cap: true, keep_glow: true },
+    LevelParams { max_error: 32.0, max_ratio: 0.3, min_triangles: 12, normal_weight: 0.5, uv_weight: 0.05, permissive: true, fill_tol: 0.2, loss_tol: 0.03, min_error: 4.0, fit_outward: true, shade_tol: 0.15, checked_cap: true, keep_glow: true, cover_tol: 0.002 },
+    LevelParams { max_error: 56.0, max_ratio: 0.15, min_triangles: 8, normal_weight: 0.25, uv_weight: 0.02, permissive: true, fill_tol: 0.25, loss_tol: 0.06, min_error: 8.0, fit_outward: true, shade_tol: 0.15, checked_cap: true, keep_glow: true, cover_tol: 0.002 },
+    LevelParams { max_error: 140.0, max_ratio: 0.08, min_triangles: 4, normal_weight: 0.1, uv_weight: 0.01, permissive: true, fill_tol: 0.4, loss_tol: 0.10, min_error: 20.0, fit_outward: true, shade_tol: f32::INFINITY, checked_cap: true, keep_glow: true, cover_tol: 0.004 },
 ];
 
 /// Bumped whenever generation changes the output for the same input (cache key). 2: broken
@@ -139,8 +145,8 @@ pub const LEVELS: [LevelParams; 3] = [
 /// (`keep_glow`). 10: the root is written as the BSFadeNode it was meant to be, a mesh beyond
 /// 65,535 vertices or triangles goes on in a further shape instead of losing triangles, equal
 /// largest parts are told apart by id, and triangles with a non-finite vertex are left out.
-/// 11: refraction shapes (heat haze, distortion) are left out.
-pub const GENERATOR_VERSION: u32 = 11;
+/// 11: refraction shapes (heat haze, distortion) are left out. 12: the cover check ([`cover`]).
+pub const GENERATOR_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
@@ -375,9 +381,11 @@ mod tests {
             }
             sum / src.positions.len() as f32
         };
-        let no_fit = LevelParams { fit_outward: false, ..LEVELS[0] };
+        // Without the cover check: it lowers the error limit of both to where little is cut off.
+        let fit = LevelParams { cover_tol: 1.0, ..LEVELS[0] };
+        let no_fit = LevelParams { fit_outward: false, ..fit };
         let (a, _) = generate_nif(&nif, &no_fit, "t").unwrap();
-        let (b, st) = generate_nif(&nif, &LEVELS[0], "t").unwrap();
+        let (b, st) = generate_nif(&nif, &fit, "t").unwrap();
         let (oa, ob) = (outside(&a), outside(&b));
         assert!(ob < 0.6 * oa, "outside without fit {oa:.2}, with fit {ob:.2} ({st:?})");
     }
