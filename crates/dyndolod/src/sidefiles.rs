@@ -131,7 +131,7 @@ impl Sources<'_> {
 /// read, whether its format has an alpha channel ([`has_alpha`]: the file is read once, not once
 /// per reference).
 #[derive(Default)]
-pub struct ModelCache(Mutex<HashMap<String, Option<Arc<Vec<ShapeInfo>>>>>, Mutex<HashMap<String, bool>>);
+pub struct ModelCache(Mutex<HashMap<String, Option<Arc<Vec<ShapeInfo>>>>>, Mutex<HashMap<String, bool>>, Mutex<HashMap<String, bool>>);
 
 impl ModelCache {
     pub fn shapes(&self, read: &(dyn Fn(&str) -> Option<Vec<u8>> + Sync), model: &str) -> Option<Arc<Vec<ShapeInfo>>> {
@@ -142,6 +142,23 @@ impl ModelCache {
         let s = read(&key).and_then(|b| lodforge_nif::parse(&b).ok()).map(|n| Arc::new(walk_shapes(&n)));
         self.0.lock().unwrap().insert(key, s.clone());
         s
+    }
+
+    /// Notes one use of a `...linear.dds` copy: `alpha` when the shape drawing it has an
+    /// `NiAlphaProperty` (or is not known, as for a full model's MODS entry).
+    fn linear_use(&self, name: &str, alpha: bool) {
+        if name.ends_with("linear.dds") {
+            *self.2.lock().unwrap().entry(name.to_string()).or_insert(false) |= alpha;
+        }
+    }
+
+    /// The `...linear.dds` copies that only shapes without an `NiAlphaProperty` draw. Nothing
+    /// reads their alpha as opacity, and the diffuse alpha of such a texture is often something
+    /// else (the Dainty Sload's `shipwoodside01`: below 128 on 55% of the texels), so the copy
+    /// must be opaque and only scaled: darkened by that alpha, the hull's LOD was a black lattice
+    /// (skyrim-cs-base 2026-12-03).
+    pub fn opaque_linear(&self) -> std::collections::BTreeSet<String> {
+        self.2.lock().unwrap().iter().filter(|(_, alpha)| !**alpha).map(|(n, _)| n.clone()).collect()
     }
 }
 
@@ -285,6 +302,7 @@ fn lod_entries(base: Option<&Base>, full: Option<&Arc<Vec<ShapeInfo>>>, model: &
             source.filter(|t| !t.is_empty() && !same_texture(&t[0], own) && src.usable(t)).map(|t| entry_textures(t, false, src))
         };
         if let Some(t) = tex {
+            cache.linear_use(&t[0], s.alpha);
             out.push((s.index, s.name.clone(), t));
         }
     }
@@ -386,7 +404,11 @@ pub fn alt_textures_line(ref_lines: &[&RefLine], base: Option<&Base>, cache: &Mo
         .unwrap_or_default()
         .iter()
         .rev()
-        .filter_map(|a| src.texture_sets.get(&a.txst).filter(|t| src.usable(t)).map(|t| entry(a.index, &a.shape, &entry_textures(t, true, src))))
+        .filter_map(|a| {
+            let t = entry_textures(src.texture_sets.get(&a.txst).filter(|t| src.usable(t))?, true, src);
+            cache.linear_use(&t[0], true);
+            Some(entry(a.index, &a.shape, &t))
+        })
         .collect();
     let lods = models.iter().flat_map(|m| lod_entries(base, full.as_ref(), m, false, cache, src)).map(|(i, n, t)| entry(i, &n, &t));
     // The same key may come twice with different textures (full and LOD model); LODGen uses the

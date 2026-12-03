@@ -81,6 +81,12 @@ struct KeyInfo {
     glow: String,
     alpha: Option<u8>,
     usable: bool,
+    /// Some shape using the key alpha-tests. A full texture no shape tests is drawn opaque:
+    /// its alpha is then not opacity (the Dainty Sload's `shipwoodside01` keeps a height map
+    /// there, and on the alpha page the hull's LOD was cut into a lattice; skyrim-cs-base
+    /// 2026-12-03). LOD textures stay on the alpha page by their content: installed LOD models
+    /// rely on the LOD shader's own alpha test without a `NiAlphaProperty`.
+    tested: bool,
     /// A repeat tile (`lodforge_objlod::tiling`): the texture `ru x rv` times in one tile.
     repeats: Option<(u32, u32)>,
 }
@@ -183,31 +189,41 @@ where
 
 /// Records one shape's use of `key`: a new key gets its entry, a known one only its flags.
 fn add_key(keys: &mut BTreeMap<String, KeyInfo>, repeat_max: &mut BTreeMap<String, (KeyInfo, (u32, u32))>, key: &str, parts: &KeyParts, sh: &Shape) {
+    let tested = sh.alpha.is_some_and(|(flags, _)| flags & 0x200 != 0);
     // Generated models with repeating UVs: a repeat tile (glow shapes keep theirs).
     if let Some(r) = sh.repeats.filter(|_| parts.glow.is_empty()) {
         if r == (1, 1) {
             // Inside one repeat once shifted: the ordinary tile.
             match keys.get_mut(key) {
-                Some(e) => e.usable = true,
+                Some(e) => {
+                    e.usable = true;
+                    e.tested |= tested;
+                }
                 None => {
-                    keys.insert(key.to_string(), KeyInfo { diffuse: parts.diffuse.clone(), glow: String::new(), alpha: parts.alpha, usable: true, repeats: None });
+                    keys.insert(key.to_string(), KeyInfo { diffuse: parts.diffuse.clone(), glow: String::new(), alpha: parts.alpha, usable: true, tested, repeats: None });
                 }
             }
         } else {
             // One repeat tile per texture, holding the most repeats any shape needs.
             match repeat_max.get_mut(key) {
-                Some(e) => e.1 = (e.1.0.max(r.0), e.1.1.max(r.1)),
+                Some(e) => {
+                    e.1 = (e.1.0.max(r.0), e.1.1.max(r.1));
+                    e.0.tested |= tested;
+                }
                 None => {
-                    repeat_max.insert(key.to_string(), (KeyInfo { diffuse: parts.diffuse.clone(), glow: String::new(), alpha: parts.alpha, usable: true, repeats: None }, (r.0.max(1), r.1.max(1))));
+                    repeat_max.insert(key.to_string(), (KeyInfo { diffuse: parts.diffuse.clone(), glow: String::new(), alpha: parts.alpha, usable: true, tested, repeats: None }, (r.0.max(1), r.1.max(1))));
                 }
             }
         }
         return;
     }
     match keys.get_mut(key) {
-        Some(e) => e.usable |= sh.fits,
+        Some(e) => {
+            e.usable |= sh.fits;
+            e.tested |= tested;
+        }
         None => {
-            keys.insert(key.to_string(), KeyInfo { diffuse: parts.diffuse.clone(), glow: parts.glow.clone(), alpha: parts.alpha, usable: sh.fits, repeats: None });
+            keys.insert(key.to_string(), KeyInfo { diffuse: parts.diffuse.clone(), glow: parts.glow.clone(), alpha: parts.alpha, usable: sh.fits, tested, repeats: None });
         }
     }
 }
@@ -269,7 +285,7 @@ pub fn plan(p: &Profile, exports: &WorldExport, input: &PlanInput<'_>) -> (Atlas
         }
         if let Some(dest) = mini_sources.get(&k.diffuse) {
             let stem = dest.trim_end_matches(".dds");
-            chained.entry(format!("{dest},{stem}_n.dds")).or_insert(KeyInfo { diffuse: dest.clone(), glow: String::new(), alpha: None, usable: true, repeats: None });
+            chained.entry(format!("{dest},{stem}_n.dds")).or_insert(KeyInfo { diffuse: dest.clone(), glow: String::new(), alpha: None, usable: true, tested: true, repeats: None });
         }
     }
     keys.extend(chained);
@@ -318,7 +334,7 @@ pub fn plan(p: &Profile, exports: &WorldExport, input: &PlanInput<'_>) -> (Atlas
         };
         if !k.glow.is_empty() {
             glow.push((key.clone(), tw, th));
-        } else if settings.separate_alpha() && (transparent || k.alpha.is_some()) {
+        } else if settings.separate_alpha() && (k.alpha.is_some() || (transparent && (k.tested || is_lod_texture(&k.diffuse)))) {
             alpha.push((key.clone(), tw, th));
         } else {
             main.push((key.clone(), tw, th));
@@ -507,17 +523,22 @@ mod tests {
                             None => sh.textures.to_vec(),
                         };
                         let Some((key, parts)) = shape_key(&textures, sh.glow_map, sh.alpha) else { continue };
+                        let tested = sh.alpha.is_some_and(|(flags, _)| flags & 0x200 != 0);
                         if let Some(r) = sh.repeats.filter(|_| parts.glow.is_empty()) {
                             if r == (1, 1) {
-                                keys.entry(key).or_insert(KeyInfo { diffuse: parts.diffuse, glow: String::new(), alpha: parts.alpha, usable: false, repeats: None }).usable = true;
+                                let e = keys.entry(key).or_insert(KeyInfo { diffuse: parts.diffuse, glow: String::new(), alpha: parts.alpha, usable: false, tested: false, repeats: None });
+                                e.usable = true;
+                                e.tested |= tested;
                             } else {
-                                let e = repeat_max.entry(key).or_insert((KeyInfo { diffuse: parts.diffuse, glow: String::new(), alpha: parts.alpha, usable: true, repeats: None }, (1, 1)));
+                                let e = repeat_max.entry(key).or_insert((KeyInfo { diffuse: parts.diffuse, glow: String::new(), alpha: parts.alpha, usable: true, tested: false, repeats: None }, (1, 1)));
                                 e.1 = (e.1.0.max(r.0), e.1.1.max(r.1));
+                                e.0.tested |= tested;
                             }
                             continue;
                         }
-                        let e = keys.entry(key).or_insert(KeyInfo { diffuse: parts.diffuse, glow: parts.glow, alpha: parts.alpha, usable: false, repeats: None });
+                        let e = keys.entry(key).or_insert(KeyInfo { diffuse: parts.diffuse, glow: parts.glow, alpha: parts.alpha, usable: false, tested: false, repeats: None });
                         e.usable |= sh.fits;
+                        e.tested |= tested;
                     }
                 }
             }

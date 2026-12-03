@@ -58,7 +58,9 @@ pub fn is_landscape(stem: &str) -> bool {
 /// Missing or invalid requested sources are errors, not successful partial output.
 #[cfg(test)]
 pub fn write(vfs: &Vfs, gpu: &Gpu, names: &BTreeSet<String>, out: &Path) -> Result<usize> {
-    let (written, failed) = write_each(vfs, gpu, names, out);
+    let opaque = BTreeSet::new();
+    let opaque = &opaque;
+    let (written, failed) = write_each(vfs, gpu, names, opaque, out);
     failures(&failed)?;
     Ok(written.len())
 }
@@ -71,13 +73,14 @@ pub fn failures(failed: &[(String, String)]) -> Result<()> {
     }
 }
 
-/// [`write`] texture by texture: one that cannot be made does not stop the others. Returns the
+/// [`write`] texture by texture: one that cannot be made does not stop the others. `opaque`: the
+/// copies no shape with an alpha property draws, written as [`landscape_texel`] does. Returns the
 /// names written and, for the rest, (name, error).
-pub fn write_each(vfs: &Vfs, gpu: &Gpu, names: &BTreeSet<String>, out: &Path) -> (BTreeSet<String>, Vec<(String, String)>) {
+pub fn write_each(vfs: &Vfs, gpu: &Gpu, names: &BTreeSet<String>, opaque: &BTreeSet<String>, out: &Path) -> (BTreeSet<String>, Vec<(String, String)>) {
     let mut written = BTreeSet::new();
     let mut failed = Vec::new();
     for name in names {
-        match write_one(vfs, gpu, name, out) {
+        match write_one(vfs, gpu, name, opaque.contains(name), out) {
             Ok(()) => {
                 written.insert(name.clone());
             }
@@ -87,7 +90,7 @@ pub fn write_each(vfs: &Vfs, gpu: &Gpu, names: &BTreeSet<String>, out: &Path) ->
     (written, failed)
 }
 
-fn write_one(vfs: &Vfs, gpu: &Gpu, name: &str, out: &Path) -> Result<()> {
+fn write_one(vfs: &Vfs, gpu: &Gpu, name: &str, opaque: bool, out: &Path) -> Result<()> {
     {
         let stem = name
             .strip_suffix("linear.dds")
@@ -104,7 +107,7 @@ fn write_one(vfs: &Vfs, gpu: &Gpu, name: &str, out: &Path) -> Result<()> {
         let level = u32::from(info.mips().len() > 1);
         let img = lodforge_dds::decode(&bytes, &info, level)
             .with_context(|| format!("decoding {src} for {name}"))?;
-        let landscape = is_landscape(stem);
+        let landscape = opaque || is_landscape(stem);
         let rgba: Vec<u8> = img
             .rgba
             .chunks_exact(4)

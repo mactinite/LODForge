@@ -730,6 +730,8 @@ pub struct WorldExport {
     /// Child worldspace references copied into this worldspace that got object LOD, with the model
     /// of their DynDOLOD.esm base copy.
     pub child_copies: Vec<(lodforge_dyndolod::childworld::ChildCopy, String)>,
+    /// `...linear.dds` copies drawn only by shapes without an alpha property (written opaque).
+    pub linear_opaque: std::collections::BTreeSet<String>,
 }
 
 /// The part of a reference line that decides its LOD meshes (the model columns).
@@ -767,7 +769,7 @@ pub fn export_world(p: &Profile, c: &Config, r: &Resolver<'_>, world: &Worldspac
     let tilt: f64 = c.num("TreeLODMaxTilt", DEFAULT_TREE_MAX_TILT);
     let sw = header.south_west;
     let mut default_lines: HashMap<u32, String> = HashMap::new();
-    let mut out = WorldExport { seasons: Vec::new(), dynamic: Vec::new(), seasonal_dynamic: Vec::new(), child_copies: Vec::new(), lod_refs: Vec::new(), lod_bases: HashSet::new() };
+    let mut out = WorldExport { seasons: Vec::new(), dynamic: Vec::new(), seasonal_dynamic: Vec::new(), child_copies: Vec::new(), lod_refs: Vec::new(), lod_bases: HashSet::new(), linear_opaque: Default::default() };
     let ignore_plugins = lodforge_dyndolod::childworld::ModWorldIgnore::read(&c.dir).plugins_for(&world.editor_id);
     for season in std::iter::once(None).chain(seasons.iter().copied().map(Some)) {
         let season_swaps: HashMap<u32, u32> = match season {
@@ -1018,6 +1020,7 @@ pub fn add_side_files(p: &Profile, c: &Config, exports: &mut WorldExport) -> Vec
         (s.vc, s.alt_textures) = side_texts(p, c, &cache, &s.lines);
         requests.push(lodforge_dyndolod::sidefiles::mini_atlas_requests(&s.lines, &cache, &src));
     }
+    exports.linear_opaque = cache.opaque_linear();
     requests
 }
 

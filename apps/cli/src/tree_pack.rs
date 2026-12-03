@@ -391,6 +391,9 @@ fn load_parts(cx: &PackCtx<'_>, models: &BTreeMap<String, PackModel>, load: &dyn
             } else {
                 part
             };
+            if std::env::var("LODFORGE_PACK_TRACE").is_ok_and(|q| !q.is_empty() && model.to_ascii_lowercase().contains(&q.to_ascii_lowercase())) {
+                eprintln!("  pack part: {model} [{}] key {key} class {class} alpha {:?} tris {}", part.name, part.alpha, part.triangles.len());
+            }
             parts.push(Part { part, key, class, whiten, snow });
         }
         if !parts.is_empty() {

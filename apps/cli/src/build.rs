@@ -685,6 +685,8 @@ struct Ctx<'a> {
     /// PBR linear textures named by the AltTextures, and those already written.
     linear: std::collections::BTreeSet<String>,
     linear_done: std::collections::BTreeSet<String>,
+    /// Of those, the ones no shape with an alpha property draws: written opaque.
+    linear_opaque: std::collections::BTreeSet<String>,
     /// Per worldspace with an object LOD export, in build order.
     results: Vec<WorldResult>,
     /// Per worldspace, the references tree LOD leaves out (object or dynamic LOD has them).
@@ -764,7 +766,7 @@ fn open_build<'a>(a: &'a Args, out: &std::path::Path, work: &std::path::Path) ->
     // here on; the object stages wait per worldspace for its meshes. The lane reads the same
     // input as every other stage (`prof`: without earlier LOD output).
     let lane = (!a.no_terrain).then(|| crate::terrain_lane::TerrainLane::start(crate::terrain_lane::LaneArgs { profile: prof.clone(), out: out.clone(), worlds: worlds.clone(), seasons: a.seasons.clone(), mips: a.terrain_mips, filter: a.terrain_filter, lod32: a.lod32, pbr_scale: a.terrain_pbr_scale.unwrap_or(a.pbr_scale), json: a.json, lod_fill: !a.no_lod_fill, heightfield: a.rt.on() }));
-    Ok(Ctx { a, prof, p, out, work, before, worlds, scan, lane, occ_lane: None, cfg: None, resources_mod: String::new(), linear: Default::default(), linear_done: Default::default(), results: Vec::new(), tree_exclude: Default::default(), undersides: Default::default(), mini_rows: Vec::new(), tree_billboards: Vec::new(), rt: RuntimeState::default() })
+    Ok(Ctx { a, prof, p, out, work, before, worlds, scan, lane, occ_lane: None, cfg: None, resources_mod: String::new(), linear: Default::default(), linear_done: Default::default(), linear_opaque: Default::default(), results: Vec::new(), tree_exclude: Default::default(), undersides: Default::default(), mini_rows: Vec::new(), tree_billboards: Vec::new(), rt: RuntimeState::default() })
 }
 
 /// The stages before the worldspaces: TexGen, DynDOLOD's configuration (with the generated LOD
@@ -1100,7 +1102,7 @@ fn object_stages(cx: &mut Ctx<'_>, st: &mut Stages, world: &str, impostor_dir: &
         let mut tried = false;
         st.stage(scope, stage::PBR_LINEAR, None, || {
             let gpu = lodforge_gpu::Gpu::shared()?;
-            let (written, not_written) = crate::pbr_linear::write_each(&cx.p.vfs, &gpu, &cx.linear, &cx.out);
+            let (written, not_written) = crate::pbr_linear::write_each(&cx.p.vfs, &gpu, &cx.linear, &cx.linear_opaque, &cx.out);
             tried = true;
             if !a.json {
                 println!("  {} of {} PBR linear textures written", written.len(), cx.linear.len());
@@ -1237,6 +1239,7 @@ fn export_stage(cx: &mut Ctx<'_>, world: &str, w: &mut WorldObjects) -> Result<(
     }
     let requests = crate::dyndolod_build::add_side_files(p, c, &mut we);
     cx.linear.extend(we.seasons.iter().flat_map(|s| crate::pbr_linear::names_in(&s.alt_textures)));
+    cx.linear_opaque.extend(we.linear_opaque.iter().cloned());
     if !cx.mini_rows.is_empty() {
         let dyndolod = dyndolod_dir(a);
         let has_row: std::collections::HashSet<String> = cx.mini_rows.iter().map(|r| r.source.to_lowercase()).collect();
@@ -1535,7 +1538,7 @@ fn plugins_stage(cx: &mut Ctx<'_>, st: &mut Stages) {
             if a.materials.pbr() && !used.is_empty() {
                 let written = (|| -> Result<usize> {
                     let gpu = lodforge_gpu::Gpu::shared()?;
-                    let (written, not_written) = crate::pbr_linear::write_each(&cx.p.vfs, &gpu, &used, &cx.out);
+                    let (written, not_written) = crate::pbr_linear::write_each(&cx.p.vfs, &gpu, &used, &cx.linear_opaque, &cx.out);
                     for (_, e) in not_written.iter().take(10) {
                         eprintln!("  plugins: linear textures: {e}");
                     }
