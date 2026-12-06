@@ -10,7 +10,7 @@ fn main() {
     let cell = std::env::var("SHOT_CELL").ok().and_then(|v| v.parse().ok()).unwrap_or(420usize);
     let cull = std::env::var("SHOT_CULL").is_ok();
     let zmin: Option<f32> = std::env::var("SHOT_ZMIN").ok().and_then(|v| v.parse().ok());
-    let mut views: [([f32; 3], [f32; 3]); 4] = [([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), ([0.7071, -0.7071, 0.0], [0.3, 0.3, 0.9])];
+    let mut views: [([f32; 3], [f32; 3]); 4] = [([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), ([std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2, 0.0], [0.3, 0.3, 0.9])];
     if let Some(v) = std::env::var("SHOT_VIEW").ok().map(|v| v.split(',').filter_map(|x| x.parse::<f32>().ok()).collect::<Vec<_>>()).filter(|v| v.len() == 6) {
         views[0] = ([v[0], v[1], v[2]], [v[3], v[4], v[5]]);
     }
