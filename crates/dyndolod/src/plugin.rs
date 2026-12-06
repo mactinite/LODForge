@@ -224,6 +224,17 @@ impl Rec {
         &self.sig == b"REFR" && self.fields.iter().all(|(s, _)| PLAIN.contains(&s) || schema(&self.sig, s).is_some())
     }
 
+    /// Whether writing this record would make a plugin that does not load as a master
+    /// ([`lodforge_esp::LoadedPlugin::loads_as_master`]) a master of the plugin holding it: the
+    /// record overrides, or refers to, a form such a plugin defines. DynDOLOD.esm may hold no
+    /// such record; it goes into DynDOLOD.esp.
+    pub fn needs_plain_master(&self, lo: &LoadOrder) -> bool {
+        self.referenced().any(|id| match FormKind::of(id) {
+            FormKind::Loaded(id) => lo.owner(id).is_some_and(|i| !lo.plugins[i].loads_as_master()),
+            _ => false,
+        })
+    }
+
     /// Load-order form ids this record refers to (header and schema fields).
     fn referenced(&self) -> impl Iterator<Item = u32> + '_ {
         std::iter::once(self.form_id).chain((0..self.fields.len()).flat_map(move |i| {
@@ -440,6 +451,26 @@ impl PluginBuilder {
             .collect()
     }
 
+    /// Masters of the written plugin that do not load as masters, with the number of records
+    /// that need each and the first one (load-order form id), in load order. Must be empty for
+    /// an ESM-flagged plugin: LOOT will not sort a master that masters a plain plugin.
+    pub fn plain_masters(&self, lo: &LoadOrder) -> Vec<(String, usize, u32)> {
+        let mut out: BTreeMap<usize, (usize, u32)> = BTreeMap::new();
+        for r in self.all_records() {
+            let mut seen = BTreeSet::new();
+            for id in r.referenced() {
+                if let FormKind::Loaded(id) = FormKind::of(id)
+                    && let Some(i) = lo.owner(id)
+                    && !lo.plugins[i].loads_as_master()
+                    && seen.insert(i)
+                {
+                    out.entry(i).or_insert((0, r.form_id)).0 += 1;
+                }
+            }
+        }
+        out.into_iter().map(|(i, (n, first))| (lo.plugins[i].plugin.name.clone(), n, first)).collect()
+    }
+
     fn all_records(&self) -> impl Iterator<Item = &Rec> {
         self.top.values().flatten().chain(self.worlds.iter().flat_map(|w| {
             std::iter::once(&w.world).chain(w.persistent_cell.iter()).chain(w.persistent.iter()).chain(w.cells.iter().flat_map(|c| std::iter::once(&c.cell).chain(c.temporary.iter())))
@@ -466,8 +497,8 @@ impl PluginBuilder {
         }
         let masters: Vec<usize> = needed.into_iter().collect();
         let companion = self.companion.as_deref().filter(|_| uses_companion);
-        // The companion master goes after the master-flagged plugins, as it loads.
-        let companion_pos = masters.iter().take_while(|&&i| lo.plugins[i].plugin.header.is_master_flagged()).count() as u32;
+        // The companion master goes after the plugins that load as masters, as it loads.
+        let companion_pos = masters.iter().take_while(|&&i| lo.plugins[i].loads_as_master()).count() as u32;
         let self_index = masters.len() as u32 + u32::from(companion.is_some());
         let pos: HashMap<usize, u32> = masters.iter().enumerate().map(|(k, &i)| (i, k as u32 + u32::from(companion.is_some() && k as u32 >= companion_pos))).collect();
         let local = |id: u32| -> u32 {

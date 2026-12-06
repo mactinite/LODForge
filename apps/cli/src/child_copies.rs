@@ -207,9 +207,9 @@ pub fn run(a: &Args) -> Result<()> {
         let prev = lodforge_dyndolod::plugin::Previous::read_checked(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", esm.display()))?;
         let mut ids = ChildCopyIds::new(Some(&prev), false);
         let map = ids.assign(&p.load_order, parent, &copies).clone();
-        let no_cell = copies.iter().filter(|c| !parent.cell_records.contains_key(&crate::profile::cell_at(c.placement.position))).count();
+        let no_cell = copies.iter().filter(|c| !lodforge_dyndolod::dynplugins::esm_has_cell(parent, crate::profile::cell_at(c.placement.position))).count();
         println!(
-            "{}: author {}, {} records, next object id {:X}; {} copies named by a _DynDOLOD_CHILD record, {} without one, {} in cells the worldspace has no record for (no copy there)",
+            "{}: author {}, {} records, next object id {:X}; {} copies named by a _DynDOLOD_CHILD record, {} without one, {} in cells DynDOLOD.esm cannot override (no copy there)",
             esm.display(),
             prev.author,
             prev.records,

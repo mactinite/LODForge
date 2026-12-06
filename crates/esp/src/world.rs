@@ -124,6 +124,16 @@ pub struct Worldspace {
     pub cell_records: HashMap<(i32, i32), RecordRef>,
     /// First (master) CELL record per grid coordinate.
     pub cell_master_records: HashMap<(i32, i32), RecordRef>,
+    /// The WRLD record of the last plugin that loads as a master
+    /// ([`crate::LoadedPlugin::loads_as_master`]) and has one: what an ESM-flagged plugin
+    /// (DynDOLOD.esm) may override, since it can master no plain plugin. Plain plugins load after
+    /// it, so their versions still win in game.
+    pub master_world_record: Option<RecordRef>,
+    /// The persistent CELL and its record, as [`Worldspace::master_world_record`].
+    pub master_persistent_cell: Option<(u32, RecordRef)>,
+    /// Exterior CELL records by grid coordinate, as [`Worldspace::master_world_record`]; a grid
+    /// whose cells only plain plugins hold has none.
+    pub master_cell_records: HashMap<(i32, i32), RecordRef>,
 }
 
 impl Worldspace {
@@ -195,6 +205,7 @@ pub fn scan_worldspaces(lo: &LoadOrder) -> Result<Vec<Worldspace>> {
     let mut order: Vec<u32> = Vec::new();
     let mut worlds: HashMap<u32, Worldspace> = HashMap::new();
     for (pi, pw) in per_plugin.into_iter().enumerate() {
+        let master = lo.plugins[pi].loads_as_master();
         for (wid, header, items) in pw.worlds {
             let w = worlds.entry(wid).or_insert_with(|| {
                 order.push(wid);
@@ -205,6 +216,9 @@ pub fn scan_worldspaces(lo: &LoadOrder) -> Result<Vec<Worldspace>> {
             }
             if let Some(h) = header {
                 w.world_record = Some(RecordRef { plugin: pi as u16, offset: h.offset });
+                if master {
+                    w.master_world_record = w.world_record;
+                }
                 w.editor_id = h.editor_id;
                 w.parent = h.parent;
                 w.parent_flags = h.parent_flags;
@@ -220,6 +234,9 @@ pub fn scan_worldspaces(lo: &LoadOrder) -> Result<Vec<Worldspace>> {
                 match item {
                     Item::PersistentCell { form_id, offset } => {
                         w.persistent_cell = Some((form_id, RecordRef { plugin: pi as u16, offset }));
+                        if master {
+                            w.master_persistent_cell = w.persistent_cell;
+                        }
                     }
                     Item::Cell { form_id, grid, water, flags, hide, offset } => {
                         w.cell_flags.insert(grid, flags);
@@ -231,6 +248,9 @@ pub fn scan_worldspaces(lo: &LoadOrder) -> Result<Vec<Worldspace>> {
                         w.cells.insert(grid, form_id);
                         w.cell_records.insert(grid, RecordRef { plugin: pi as u16, offset });
                         w.cell_master_records.entry(grid).or_insert(RecordRef { plugin: pi as u16, offset });
+                        if master {
+                            w.master_cell_records.insert(grid, RecordRef { plugin: pi as u16, offset });
+                        }
                         // The winning CELL decides: an override without XCLW drops the water.
                         match water {
                             Some(h) => w.cell_water.insert(grid, h),

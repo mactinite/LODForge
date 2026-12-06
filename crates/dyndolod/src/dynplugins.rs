@@ -322,14 +322,14 @@ impl ChildCopyIds {
     }
 
     /// Settles the ids of `world`'s copies, in copy order as [`build_worlds`] emits them; a copy
-    /// in a cell the worldspace has no record for gets no reference there and so no id.
+    /// in a cell DynDOLOD.esm cannot override ([`esm_has_cell`]) gets no reference there and so no id.
     pub fn assign<'c>(&mut self, lo: &LoadOrder, world: &Worldspace, copies: impl IntoIterator<Item = &'c crate::childworld::ChildCopy>) -> &HashMap<u32, u32> {
         let owners = crate::bases::owners(lo);
         let map = self.by_world.entry(world.form_id).or_default();
         for cp in copies {
             let p = &cp.placement;
             let grid = crate::plugin::cell_of(p.position);
-            if !world.cell_records.contains_key(&grid) {
+            if !esm_has_cell(world, grid) {
                 continue;
             }
             let (local, plugin) = plugin_name_of(lo, &owners, cp.ref_id);
@@ -394,9 +394,15 @@ struct CopiedRefs {
 /// new ones for markers where the worldspace has none) with their `<World>_Disciple_<x>_<y>`
 /// marker and copies; and persistent references (large-reference reverts). Returns the marker
 /// form id per cell.
+///
+/// DynDOLOD.esm may master no plain plugin, so the WRLD and CELL overrides are copies of the
+/// last version a plugin that loads as a master holds ([`Worldspace::master_world_record`]);
+/// plain plugins load after DynDOLOD.esm, so their versions still win in game. A cell only plain
+/// plugins hold gets no marker and no copies (the caller keeps those cells out); a worldspace
+/// only plain plugins hold gets nothing here.
 fn esm_world(lo: &LoadOrder, esm: &mut PluginBuilder, world: &Worldspace, parent: Option<&Worldspace>, cells: &[crate::largerefs::MarkerCell], persistent: Vec<Rec>, copies: CopiedRefs) -> HashMap<(i32, i32), u32> {
     let mut ids = HashMap::new();
-    let Some(mut w) = world.world_record.and_then(|wr| Rec::copy(lo, wr)) else { return ids };
+    let Some(mut w) = world.master_world_record.and_then(|wr| Rec::copy(lo, wr)) else { return ids };
     if cells.is_empty() && persistent.is_empty() && copies.cells.is_empty() {
         return ids;
     }
@@ -404,8 +410,10 @@ fn esm_world(lo: &LoadOrder, esm: &mut PluginBuilder, world: &Worldspace, parent
     let mut grids: std::collections::BTreeMap<(i32, i32), (Rec, Vec<Rec>, Vec<u32>)> = std::collections::BTreeMap::new();
     for m in cells {
         let (x, y) = m.grid;
-        let cell = match world.cell_records.get(&m.grid).and_then(|&c| Rec::copy(lo, c)) {
+        let cell = match world.master_cell_records.get(&m.grid).and_then(|&c| Rec::copy(lo, c)) {
             Some(c) => c,
+            // A cell only plain plugins define: a new cell here would be a second one at the grid.
+            None if world.cell_records.contains_key(&m.grid) => continue,
             None => {
                 let edid = format!("{}&DynDOLOD&CELL&{x}&{y}", world.editor_id);
                 let id = esm.keyed_id(&record_key(b"CELL", &edid, ""));
@@ -432,7 +440,7 @@ fn esm_world(lo: &LoadOrder, esm: &mut PluginBuilder, world: &Worldspace, parent
         let entry = match grids.entry(grid) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let Some(cell) = world.cell_records.get(&grid).and_then(|&c| Rec::copy(lo, c)) else { continue };
+                let Some(cell) = world.master_cell_records.get(&grid).and_then(|&c| Rec::copy(lo, c)) else { continue };
                 e.insert((cell, Vec::new(), Vec::new()))
             }
         };
@@ -460,9 +468,29 @@ fn esm_world(lo: &LoadOrder, esm: &mut PluginBuilder, world: &Worldspace, parent
         }
         content.push(CellContent { grid, cell, temporary });
     }
-    let persistent_cell = if persistent.is_empty() { None } else { world.persistent_cell.and_then(|(_, pc)| Rec::copy(lo, pc)) };
+    let persistent_cell = if persistent.is_empty() { None } else { world.master_persistent_cell.and_then(|(_, pc)| Rec::copy(lo, pc)) };
     esm.worlds.push(WorldContent { world: w, persistent_cell, persistent, cells: content });
     ids
+}
+
+/// Whether DynDOLOD.esm can override the exterior cell `grid` of `world` to put references in it
+/// (markers, child-world copies): a plugin that loads as a master holds both the worldspace and
+/// the cell (DynDOLOD.esm masters no plain plugin).
+pub fn esm_has_cell(world: &Worldspace, grid: (i32, i32)) -> bool {
+    world.master_world_record.is_some() && world.master_cell_records.contains_key(&grid)
+}
+
+/// Whether DynDOLOD.esm can hold `rec`, a reference of `world`: temporary in the exterior cell
+/// `grid`, or persistent (`None`). Not when the record needs a plain plugin as a master
+/// ([`Rec::needs_plain_master`]), nor when only plain plugins hold the worldspace or the cell
+/// ([`esm_world`] copies the versions of plugins that load as masters). Such a reference goes
+/// into DynDOLOD.esp, as DynDOLOD.esm masters only plugins that load as masters.
+fn esm_can_hold(lo: &LoadOrder, world: &Worldspace, grid: Option<(i32, i32)>, rec: &Rec) -> bool {
+    let cell = match grid {
+        Some(g) => world.master_cell_records.contains_key(&g),
+        None => world.master_persistent_cell.is_some(),
+    };
+    cell && world.master_world_record.is_some() && !rec.needs_plain_master(lo)
 }
 
 /// An override of a persistent Is Full LOD reference without the flag (`_DynDOLOD_REVERT`).
@@ -552,7 +580,7 @@ fn mods_field(entries: &[(String, u32, i32)]) -> (Vec<u8>, Vec<usize>) {
 /// The DynDOLOD.esm copy of `base` showing `model` (`<EDID>_DynDOLOD_BASERECORD`, same record
 /// type, bounds and type data), shared by all worldspaces and seasons. Shapes of the model whose
 /// textures the AltTextures would swap get MODS alternate textures (PBR load orders).
-fn base_copy(esm: &mut PluginBuilder, copies: &mut HashMap<(u32, String), u32>, tex: &mut TexSets<'_>, b: &Base, model: &str) -> u32 {
+fn base_copy(lo: &LoadOrder, esm: &mut PluginBuilder, copies: &mut HashMap<(u32, String), u32>, tex: &mut TexSets<'_>, b: &Base, model: &str) -> u32 {
     let key = (b.form_id, model.to_ascii_lowercase());
     if let Some(&id) = copies.get(&key) {
         return id;
@@ -575,10 +603,12 @@ fn base_copy(esm: &mut PluginBuilder, copies: &mut HashMap<(u32, String), u32>, 
         b"MSTT" => rec.field(b"DATA", if b.type_data.is_empty() { vec![0] } else { b.type_data.clone() }),
         // As in the reference DynDOLOD.esm: marker colour and flags zeroed, and the water type of
         // water activators kept (Water1024Creek_DynDOLOD_BASERECORD). Without WNAM the engine
-        // draws the water LOD mesh black.
+        // draws the water LOD mesh black. A water type a plain plugin defines is left out:
+        // DynDOLOD.esm masters no plain plugin (the copy's mesh then draws black).
         b"ACTI" => {
             let rec = rec.field(b"PNAM", vec![0u8; 4]);
-            let rec = if b.water_type != 0 { rec.field(b"WNAM", b.water_type.to_le_bytes().to_vec()) } else { rec };
+            let master_water = lo.owner(b.water_type).is_some_and(|i| lo.plugins[i].loads_as_master());
+            let rec = if b.water_type != 0 && master_water { rec.field(b"WNAM", b.water_type.to_le_bytes().to_vec()) } else { rec };
             rec.field(b"FNAM", vec![0u8; 2])
         }
         _ => rec,
@@ -649,7 +679,12 @@ pub fn build_worlds_with_tilt(lo: &LoadOrder, worlds: &[WorldDynamic<'_>], bases
     let worlds_txt = worlds_text(worlds, token, near_grid, far_grid);
     let Build { esm, esp, swaps, world_txts, .. } = build;
     let seasons = season_texts(swaps);
-    let warnings = esm.copy_warnings().into_iter().map(|w| format!("DynDOLOD.esm: {w}")).chain(esp.copy_warnings().into_iter().map(|w| format!("DynDOLOD.esp: {w}"))).collect();
+    let mut warnings: Vec<String> = esm.copy_warnings().into_iter().map(|w| format!("DynDOLOD.esm: {w}")).chain(esp.copy_warnings().into_iter().map(|w| format!("DynDOLOD.esp: {w}"))).collect();
+    // Every record that needs a plain plugin went into DynDOLOD.esp; one left over (a copied
+    // master version that refers to a plain plugin) is named: LOOT will not sort the result.
+    for (plugin, n, first) in esm.plain_masters(lo) {
+        warnings.push(format!("DynDOLOD.esm: master {plugin} does not load as a master ({n} record(s), first {first:08X}): LOOT will report a cyclic interaction"));
+    }
     Ok(MultiOutput { esm: esm.write(lo), esp: esp.write(lo), worlds_txt, world_txts, seasons, warnings })
 }
 
@@ -687,6 +722,9 @@ struct WorldParts {
     esm_persistent: Vec<Rec>,
     /// DynDOLOD.esm temporary references per cell (replaced originals, child copies).
     copied: CopiedRefs,
+    /// DynDOLOD.esp temporary references per cell: replaced originals DynDOLOD.esm cannot hold
+    /// ([`esm_can_hold`]).
+    esp_cells: std::collections::BTreeMap<(i32, i32), Vec<Rec>>,
     /// `[Objects]`, `[Disabled]` and `[Resets]` lines, and the `[Markers]` lines.
     objects: String,
     disabled: String,
@@ -833,19 +871,19 @@ impl<'a> Build<'a> {
         let plugin_name = |id: u32| -> (u32, String) { plugin_name_of(lo, owners, id) };
         let (esm, esp, copies, tex, swaps, replacement_ids) = (&mut self.esm, &mut self.esp, &mut self.copies, &mut self.tex, &mut self.swaps, &self.replacement_ids);
         let (world, dynamic) = (wd.world, wd.dynamic);
-        let WorldParts { persistent, esm_persistent, copied, objects, disabled, .. } = parts;
+        let WorldParts { persistent, esm_persistent, copied, esp_cells, objects, disabled, .. } = parts;
         let mut world_copyable: Option<bool> = None;
         for d in dynamic {
             let b = bases.get(&d.base).ok_or_else(|| format!("dynamic reference {:08X}: missing base {:08X}", d.ref_id, d.base))?;
             let r = world.refs.get(&d.ref_id).ok_or_else(|| format!("dynamic reference {:08X}: missing placement", d.ref_id))?;
-            let base_id = base_copy(esm, copies, tex, b, &d.model);
+            let base_id = base_copy(lo, esm, copies, tex, b, &d.model);
             for (code, map) in &wd.seasonal {
                 let Some((b2, m2)) = map.get(&d.ref_id) else { continue };
                 if *b2 == d.base && m2.eq_ignore_ascii_case(&d.model) {
                     continue;
                 }
                 let Some(sb) = bases.get(b2) else { continue };
-                let id2 = base_copy(esm, copies, tex, sb, m2);
+                let id2 = base_copy(lo, esm, copies, tex, sb, m2);
                 let list = swaps.entry(code).or_default().entry(season_section(&b.signature)).or_default();
                 if !list.iter().any(|(a, c, _)| *a == base_id && *c == id2) {
                     list.push((base_id, id2, format!("{}_DynDOLOD_BASERECORD|{}_DynDOLOD_BASERECORD", b.editor_id, sb.editor_id)));
@@ -885,14 +923,24 @@ impl<'a> Build<'a> {
                     original = original.field(b"XSCL", r.scale.to_le_bytes().to_vec());
                 }
                 original = original.field(b"DATA", hidden);
+                // In DynDOLOD.esm unless it would need a plain plugin as a master (an original
+                // a plain plugin defines, or in a cell only plain plugins hold): then DynDOLOD.esp.
                 if r.is_persistent() {
-                    esm_persistent.push(original);
+                    if esm_can_hold(lo, world, None, &original) {
+                        esm_persistent.push(original);
+                    } else {
+                        persistent.push(original);
+                    }
                 } else {
                     let grid = r.cell.ok_or_else(|| format!("replacement {:08X}: missing source cell", d.ref_id))?;
                     if world.cell_records.get(&grid).and_then(|&at| Rec::copy(lo, at)).is_none() {
                         return Err(format!("replacement {:08X}: missing source cell record {grid:?}", d.ref_id));
                     }
-                    copied.cells.entry(grid).or_default().push(original);
+                    if esm_can_hold(lo, world, Some(grid), &original) {
+                        copied.cells.entry(grid).or_default().push(original);
+                    } else {
+                        esp_cells.entry(grid).or_default().push(original);
+                    }
                 }
                 disabled.push_str(&format!("{ol},{op}\r\n"));
             }
@@ -947,11 +995,17 @@ impl<'a> Build<'a> {
             let p = &cp.placement;
             let Some(b) = bases.get(&p.base) else { continue };
             let grid = crate::plugin::cell_of(p.position);
-            if !world.cell_records.contains_key(&grid) {
+            if !esm_has_cell(world, grid) {
                 continue;
             }
-            // `childworldfull.txt` references keep their own base (the full model).
-            let base_id = if cp.full_model { p.base } else { base_copy(esm, copies, tex, b, model) };
+            // `childworldfull.txt` references keep their own base (the full model), unless a plain
+            // plugin defines it (DynDOLOD.esm masters none): then a base copy of the full model.
+            let plain_base = lo.owner(p.base).is_some_and(|i| !lo.plugins[i].loads_as_master());
+            let base_id = match (cp.full_model, plain_base) {
+                (true, false) => p.base,
+                (true, true) => base_copy(lo, esm, copies, tex, b, &b.model),
+                (false, _) => base_copy(lo, esm, copies, tex, b, model),
+            };
             let (ol, op) = plugin_name(cp.ref_id);
             let mut data = Vec::with_capacity(24);
             for v in p.position.iter().chain(p.rotation.iter()) {
@@ -991,7 +1045,7 @@ impl<'a> Build<'a> {
             let (ol, op) = plugin_name(id);
             let tag = crate::plugin::plugin_tag(&op);
             let Some(rec) = revert_record(lo, world, id, &format!("{tag}&{ol:06X}_DynDOLOD_REVERT")) else { continue };
-            if world.large_ref_cells.contains_key(&id) {
+            if world.large_ref_cells.contains_key(&id) && esm_can_hold(lo, world, None, &rec) {
                 esm_persistent.push(rec);
             } else {
                 persistent.push(rec);
@@ -1024,7 +1078,7 @@ impl<'a> Build<'a> {
                 let tag = crate::plugin::plugin_tag(&op);
                 let rec = revert_record(lo, ch.world, id, &format!("{tag}&{ol:06X}_DynDOLOD_REVERT"))
                     .ok_or_else(|| format!("child-world reset {id:08X}: cannot copy original reference"))?;
-                let large = ch.world.large_ref_cells.contains_key(&id);
+                let large = ch.world.large_ref_cells.contains_key(&id) && esm_can_hold(lo, ch.world, None, &rec);
                 child_reverts.entry((large, ch.world.form_id)).or_insert_with(|| (ch.world, Vec::new())).1.push(rec);
                 resets.push_str(&format!("{ol},{op}\r\n"));
             }
@@ -1052,10 +1106,16 @@ impl<'a> Build<'a> {
         let lo = self.lo;
         let persistent = std::mem::take(&mut parts.persistent);
         let esm_persistent = std::mem::take(&mut parts.esm_persistent);
+        // Temporary references DynDOLOD.esm cannot hold, in overrides of the winning cells (the
+        // replacement pass checked that each has one).
+        let cells: Vec<CellContent> = std::mem::take(&mut parts.esp_cells)
+            .into_iter()
+            .filter_map(|(grid, temporary)| world.cell_records.get(&grid).and_then(|&at| Rec::copy(lo, at)).map(|cell| CellContent { grid, cell, temporary }))
+            .collect();
         if let (Some(wr), Some((_, pc))) = (world.world_record, world.persistent_cell)
             && let (Some(w), Some(c)) = (Rec::copy(lo, wr), Rec::copy(lo, pc))
         {
-            self.esp.worlds.push(WorldContent { world: w, persistent_cell: Some(c), persistent, cells: Vec::new() });
+            self.esp.worlds.push(WorldContent { world: w, persistent_cell: Some(c), persistent, cells });
         }
         // Without the workarounds the copies still need their WRLD override.
         if let Some(c) = copied.take()
@@ -1080,17 +1140,20 @@ impl<'a> Build<'a> {
     }
 
     /// The child worldspace reverts, into the plugin that holds them (DynDOLOD.esm for large
-    /// references), merged into the worldspace's override where the plugin already has one.
+    /// references it can hold, [`esm_can_hold`]), merged into the worldspace's override where the
+    /// plugin already has one. DynDOLOD.esm's overrides copy the versions of plugins that load as
+    /// masters, as in [`esm_world`].
     fn merge_child_reverts(&mut self) -> Result<(), String> {
         let lo = self.lo;
         for ((large, _), (world, records)) in std::mem::take(&mut self.child_reverts) {
-            let target = if large { &mut self.esm } else { &mut self.esp };
-            let cell = world.persistent_cell.and_then(|(_, at)| Rec::copy(lo, at))
+            let (target, world_record, persistent_cell) =
+                if large { (&mut self.esm, world.master_world_record, world.master_persistent_cell) } else { (&mut self.esp, world.world_record, world.persistent_cell) };
+            let cell = persistent_cell.and_then(|(_, at)| Rec::copy(lo, at))
                 .ok_or_else(|| format!("child-world reset {}: missing persistent cell record", world.editor_id))?;
             let content = if let Some(index) = target.worlds.iter().position(|w| w.world.form_id == world.form_id) {
                 &mut target.worlds[index]
             } else {
-                let wr = world.world_record.and_then(|at| Rec::copy(lo, at))
+                let wr = world_record.and_then(|at| Rec::copy(lo, at))
                     .ok_or_else(|| format!("child-world reset {}: missing world record", world.editor_id))?;
                 target.worlds.push(WorldContent { world: wr, persistent_cell: None, persistent: Vec::new(), cells: Vec::new() });
                 target.worlds.last_mut().unwrap()
@@ -1233,8 +1296,8 @@ mod tests {
         // Any record of Test.esm stands in for the water type: global 0x00000800.
         let water = Base { signature: *b"ACTI", form_id: 0x900, editor_id: "Water1024Creek".into(), model: "Water\\Water1024.nif".into(), water_type: 0x800, ..Default::default() };
         let plain = Base { signature: *b"ACTI", form_id: 0x901, editor_id: "DragonMound".into(), model: "dragonmound.nif".into(), ..Default::default() };
-        base_copy(&mut esm, &mut copies, &mut tex, &water, "dyndolod\\lod\\water\\water1024_dyndolod_lod.nif");
-        base_copy(&mut esm, &mut copies, &mut tex, &plain, "lod\\dragonmound_lod_0.nif");
+        base_copy(&lo, &mut esm, &mut copies, &mut tex, &water, "dyndolod\\lod\\water\\water1024_dyndolod_lod.nif");
+        base_copy(&lo, &mut esm, &mut copies, &mut tex, &plain, "lod\\dragonmound_lod_0.nif");
         let bytes = esm.write(&lo);
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -1254,6 +1317,80 @@ mod tests {
 
     fn dynamic(id: u32, model: &str) -> DynamicRef {
         DynamicRef { ref_id: id, base: 0x800, grid: crate::rules::Grid::NearLod, initially_enabled: true, enable_parent: 0, opposite_parent: false, large: false, persistent: false, replace: false, model: model.into(), columns: Default::default() }
+    }
+
+    /// DynDOLOD.esm masters only plugins that load as masters (LOOT: "Cyclic interaction
+    /// detected: X.esp --[Master]-> DynDOLOD.esm --[Master Flag]-> X.esp"). A plain plugin that
+    /// overrides an exterior cell with its own location (XLCN) and defines a replaced reference
+    /// there: the cell override in DynDOLOD.esm is Test.esm's version, the plain plugin's
+    /// replaced original goes into DynDOLOD.esp, Test.esm's stays in DynDOLOD.esm.
+    #[test]
+    fn esm_masters_only_plugins_that_load_as_masters() {
+        let dir = std::env::temp_dir().join(format!("lodforge-esm-masters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let refr = |id: u32, x: f32| {
+            let data: Vec<u8> = [x, 100.0, 0.0, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            Rec::new(b"REFR", 0, id).field(b"NAME", 0x800u32.to_le_bytes().to_vec()).field(b"DATA", data)
+        };
+        let cell = |id: u32| Rec::new(b"CELL", 0, id).field(b"DATA", vec![2, 0]).field(b"XCLC", vec![0u8; 12]);
+        // Test.esm: STAT 0x800, worldspace 0x801, persistent cell 0x802, cell 0x803 at (0, 0)
+        // with the temporary reference 0x811.
+        let mut master = PluginBuilder::new(0x900);
+        master.esm = true;
+        master.add(Rec::new(b"STAT", 0, NEW | 0x800).field(b"EDID", zs("Rock")).field(b"OBND", vec![0u8; 12]).field(b"MODL", zs("rock.nif")));
+        let to_new = |r: Rec| Rec { form_id: NEW | r.form_id, fields: r.fields.into_iter().map(|(s, d)| if s == *b"NAME" { (s, (NEW | 0x800u32).to_le_bytes().to_vec()) } else { (s, d) }).collect(), ..r };
+        master.worlds.push(WorldContent {
+            world: Rec::new(b"WRLD", 0, NEW | 0x801).field(b"EDID", zs("TestWorld")),
+            persistent_cell: Some(Rec::new(b"CELL", 0, NEW | 0x802).field(b"DATA", vec![2, 0])),
+            persistent: Vec::new(),
+            cells: vec![CellContent { grid: (0, 0), cell: cell(NEW | 0x803), temporary: vec![to_new(refr(0x811, 100.0))] }],
+        });
+        let empty = LoadOrder::open(&[], |_| None).unwrap();
+        std::fs::write(dir.join("Test.esm"), master.write(&empty)).unwrap();
+        let masters = LoadOrder::open(&["Test.esm".into()], |n| Some(dir.join(n))).unwrap();
+        // Plain.esp: LCTN 0x900; the cell overridden with XLCN -> it; the temporary reference 0x910.
+        let mut plain = PluginBuilder::new(0x900);
+        plain.add(Rec::new(b"LCTN", 0, NEW | 0x900).field(b"EDID", zs("PlainLocation")));
+        plain.worlds.push(WorldContent {
+            world: Rec::new(b"WRLD", 0, 0x801).field(b"EDID", zs("TestWorld")),
+            persistent_cell: None,
+            persistent: Vec::new(),
+            cells: vec![CellContent { grid: (0, 0), cell: cell(0x803).field(b"XLCN", (NEW | 0x900).to_le_bytes().to_vec()), temporary: vec![refr(NEW | 0x910, 200.0)] }],
+        });
+        std::fs::write(dir.join("Plain.esp"), plain.write(&masters)).unwrap();
+        drop(masters);
+        let lo = LoadOrder::open(&["Test.esm".into(), "Plain.esp".into()], |n| Some(dir.join(n))).unwrap();
+        let worlds = lodforge_esp::scan_worldspaces(&lo).unwrap();
+        let world = &worlds[0];
+        assert!(world.cell_records[&(0, 0)].plugin == 1 && world.master_cell_records[&(0, 0)].plugin == 0);
+        let bases = crate::bases::read_bases(&lo).unwrap();
+        let replaced = |id: u32| DynamicRef { replace: true, ..dynamic(id, "rock_lod.nif") };
+        let dynamic = [replaced(0x811), replaced(0x0100_0910)];
+        let inputs = [WorldDynamic { world, dynamic: &dynamic, south_west: (0, 0), lod_refs: &[], children: Vec::new(), underside: None, seasonal: Vec::new(), child_copies: Vec::new(), child_copy_ids: HashMap::new() }];
+        let out = build_worlds(&lo, &inputs, &bases, 11, 21, "TOKEN", &Rolling::default(), None, None).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("does not load as a master")), "{:?}", out.warnings);
+        assert!(!out.esm.windows(4).any(|w| w == b"XLCN"), "DynDOLOD.esm's cell override is Test.esm's version");
+        std::fs::write(dir.join("DynDOLOD.esm"), &out.esm).unwrap();
+        std::fs::write(dir.join("DynDOLOD.esp"), &out.esp).unwrap();
+        let names: Vec<String> = ["Test.esm", "Plain.esp", "DynDOLOD.esm", "DynDOLOD.esp"].map(String::from).into();
+        let generated = LoadOrder::open(&names, |n| Some(dir.join(n))).unwrap();
+        let esm = generated.find("DynDOLOD.esm").unwrap();
+        assert!(esm.plugin.header.is_master_flagged());
+        for m in &esm.plugin.header.masters {
+            assert!(generated.find(m).unwrap().loads_as_master(), "DynDOLOD.esm masters {m}");
+        }
+        assert_eq!(esm.plugin.header.masters, ["Test.esm"]);
+        // DynDOLOD.esm sorts after the plugins that load as masters, as it loads.
+        assert_eq!(generated.find("DynDOLOD.esp").unwrap().plugin.header.masters, ["Test.esm", "DynDOLOD.esm", "Plain.esp"]);
+        let after = lodforge_esp::scan_worldspaces(&generated).unwrap();
+        // Both originals are hidden, each by the plugin that may hold it.
+        assert_eq!(after[0].refs[&0x811].plugin, 2);
+        assert_eq!(after[0].refs[&0x0100_0910].plugin, 3);
+        assert_eq!(after[0].refs[&0x0100_0910].position[2], REPLACED_Z);
+        // The cell keeps Plain.esp's location in game: DynDOLOD.esp's override is its version.
+        assert_eq!(after[0].cell_records[&(0, 0)].plugin, 3);
+        drop((lo, generated));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1372,6 +1509,7 @@ mod tests {
             assert_eq!(out.esp, again.esp);
             let mut missing = child.clone();
             missing.persistent_cell = None;
+            missing.master_persistent_cell = None;
             assert!(build(&missing, large, wa, &Rolling::default()).err().unwrap().contains("missing persistent cell"));
             drop(generated);
         }

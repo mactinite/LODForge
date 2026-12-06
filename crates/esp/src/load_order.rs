@@ -87,6 +87,14 @@ impl LoadedPlugin {
         let slot = file_index.min(self.master_map.len() - 1);
         self.master_map[slot].map(|m| m.global(local))
     }
+
+    /// Whether the game loads this plugin as a master: ESM-flagged, or an `.esm` or `.esl` file
+    /// (an ESL-flagged `.esp` is not). Only such plugins may be masters of an ESM-flagged plugin:
+    /// LOOT refuses to sort a master that needs a plain plugin (cyclic interaction).
+    pub fn loads_as_master(&self) -> bool {
+        let name = self.plugin.name.to_ascii_lowercase();
+        self.plugin.header.is_master_flagged() || name.ends_with(".esm") || name.ends_with(".esl")
+    }
 }
 
 pub struct LoadOrder {
