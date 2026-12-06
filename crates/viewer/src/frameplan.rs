@@ -510,7 +510,7 @@ mod tests {
         (0..n)
             .map(|_| Tree {
                 pos: [rng.unit() * WORLD_UNITS, rng.unit() * WORLD_UNITS, rng.unit() * 6000.0 - 1000.0],
-                yaw: rng.unit() * 6.28,
+                yaw: rng.unit() * std::f32::consts::TAU,
                 scale: 0.6 + rng.unit(),
                 type_: rng.below(40) as u16,
                 hash: rng.next().wrapping_mul(2654435761),
